@@ -28,3 +28,6 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 ql-embed = { path = "../ql-embed" }
 ql-memory = { path = "../ql-memory" }
 ql-skills = { path = "../ql-skills" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

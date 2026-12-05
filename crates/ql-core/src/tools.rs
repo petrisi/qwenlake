@@ -243,8 +243,14 @@ async fn run_shell(
                 output.push_str(&format!("\n[timed out after {} s]\n", timeout.as_secs())); break None; }
         }
     };
+    // After a kill, don't wait forever for output: a detached grandchild may keep the pipe open.
+    let killed = !matches!(status, Some(_));
     for r in readers {
-        let _ = r.await;
+        if killed {
+            let _ = tokio::time::timeout(Duration::from_secs(2), r).await;
+        } else {
+            let _ = r.await;
+        }
     }
     while let Ok(l) = lrx.try_recv() {
         let _ = progress.send(l.clone());
@@ -273,9 +279,12 @@ async fn pump(r: impl AsyncRead + Unpin, tx: mpsc::UnboundedSender<String>) {
 
 #[cfg(unix)]
 fn kill_tree(pid: Option<u32>) {
-    if let Some(pid) = pid {
-        // Negative pid = the whole process group created with process_group(0).
-        let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{pid}")]).status();
+    if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) {
+        // Negative pid = the whole process group created with process_group(0). A direct system
+        // call: `kill -KILL -<pid>` is parsed differently by procps versions and can miss the group.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
     }
 }
 #[cfg(not(unix))]
@@ -331,6 +340,22 @@ mod tests {
         let t = std::time::Instant::now();
         let out = execute("shell", r#"{"command":"sleep 30 | cat"}"#, ShellKind::Bash, cancel, tx).await;
         assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(out.output.contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn shell_cancel_returns_despite_detached_child() {
+        // `setsid` puts a child outside the process group; it keeps stdout open for 8 s.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c2.cancel();
+        });
+        let t = std::time::Instant::now();
+        let out = execute("shell", r#"{"command":"setsid sleep 8 & sleep 30 | cat"}"#, ShellKind::Bash, cancel, tx).await;
+        assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
         assert!(out.output.contains("cancelled"));
     }
 
