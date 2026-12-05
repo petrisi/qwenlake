@@ -47,12 +47,13 @@ pub enum EvalCmd {
     },
     /// History-hint eval: a knowledge folder (digests + learnings) and a TOML query set.
     History {
-        /// Knowledge folder to search (default: eval/history/knowledge).
-        #[arg(long, default_value = "eval/history/knowledge")]
-        corpus: PathBuf,
-        /// Query set (TOML: [[case]] query, expect = ["session or learning id", …] or [] for none).
-        #[arg(long, default_value = "eval/history/queries.toml")]
-        set: PathBuf,
+        /// Knowledge folder to search (default: the built-in synthetic corpus).
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+        /// Query set (TOML: [[case]] query, expect = ["session or learning id", …] or [] for none;
+        /// default: the built-in set).
+        #[arg(long)]
+        set: Option<PathBuf>,
         /// Keyword search only (ignore the installed embedder).
         #[arg(long)]
         bm25: bool,
@@ -178,7 +179,7 @@ struct Case {
 pub fn eval(what: EvalCmd, cfg: &Config) -> anyhow::Result<()> {
     let (library, set, verbose, compare) = match what {
         EvalCmd::Skills { library, set, verbose, compare } => (library, set, verbose, compare),
-        EvalCmd::History { corpus, set, bm25, verbose } => return crate::historycmd::eval(&corpus, &set, bm25, verbose, cfg),
+        EvalCmd::History { corpus, set, bm25, verbose } => return crate::historycmd::eval(corpus, set, bm25, verbose, cfg),
     };
     if let Some(embedder) = compare {
         return compare_modes(&library, &set, &embedder);

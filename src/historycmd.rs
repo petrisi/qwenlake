@@ -366,9 +366,35 @@ struct HistSet {
 
 /// `qwenlake eval history`: ranking quality and hint-threshold sweep on a synthetic corpus.
 /// Uses a temporary index; never touches the real history.
-pub fn eval(corpus: &std::path::Path, set: &std::path::Path, bm25: bool, verbose: bool, cfg: &Config) -> anyhow::Result<()> {
-    let cases: HistSet = toml::from_str(&std::fs::read_to_string(set)?)?;
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/history_eval.rs"));
+}
+
+pub fn eval(corpus: Option<PathBuf>, set: Option<PathBuf>, bm25: bool, verbose: bool, cfg: &Config) -> anyhow::Result<()> {
     let tmp = std::env::temp_dir().join(format!("ql-histeval-{}", std::process::id()));
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(tmp.clone());
+    // Built-in corpus and queries are unpacked into the temp folder unless paths are given.
+    if corpus.is_none() || set.is_none() {
+        for (rel, text) in embedded::HISTORY_EVAL {
+            let p = tmp.join("builtin").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap())?;
+            std::fs::write(&p, text)?;
+        }
+    }
+    let corpus = corpus.unwrap_or_else(|| tmp.join("builtin/knowledge"));
+    let set = set.unwrap_or_else(|| tmp.join("builtin/queries.toml"));
+    let (corpus, set) = (corpus.as_path(), set.as_path());
+    if !corpus.is_dir() {
+        anyhow::bail!("corpus folder not found: {}", corpus.display());
+    }
+    let text = std::fs::read_to_string(set).map_err(|e| anyhow::anyhow!("{}: {e}", set.display()))?;
+    let cases: HistSet = toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", set.display()))?;
     let paths = Paths { knowledge: corpus.to_path_buf(), sessions: tmp.join("sessions"), index: tmp.join("index") };
     let mut m = open(&paths)?;
     let emb = if bm25 { None } else { crate::embedcfg::installed(cfg) };
