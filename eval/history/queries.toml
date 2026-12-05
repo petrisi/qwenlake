@@ -1,0 +1,203 @@
+# History-hint eval: opening messages of a new session against eval/history/knowledge.
+# expect = ids of digests (session) or learnings that would be a useful hint; [] = no hint wanted.
+
+[[case]]
+query = "the media mount on my laptop says stale file handle again"
+expect = ["s01-nfs-stale", "nas01-nfs-fsid"]
+[[case]]
+query = "I changed the exports on nas01 and now clients can't access files"
+expect = ["s01-nfs-stale", "nas01-nfs-fsid"]
+[[case]]
+query = "backup script gets permission denied writing to the nas02 share"
+expect = ["s02-nfs-squash", "nas02-backup-uid"]
+[[case]]
+query = "root can't write files on the network backup share"
+expect = ["s02-nfs-squash", "nas02-backup-uid"]
+[[case]]
+query = "time to move db01 to postgres 17"
+expect = ["s03-pg-upgrade", "db01-pg-link"]
+[[case]]
+query = "major version upgrade of the database cluster, last time we ran out of disk"
+expect = ["s03-pg-upgrade", "db01-pg-link"]
+[[case]]
+query = "customer order history endpoint is slow again"
+expect = ["s04-pg-slowquery"]
+[[case]]
+query = "explain analyze shows a seq scan on orders"
+expect = ["s04-pg-slowquery"]
+[[case]]
+query = "grafana dashboards don't update live through the proxy"
+expect = ["s05-nginx-ws"]
+[[case]]
+query = "websocket connections fail with 400 behind nginx"
+expect = ["s05-nginx-ws"]
+[[case]]
+query = "wildcard certificate renewal failed this morning"
+expect = ["s06-certbot-dns", "cf-token-scope"]
+[[case]]
+query = "certbot cloudflare plugin says authentication error"
+expect = ["s06-certbot-dns", "cf-token-scope"]
+[[case]]
+query = "new immich release is out, let's update the photo server"
+expect = ["s07-immich-upgrade"]
+[[case]]
+query = "app01 is out of disk space again"
+expect = ["s08-docker-disk", "app01-docker-logs"]
+[[case]]
+query = "/var/lib/docker is eating all the space"
+expect = ["s08-docker-disk", "app01-docker-logs"]
+[[case]]
+query = "add /home to the nightly offsite backup"
+expect = ["s09-restic-timer", "restic-env"]
+[[case]]
+query = "where are the backblaze credentials for backups stored"
+expect = ["s09-restic-timer", "restic-env"]
+[[case]]
+query = "backup failed: unable to create lock in backend"
+expect = ["s10-restic-lock"]
+[[case]]
+query = "zpool status says DEGRADED, one disk faulted"
+expect = ["s11-zfs-replace"]
+[[case]]
+query = "swap the failing drive in the storage pool"
+expect = ["s11-zfs-replace", "s29-smart"]
+[[case]]
+query = "keep more daily snapshots of the data dataset"
+expect = ["s12-sanoid"]
+[[case]]
+query = "file transfers over the VPN to the vps stall but ssh works"
+expect = ["s13-wg-mtu", "wg-mtu"]
+[[case]]
+query = "add a second peer to the wireguard tunnel"
+expect = ["s13-wg-mtu", "wg-mtu"]
+[[case]]
+query = "can't reach home lan devices from my phone over tailscale"
+expect = ["s14-tailscale"]
+[[case]]
+query = "ledgerd hangs under load, all tasks stuck"
+expect = ["s15-tokio-deadlock", "ledgerd-mutex"]
+[[case]]
+query = "is it ok to use a std mutex in this async handler"
+expect = ["s15-tokio-deadlock", "ledgerd-mutex"]
+[[case]]
+query = "build an arm64 binary for the raspberry pi"
+expect = ["s16-cross-pi"]
+[[case]]
+query = "CI for scraper fails at uv sync --frozen"
+expect = ["s17-uv"]
+[[case]]
+query = "the aggregation script crashes loading the big export csv"
+expect = ["s18-pandas-mem"]
+[[case]]
+query = "someone pushed a password to the repo, need to purge it"
+expect = ["s19-filter-repo"]
+[[case]]
+query = "my commits in the vendored dependency folder vanish after update"
+expect = ["s20-submodule"]
+[[case]]
+query = "expose a new service on the k3s cluster with https"
+expect = ["s21-k3s-traefik"]
+[[case]]
+query = "postgres pod pending after draining a node"
+expect = ["s22-k3s-pvc"]
+[[case]]
+query = "zigbee devices are all unavailable after restart"
+expect = ["s23-z2m-dongle", "z2m-byid"]
+[[case]]
+query = "what's the serial path of the zigbee coordinator"
+expect = ["z2m-byid", "s23-z2m-dongle"]
+[[case]]
+query = "heating automation throws a template error"
+expect = ["s24-ha-template"]
+[[case]]
+query = "deploy user on web01 keeps asking for a password even with my key"
+expect = ["s25-ssh-perms", "ssh-strictmodes"]
+[[case]]
+query = "how do I get to db01 from my laptop"
+expect = ["s26-proxyjump", "bastion-hosts"]
+[[case]]
+query = "do-release-upgrade failed halfway on a server"
+expect = ["s27-apt-held"]
+[[case]]
+query = "black screen after kernel update, nvidia module missing"
+expect = ["s28-nvidia-dkms"]
+[[case]]
+query = "smartd emailed about reallocated sectors on the nas"
+expect = ["s29-smart"]
+[[case]]
+query = "script works by hand but not from crontab"
+expect = ["s30-cron-path"]
+[[case]]
+query = "expose backup age as a prometheus metric"
+expect = ["s31-textfile"]
+[[case]]
+query = "webapp CI build dies with javascript heap out of memory"
+expect = ["s33-vite-oom", "webapp-node-heap"]
+[[case]]
+query = "text content does not match server-rendered html warning"
+expect = ["s34-hydration"]
+[[case]]
+query = "deploy script exits silently, it uses pipefail"
+expect = ["s35-pipefail"]
+[[case]]
+query = "nginx access log is 30GB, rotation isn't happening"
+expect = ["s36-logrotate"]
+[[case]]
+query = "mac users say browsing the nas share is super slow"
+expect = ["s38-samba-mac"]
+[[case]]
+query = "dns resolution broke on the lan after the pihole update"
+expect = ["s39-pihole-unbound"]
+[[case]]
+query = "server emails from cron never arrive"
+expect = ["s40-postfix-relay"]
+
+# negatives: new topics, some sharing vocabulary with the corpus
+[[case]]
+query = "write a haiku about autumn"
+expect = []
+[[case]]
+query = "set up a new flutter app with firebase auth"
+expect = []
+[[case]]
+query = "convert this mp4 to a gif with ffmpeg"
+expect = []
+[[case]]
+query = "explain how monads work in haskell"
+expect = []
+[[case]]
+query = "terraform module for an aws vpc with private subnets"
+expect = []
+[[case]]
+query = "add rate limiting to the login endpoint of a new go service"
+expect = []
+[[case]]
+query = "printer on the office network shows offline in cups"
+expect = []
+[[case]]
+query = "kafka consumer lag keeps growing"
+expect = []
+[[case]]
+query = "write unit tests for the date parser module"
+expect = []
+[[case]]
+query = "rename the master branch to main"
+expect = []
+[[case]]
+query = "set up a python virtualenv for a quick script"
+expect = []
+[[case]]
+query = "configure nginx to serve a static site with gzip"
+expect = []
+[[case]]
+query = "install docker on a fresh fedora machine"
+expect = []
+[[case]]
+query = "what's the difference between tcp and udp"
+expect = []
+[[case]]
+query = "create a systemd service for my discord bot"
+expect = []
+[[case]]
+query = "optimize this sql query joining users and payments in mysql"
+expect = []

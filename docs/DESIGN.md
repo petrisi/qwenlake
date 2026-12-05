@@ -302,7 +302,7 @@ Prototypes:
 
 ## 11. Backlog
 
-Approved, not yet built (2026-12-05): history-hint eval; registry refresh (`models refresh` command + published registry + thin skill; sources: `/models`
+Approved, not yet built (2026-12-05): registry refresh (`models refresh` command + published registry + thin skill; sources: `/models`
 endpoint, QwenCloud CDN catalog, `qwencloud models info`, per-model docs pages). QwenCloud CLI integration done 2026-12-05:
 built-in `qwencloud-account` skill (own content adapted from QwenCloud/qwencloud-ai, Apache-2.0), quota in
 the status bar via `qwencloud usage summary`, generic `safety_confirm` rules + built-in account rules.
@@ -322,3 +322,4 @@ Done 2026-12-05: image attachments in user messages (`@path`, dragged paths, Alt
 Done 2026-12-05: session picker (`/sessions`: filter, digest preview, Enter resumes via a fresh core, Tab inserts digest).
 Done 2026-12-05: render cache per conversation item, only visible lines materialized (2000 items: 25 ms → 0.5 ms per frame).
 Done 2026-12-05: proposed learnings from digest Learned bullets (`- [subjects] fact`), reviewed via `/learnings` or `qwenlake learn proposed|accept|reject`; never automatic.
+Done 2026-12-05: history-hint eval (`qwenlake eval history`, eval/history); hint rule changed to gate 0.79 on best cosine + 0.03 margin, BM25-only threshold 25. Tuned on the same set (no hold-out); revisit with real digests.

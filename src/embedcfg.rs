@@ -12,7 +12,7 @@ pub fn config(cfg: &crate::config::Config) -> Option<EmbedConfig> {
         model: cfg.embed_model.clone().unwrap_or_else(|| "granite".into()),
         download: true,
         skill_hint_similarity: cfg.skill_hint_min_similarity.unwrap_or(0.74),
-        history_hint_similarity: cfg.history_hint_min_similarity.unwrap_or(0.75),
+        history_hint_similarity: cfg.history_hint_min_similarity.unwrap_or(ql_core::HISTORY_HINT_SIMILARITY),
     })
 }
 

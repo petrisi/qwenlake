@@ -122,8 +122,20 @@ queries incl. 16 exact-token ones; i7-10610U):
 | hybrid + Ettin-68m rerank | 92–94% | 97% | ~0.95 | 1800–2600 |
 
 The reranker is optional (`models install --reranker`, `eval --compare`); it was slower and less
-accurate here. Hints use cosine similarity (skills ≥ 0.74, history ≥ 0.75): correct top hits
-scored ≥ 0.74, off-topic queries ≤ 0.71. Embeddings are cached by content hash
+accurate here. Skill hints use cosine similarity ≥ 0.74: correct top hits scored ≥ 0.74,
+off-topic queries ≤ 0.71.
+
+History hints are tuned with `qwenlake eval history` (synthetic corpus in `eval/history`: 40 digests,
+12 learnings, 50 positive and 16 negative opening messages, including near-duplicate topics):
+
+| history hint rule | useful hints | off-topic queries hinted | unrelated items per hint |
+|---|---|---|---|
+| cosine ≥ 0.75 per item (old) | 100% | 6/16 | 1.4 |
+| **best ≥ 0.79, items within 0.03 of best** | 98% | 1/16 | 0.1 |
+| keyword only, BM25 ≥ 10 (old) | 96% | 15/16 | 2.1 |
+| **keyword only, BM25 ≥ 25** | 90% | 2/16 | 0.6 |
+
+Ranking: dense + BM25 puts a useful item first for 96% of queries (BM25 alone 88%). Embeddings are cached by content hash
 (`~/.cache/qwenlake/embeddings`); models live in `~/.local/share/qwenlake/models`
 (`QWENLAKE_MODELS_DIR` overrides). ONNX Runtime is linked statically.
 

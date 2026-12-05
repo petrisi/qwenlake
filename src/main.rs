@@ -237,7 +237,7 @@ async fn main() -> anyhow::Result<()> {
         Some(Cmd::Gen { what }) => mediacmd::generate(what, &s.media()?).await,
         Some(Cmd::Tts { text, file, voice, format, rate, instruction, out }) => mediacmd::tts(&s.media()?, text, file, voice, format, rate, instruction, out).await,
         Some(Cmd::Asr { file, language }) => mediacmd::asr(&s.media()?, file, language).await,
-        Some(Cmd::Eval { what }) => skillcmd::eval(what),
+        Some(Cmd::Eval { what }) => skillcmd::eval(what, &s.cfg),
         Some(Cmd::Config) => {
             match config::ensure_sample() {
                 Some(p) => println!("created {}", p.display()),
@@ -309,7 +309,7 @@ async fn main() -> anyhow::Result<()> {
                         digests: s.cfg.digests.unwrap_or(true) && !cli.mock,
                         idle_minutes: s.cfg.digest_idle_minutes.unwrap_or(10),
                         catch_up: s.cfg.digest_catch_up.unwrap_or(3),
-                        hint_min_score: if s.cfg.history_hints.unwrap_or(true) { Some(s.cfg.history_hint_min_score.unwrap_or(10.0)) } else { None },
+                        hint_min_score: if s.cfg.history_hints.unwrap_or(true) { Some(s.cfg.history_hint_min_score.unwrap_or(ql_core::HISTORY_HINT_BM25)) } else { None },
                     })
                 },
                 metadata,

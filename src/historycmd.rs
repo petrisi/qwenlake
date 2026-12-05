@@ -350,3 +350,110 @@ pub fn learn(cmd: LearnCmd, cfg: &Config) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[derive(serde::Deserialize)]
+struct HistCase {
+    query: String,
+    /// Session or learning ids that are a useful hint; empty = nothing should be hinted.
+    #[serde(default)]
+    expect: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct HistSet {
+    case: Vec<HistCase>,
+}
+
+/// `qwenlake eval history`: ranking quality and hint-threshold sweep on a synthetic corpus.
+/// Uses a temporary index; never touches the real history.
+pub fn eval(corpus: &std::path::Path, set: &std::path::Path, bm25: bool, verbose: bool, cfg: &Config) -> anyhow::Result<()> {
+    let cases: HistSet = toml::from_str(&std::fs::read_to_string(set)?)?;
+    let tmp = std::env::temp_dir().join(format!("ql-histeval-{}", std::process::id()));
+    let paths = Paths { knowledge: corpus.to_path_buf(), sessions: tmp.join("sessions"), index: tmp.join("index") };
+    let mut m = open(&paths)?;
+    let emb = if bm25 { None } else { crate::embedcfg::installed(cfg) };
+    if let Some(e) = &emb {
+        let n = ql_core::embeddings::attach_memory(&mut m, e).map_err(|e| anyhow::anyhow!(e))?;
+        println!("dense + BM25 ({n} chunks embedded)");
+    } else {
+        println!("BM25 only");
+    }
+    // For each query: the hint candidates (top 3 sessions + top 3 learnings) with their score.
+    struct Res {
+        expect: Vec<String>,
+        cands: Vec<(String, f32, f32)>, // id, bm25 score, cosine
+        rank: Option<usize>,
+    }
+    let mut res = vec![];
+    for c in &cases.case {
+        let qvec = emb.as_ref().and_then(|e| ql_core::embeddings::query_vec(e, &c.query));
+        let (s, l) = m.search(&c.query, &SearchOpts { limit: 3, qvec, ..Default::default() });
+        let mut cands: Vec<(String, f32, f32)> = s.iter().map(|h| (h.id.clone(), h.score, h.similarity.unwrap_or(0.0))).collect();
+        cands.extend(l.iter().take(3).map(|h| (h.id.clone(), h.score, h.similarity.unwrap_or(0.0))));
+        let ranked: Vec<&String> = s.iter().map(|h| &h.id).chain(l.iter().map(|h| &h.id)).collect();
+        let rank = if c.expect.is_empty() { None } else { s.iter().position(|h| c.expect.contains(&h.id)).or_else(|| l.iter().position(|h| c.expect.contains(&h.id))) };
+        if verbose || (!c.expect.is_empty() && rank != Some(0)) {
+            let top: Vec<String> = cands.iter().map(|(id, sc, cs)| format!("{id}({sc:.1}/{cs:.2})")).collect();
+            let tag = if c.expect.is_empty() { "none" } else if rank == Some(0) { "  ok" } else { "MISS" };
+            println!("{tag} {}  → {}  want {:?}", c.query, top.join(" "), c.expect);
+        }
+        let _ = ranked;
+        res.push(Res { expect: c.expect.clone(), cands, rank });
+    }
+    let pos: Vec<&Res> = res.iter().filter(|r| !r.expect.is_empty()).collect();
+    let neg: Vec<&Res> = res.iter().filter(|r| r.expect.is_empty()).collect();
+    let pct = |a: usize, b: usize| 100.0 * a as f64 / b.max(1) as f64;
+    let h1 = pos.iter().filter(|r| r.rank == Some(0)).count();
+    let h3 = pos.iter().filter(|r| r.rank.is_some_and(|x| x < 3)).count();
+    println!("\ncorpus: {} digests, {} learnings · queries: {} positive, {} negative", files::digest_files(corpus).len(), files::learning_files(corpus).len(), pos.len(), neg.len());
+    println!("top-1 (session or learning list) {:.1}%   in top-3 {:.1}%", pct(h1, pos.len()), pct(h3, pos.len()));
+    // A hint is shown when some candidate passes the threshold; it is useful if an expected item passes.
+    let sweep = |dense: bool, ts: &[f32]| {
+        println!("\nhint threshold on {} (useful hints on positives / any hint on negatives / noise items per hint):", if dense { "cosine similarity" } else { "BM25 score" });
+        for &t in ts {
+            let pass = |c: &(String, f32, f32)| if dense { c.2 >= t } else { c.1 >= t };
+            let useful = pos.iter().filter(|r| r.cands.iter().any(|c| pass(c) && r.expect.contains(&c.0))).count();
+            let fp = neg.iter().filter(|r| r.cands.iter().any(pass)).count();
+            let (mut shown, mut noise) = (0, 0);
+            for r in &res {
+                let n: Vec<_> = r.cands.iter().filter(|c| pass(c)).collect();
+                if !n.is_empty() {
+                    shown += 1;
+                    noise += n.iter().filter(|c| !r.expect.contains(&c.0)).count();
+                }
+            }
+            println!("  ≥{t:<5}: useful {useful}/{} ({:.0}%) · negatives hinted {fp}/{} · noise/hint {:.1}", pos.len(), pct(useful, pos.len()), neg.len(), noise as f64 / shown.max(1) as f64);
+        }
+    };
+    if emb.is_some() {
+        sweep(true, &[0.65, 0.68, 0.70, 0.72, 0.74, 0.75, 0.76, 0.78, 0.80, 0.82]);
+        // Gate + margin: hint only if the best item reaches the gate; include items within the margin of it.
+        println!("\ngate on best cosine + margin (useful / negatives hinted / noise items per hint):");
+        for gate in [0.76f32, 0.77, 0.78, 0.79, 0.80] {
+            let mut row = format!("  gate {gate:.2}:");
+            for margin in [0.02f32, 0.03, 0.05] {
+                let (mut useful, mut fp, mut shown, mut noise) = (0, 0, 0, 0);
+                for r in &res {
+                    let best = r.cands.iter().map(|c| c.2).fold(0.0f32, f32::max);
+                    if best < gate {
+                        continue;
+                    }
+                    let inc: Vec<_> = r.cands.iter().filter(|c| c.2 >= best - margin).collect();
+                    shown += 1;
+                    noise += inc.iter().filter(|c| !r.expect.contains(&c.0)).count();
+                    if r.expect.is_empty() {
+                        fp += 1;
+                    } else if inc.iter().any(|c| r.expect.contains(&c.0)) {
+                        useful += 1;
+                    }
+                }
+                row += &format!("  m{margin:.2} {useful}/{} · {fp}/{} · {:.1}", pos.len(), neg.len(), noise as f64 / shown.max(1) as f64);
+            }
+            println!("{row}");
+        }
+    } else {
+        sweep(false, &[10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 50.0]);
+    }
+    let _ = std::fs::remove_dir_all(tmp);
+    Ok(())
+}
