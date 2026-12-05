@@ -60,7 +60,14 @@ pub async fn run(mut core: CoreHandle, model: String, provider: String) -> anyho
 
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     terminal.clear()?;
+    // Detect terminal graphics support (kitty, sixel, iTerm2); fall back to coloured half-blocks.
+    let picker = if std::env::var("QWENLAKE_GRAPHICS").is_ok_and(|v| v == "off" || v == "halfblocks") {
+        ratatui_image::picker::Picker::halfblocks()
+    } else {
+        ratatui_image::picker::Picker::from_query_stdio().unwrap_or_else(|_| ratatui_image::picker::Picker::halfblocks())
+    };
     let mut app = app::App::new(core.commands.clone(), model, provider);
+    app.picker = Some(picker);
     if !kbd {
         app.notice(
             "This terminal does not report Shift+Enter separately from Enter. For a newline use Alt+Enter, Ctrl+J, \

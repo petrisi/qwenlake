@@ -54,6 +54,9 @@ pub enum Entry {
         is_error: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<String>,
+        /// Image files shown to the model (e.g. from `read` on an image).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<String>,
     },
     ContextEdit { id: String, kind: EditKind, targets: Vec<String>, replacement: String },
     Usage { model: String, usage: Usage },
@@ -138,6 +141,7 @@ pub fn project(entries: &[Entry], system_prompt: &str) -> Vec<Message> {
     let (replaced, dropped) = (&view.replaced, &view.dropped);
 
     let mut out = vec![Message::system(system_prompt)];
+    let mut tool_images: Vec<String> = vec![];
     let mut pending: Vec<String> = vec![]; // tool call ids awaiting results
 
     let flush_pending = |out: &mut Vec<Message>, pending: &mut Vec<String>| {
@@ -175,12 +179,24 @@ pub fn project(entries: &[Entry], system_prompt: &str) -> Vec<Message> {
                     reasoning: reasoning.clone(),
                     tool_calls: tool_calls.clone(),
                     tool_call_id: None,
+                    images: vec![],
                 });
             }
-            Entry::ToolResult { call_id, output, .. } => {
+            Entry::ToolResult { call_id, output, images, .. } => {
                 if let Some(pos) = pending.iter().position(|p| p == call_id) {
                     pending.remove(pos);
                     out.push(Message::tool_result(call_id.clone(), repl.unwrap_or(output)));
+                    // Tool messages are text-only: images follow the whole batch of results
+                    // as one user message (paths; turned into image parts when requesting).
+                    if repl.is_none() {
+                        tool_images.extend(images.iter().cloned());
+                    }
+                    if pending.is_empty() && !tool_images.is_empty() {
+                        let names: Vec<String> = tool_images.iter().map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()).collect();
+                        let mut m = Message::user(format!("[images returned by the tools above: {}]", names.join(", ")));
+                        m.images = std::mem::take(&mut tool_images);
+                        out.push(m);
+                    }
                 }
             }
             _ => {}
@@ -211,7 +227,7 @@ mod tests {
         let entries = vec![
             Entry::User { id: "u1".into(), text: "hi".into(), source: UserSource::Typed },
             asst("a1", &["c1", "c2"]),
-            Entry::ToolResult { id: "t1".into(), call_id: "c1".into(), name: "shell".into(), output: "ok".into(), is_error: false, diff: None },
+            Entry::ToolResult { id: "t1".into(), call_id: "c1".into(), name: "shell".into(), output: "ok".into(), is_error: false, diff: None , images: vec![]},
             Entry::User { id: "u2".into(), text: "next".into(), source: UserSource::Queued },
         ];
         let m = project(&entries, "sys");
@@ -226,7 +242,7 @@ mod tests {
         let entries = vec![
             Entry::User { id: "u1".into(), text: "load skill".into(), source: UserSource::Typed },
             asst("a1", &["c1"]),
-            Entry::ToolResult { id: "t1".into(), call_id: "c1".into(), name: "skill".into(), output: "HUGE SKILL".into(), is_error: false, diff: None },
+            Entry::ToolResult { id: "t1".into(), call_id: "c1".into(), name: "skill".into(), output: "HUGE SKILL".into(), is_error: false, diff: None , images: vec![]},
             Entry::ContextEdit { id: "e1".into(), kind: EditKind::Unload, targets: vec!["t1".into()], replacement: "[skill unloaded]".into() },
         ];
         let m = project(&entries, "sys");

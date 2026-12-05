@@ -40,6 +40,7 @@ pub async fn write(path: &str, content: &str) -> ToolOutcome {
         output: format!("{verb} {path} ({} lines, +{} −{})", content.lines().count(), s.added, s.removed),
         is_error: false,
         diff: Some(diff),
+        images: vec![],
     }
 }
 
@@ -78,7 +79,7 @@ pub async fn edit(path: &str, old_string: &str, new_string: &str, replace_all: b
     }
     let (diff, s) = unified_diff(path, &old, &new);
     let n = if replace_all { format!("{count} replacements") } else { "1 replacement".into() };
-    ToolOutcome { output: format!("Edited {path}: {n} (+{} −{})", s.added, s.removed), is_error: false, diff: Some(diff) }
+    ToolOutcome { output: format!("Edited {path}: {n} (+{} −{})", s.added, s.removed), is_error: false, diff: Some(diff), images: vec![] }
 }
 
 #[cfg(test)]

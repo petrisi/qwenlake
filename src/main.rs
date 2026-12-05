@@ -2,6 +2,7 @@ mod config;
 mod doctor;
 mod embedcfg;
 mod historycmd;
+mod mediacmd;
 mod skillcmd;
 
 use clap::{Parser, Subcommand};
@@ -85,6 +86,40 @@ enum Cmd {
         #[command(subcommand)]
         action: historycmd::LearnCmd,
     },
+    /// Generate images and videos (QwenCloud media models); files go to the artifacts folder.
+    Gen {
+        #[command(subcommand)]
+        what: mediacmd::GenCmd,
+    },
+    /// Text to speech (qwen-audio-3.0-tts-plus).
+    Tts {
+        text: Option<String>,
+        /// Read the text from a file.
+        #[arg(long)]
+        file: Option<String>,
+        /// longanlingxin (female), longanlufeng (male), or qwen-audio-3.0-tts-plus-<voice>.
+        #[arg(long, default_value = "longanlingxin")]
+        voice: String,
+        /// mp3, wav, pcm, opus
+        #[arg(long, default_value = "mp3")]
+        format: String,
+        /// Speaking rate 0.5-2.0.
+        #[arg(long)]
+        rate: Option<f32>,
+        /// Style instruction, e.g. "calm, warm".
+        #[arg(long)]
+        instruction: Option<String>,
+        /// Output file (default: artifacts folder).
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// Speech to text (qwen-audio-3.0-asr-flash, up to 5 minutes).
+    Asr {
+        file: String,
+        /// Language hint, e.g. en, fi.
+        #[arg(long)]
+        language: Option<String>,
+    },
     /// Retrieval evaluation: measure skill search quality on a query set.
     Eval {
         #[command(subcommand)]
@@ -109,6 +144,12 @@ impl Settings {
         let key = std::env::var(&var).map_err(|_| anyhow::anyhow!("{var} is not set. Export your Token Plan key (sk-sp-…), or run with --mock."))?;
         Ok(OpenAiProvider::new(self.base_url(), key)?)
     }
+    fn media(&self) -> anyhow::Result<mediacmd::Media> {
+        let var = self.cfg.api_key_env.clone().unwrap_or_else(|| "QWENLAKE_API_KEY".into());
+        let key = std::env::var(&var).map_err(|_| anyhow::anyhow!("{var} is not set"))?;
+        Ok(mediacmd::Media { client: ql_media::Client::new(&self.base_url(), &key).map_err(|e| anyhow::anyhow!(e))? })
+    }
+
     fn base_url(&self) -> String {
         std::env::var("QWENLAKE_BASE_URL").ok().or_else(|| self.cfg.base_url.clone()).unwrap_or_else(|| TOKEN_PLAN_BASE.to_string())
     }
@@ -193,6 +234,9 @@ async fn main() -> anyhow::Result<()> {
             historycmd::history(action, &s.cfg, || Ok(Arc::new(s.provider()?) as Arc<dyn Provider>)).await
         }
         Some(Cmd::Learn { action }) => historycmd::learn(action, &s.cfg),
+        Some(Cmd::Gen { what }) => mediacmd::generate(what, &s.media()?).await,
+        Some(Cmd::Tts { text, file, voice, format, rate, instruction, out }) => mediacmd::tts(&s.media()?, text, file, voice, format, rate, instruction, out).await,
+        Some(Cmd::Asr { file, language }) => mediacmd::asr(&s.media()?, file, language).await,
         Some(Cmd::Eval { what }) => skillcmd::eval(what),
         Some(Cmd::Config) => {
             match config::ensure_sample() {

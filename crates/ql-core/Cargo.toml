@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.23.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 dirs = "7.0.0"
 futures = "0.3.34"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 ql-embed = { version = "0.1.0", path = "../ql-embed" }
 ql-memory = { version = "0.1.0", path = "../ql-memory" }
 ql-provider = { version = "0.1.0", path = "../ql-provider" }
@@ -22,6 +24,7 @@ tokio-util = "0.7.20"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 [dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 ql-embed = { path = "../ql-embed" }
 ql-memory = { path = "../ql-memory" }
 ql-skills = { path = "../ql-skills" }

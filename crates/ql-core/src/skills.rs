@@ -79,7 +79,7 @@ pub fn loaded_from_log(entries: &[Entry]) -> Vec<Loaded> {
 }
 
 pub fn execute(lib: &Library, arguments: &str, loaded: &[Loaded], qvec: Option<&[f32]>) -> (ToolOutcome, Option<Effect>) {
-    let ok = |s: String| ToolOutcome { output: s, is_error: false, diff: None };
+    let ok = |s: String| ToolOutcome { output: s, is_error: false, diff: None, images: vec![] };
     let v: Value = match serde_json::from_str(arguments) {
         Ok(v) => v,
         Err(e) => return (ToolOutcome::error(format!("invalid JSON arguments: {e}")), None),
@@ -195,7 +195,7 @@ mod tests {
                 finish_reason: None,
                 interrupted: false,
             },
-            Entry::ToolResult { id: "res1".into(), call_id: cid, name: "skill".into(), output: o.output, is_error: false, diff: None },
+            Entry::ToolResult { id: "res1".into(), call_id: cid, name: "skill".into(), output: o.output, is_error: false, diff: None , images: vec![]},
         ];
         let loaded = loaded_from_log(&entries);
         assert_eq!(loaded.len(), 1);

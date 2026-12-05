@@ -134,6 +134,7 @@ async fn probe_one(p: Arc<dyn Provider>, model: String) -> ProbeResult {
                     reasoning: (!c.reasoning.is_empty()).then(|| c.reasoning.clone()),
                     tool_calls: vec![call.clone()],
                     tool_call_id: None,
+                    images: vec![],
                 };
                 let req = ChatRequest {
                     model: model.clone(),

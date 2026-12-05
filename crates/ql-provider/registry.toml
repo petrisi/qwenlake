@@ -145,6 +145,11 @@ compact = "qwen3.8-flash"
 vision = "qwen3.7-plus"
 utility = "qwen3.8-flash"
 deep_think = "qwen4-max"
+image = "qwen-image-3.0-pro"
+video = "wan3.0-video"
+tts = "qwen-audio-3.0-tts-plus"
+asr = "qwen-audio-3.0-asr-flash"
+realtime = "qwen-audio-3.0-realtime-plus"
 
 [roles.fallback]
 main = "deepseek-v4.1-flash-1017"

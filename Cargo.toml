@@ -21,6 +21,7 @@ dirs = "7.0.0"
 futures = "0.3.34"
 ql-core = { version = "0.1.0", path = "crates/ql-core" }
 ql-embed = { version = "0.1.0", path = "crates/ql-embed" }
+ql-media = { version = "0.1.0", path = "crates/ql-media" }
 ql-memory = { version = "0.1.0", path = "crates/ql-memory" }
 ql-provider = { version = "0.1.0", path = "crates/ql-provider" }
 ql-search = { version = "0.1.0", path = "crates/ql-search" }

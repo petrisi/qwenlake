@@ -28,6 +28,9 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Images (data URIs or URLs once prepared for the request; file paths before that).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl Message {
@@ -38,15 +41,20 @@ impl Message {
         Self::plain(Role::User, t)
     }
     pub fn plain(role: Role, t: impl Into<String>) -> Self {
-        Self { role, content: t.into(), reasoning: None, tool_calls: vec![], tool_call_id: None }
+        Self { role, content: t.into(), reasoning: None, tool_calls: vec![], tool_call_id: None, images: vec![] }
     }
     pub fn tool_result(call_id: impl Into<String>, t: impl Into<String>) -> Self {
-        Self { role: Role::Tool, content: t.into(), reasoning: None, tool_calls: vec![], tool_call_id: Some(call_id.into()) }
+        Self { role: Role::Tool, content: t.into(), reasoning: None, tool_calls: vec![], tool_call_id: Some(call_id.into()), images: vec![] }
     }
 
     /// OpenAI chat-completions wire format.
     pub fn to_wire(&self, replay_reasoning: bool) -> Value {
         let mut m = json!({ "role": self.role, "content": self.content });
+        if !self.images.is_empty() {
+            let mut parts = vec![json!({"type": "text", "text": self.content})];
+            parts.extend(self.images.iter().map(|u| json!({"type": "image_url", "image_url": {"url": u}})));
+            m["content"] = json!(parts);
+        }
         if replay_reasoning {
             if let Some(r) = &self.reasoning {
                 m["reasoning_content"] = json!(r);

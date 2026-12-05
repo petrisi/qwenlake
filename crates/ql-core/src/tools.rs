@@ -59,7 +59,9 @@ pub fn definitions(shell: ShellKind) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "read".into(),
-            description: "Read a text file. Returns numbered lines. Use offset/limit for large files.".into(),
+            description: "Read a text file (numbered lines; use offset/limit for large files) or view an image file \
+                          (png, jpg, webp, gif, bmp: the image is shown to you)."
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -106,11 +108,13 @@ pub struct ToolOutcome {
     pub is_error: bool,
     /// Unified diff for file-changing tools (shown in the UI, not sent to the model).
     pub diff: Option<String>,
+    /// Image files to show the model (vision).
+    pub images: Vec<String>,
 }
 
 impl ToolOutcome {
     pub fn error(msg: String) -> Self {
-        Self { output: msg, is_error: true, diff: None }
+        Self { output: msg, is_error: true, diff: None, images: vec![] }
     }
 }
 
@@ -134,6 +138,17 @@ pub async fn execute(
         }
         "read" => {
             let Some(path) = args["path"].as_str() else { return err("missing `path`".into()) };
+            if crate::vision::is_image(path) {
+                return match crate::vision::dimensions(path) {
+                    Some((w, h)) => ToolOutcome {
+                        output: format!("Image {path} ({w}×{h}). It is attached for you to view."),
+                        is_error: false,
+                        diff: None,
+                        images: vec![path.to_string()],
+                    },
+                    None => err(format!("{path}: not a readable image")),
+                };
+            }
             let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
             let limit = args["limit"].as_u64().unwrap_or(2000) as usize;
             match tokio::fs::read(path).await {
@@ -150,7 +165,7 @@ pub async fn execute(
                     if offset - 1 + limit < total {
                         out.push_str(&format!("[… {} more lines; total {total}]\n", total - (offset - 1 + limit)));
                     }
-                    ToolOutcome { output: truncate_middle(&out, MAX_OUTPUT_CHARS), is_error: false, diff: None }
+                    ToolOutcome { output: truncate_middle(&out, MAX_OUTPUT_CHARS), is_error: false, diff: None, images: vec![] }
                 }
                 Err(e) => err(format!("{path}: {e}")),
             }
@@ -172,7 +187,7 @@ pub async fn execute(
 }
 
 fn err(msg: String) -> ToolOutcome {
-    ToolOutcome { output: msg, is_error: true, diff: None }
+    ToolOutcome { output: msg, is_error: true, diff: None, images: vec![] }
 }
 
 async fn run_shell(
@@ -238,7 +253,7 @@ async fn run_shell(
     match status {
         Some(Ok(st)) => {
             let code = st.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into());
-            ToolOutcome { output: format!("{output}\n[exit code: {code}]"), is_error: !st.success(), diff: None }
+            ToolOutcome { output: format!("{output}\n[exit code: {code}]"), is_error: !st.success(), diff: None, images: vec![] }
         }
         Some(Err(e)) => err(format!("{output}\n[wait failed: {e}]")),
         None if cancel.is_cancelled() => err(format!("{output}\n[cancelled by user]")),

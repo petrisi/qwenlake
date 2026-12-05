@@ -3,7 +3,7 @@
 Interactive terminal agent harness for QwenCloud (coding + system maintenance). See
 [docs/DESIGN.md](docs/DESIGN.md) for the design and decisions.
 
-Status: **M2 + subagents**: full minimal toolset (`shell`, `read`, `edit`, `write`, `skill`, `agent`), skill
+Status: **M3 media + subagents**: full minimal toolset (`shell`, `read`, `edit`, `write`, `skill`, `agent`), skill
 library, cross-session memory, local semantic search, on top of prototype P3: streaming agent loop with reasoning; tools `shell`, `read`, `edit`, `write`;
 message queue injected at step boundaries; cancel; automatic context compaction; `!cmd` user shell;
 markdown rendering; diffs in the side pane; keyboard browsing of tool calls; TOML config + model
@@ -32,6 +32,11 @@ export QWENLAKE_API_KEY=sk-sp-...          # Token Plan key
 ./target/release/qwenlake skill paths|list|search <q>|show <name>|validate [dir]|eject <name>
 ./target/release/qwenlake eval skills --library eval/skills/library --set eval/skills/queries.toml [--compare granite]
 ./target/release/qwenlake models install [--reranker] | status   # local search models (verified downloads)
+./target/release/qwenlake gen image "<prompt>" [--size 1024*1024] [--image ref.png] [--model wan2.7-image]
+./target/release/qwenlake gen video "<prompt>" [--resolution 720P] [--duration 5] [--image first.png] [--detach]
+./target/release/qwenlake gen status <task_id> [--wait]
+./target/release/qwenlake tts "<text>" [--voice longanlingxin] [--out file.mp3]
+./target/release/qwenlake asr recording.mp3 [--language en]
 ./target/release/qwenlake history search <q> [--here] | show <id> [--full] | digest <id>|--missing | reindex | paths
 ./target/release/qwenlake learn add "<fact>" --subject a,b [--host h] [--scope project] [--update id] | search | list | verify | rm
 ```
@@ -70,6 +75,9 @@ cargo test --workspace
 QL_LIVE_MODEL=qwen4-max cargo test -p ql-core --test live -- --ignored --nocapture
 # skill discovery: search → load → follow → unload (QL_HINTS=1 enables turn-start hints)
 QL_LIVE_MODEL=qwen3.8-flash cargo test -p ql-core --test live live_skill -- --ignored --nocapture
+# vision and media: read an image; generate an image via skill + CLI and check it with vision
+QL_LIVE_MODEL=qwen4-max cargo test -p ql-core --test live live_vision -- --ignored --nocapture
+cargo build && cargo test -p ql-core --test live live_agent_generates -- --ignored --nocapture
 # subagents: parent fans out one subagent per service in parallel and combines the reports
 QL_LIVE_MODEL=qwen4-max cargo test -p ql-core --test live live_subagents -- --ignored --nocapture
 # cross-session memory: session A explores, session B must go straight to the remembered file
@@ -109,6 +117,22 @@ accurate here. Hints use cosine similarity (skills ≥ 0.74, history ≥ 0.75): 
 scored ≥ 0.74, off-topic queries ≤ 0.71. Embeddings are cached by content hash
 (`~/.cache/qwenlake/embeddings`); models live in `~/.local/share/qwenlake/models`
 (`QWENLAKE_MODELS_DIR` overrides). ONNX Runtime is linked statically.
+
+## Media and vision
+
+All media models run on the same Token Plan key (DashScope-native endpoints on the Token Plan host):
+images (qwen-image-3.0-pro, wan2.7-image/-pro; sync), video (wan3.0-video, happyhorse-1.1-t2v/i2v;
+async task + polling), text-to-speech (qwen-audio-3.0-tts-plus) and speech recognition
+(qwen-audio-3.0-asr-flash). Local inputs are sent as data URIs; results (24 h URLs) are downloaded
+immediately into a per-session artifacts folder (`~/.local/share/qwenlake/artifacts/<session>`), and
+the CLI prints `[artifact] <path>`. The agent uses them through built-in skills (`image-generation`,
+`video-generation`, `speech-audio`). Media model defaults are registry roles `image`, `video`, `tts`,
+`asr`.
+
+Vision: `read` on an image file shows it to the model (downscaled to ≤1280 px, JPEG). Models
+without vision get a note instead. Generated and viewed images are drawn inline in the conversation
+and in the side pane: kitty, sixel or iTerm2 graphics when the terminal supports them, coloured
+half-blocks otherwise (`QWENLAKE_GRAPHICS=off` forces half-blocks).
 
 ## Subagents
 

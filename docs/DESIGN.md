@@ -273,5 +273,15 @@ Prototypes:
   requests across parent and children. Live 2026-12-05: qwen4-max and qwen3.8-flash parents each
   ran 3 deepseek-v4.1-flash-1017 subagents in parallel (3 concurrent), correct combined result,
   parent context ≤ 5.6k tokens, ~41 s.
+- **M3** (done): `ql-media` (image sync, video async submit/poll with backoff, TTS, ASR; data URIs;
+  immediate download), CLI `gen image|video|status`, `tts`, `asr` printing `[artifact]` lines,
+  per-session artifacts folder via `QWENLAKE_ARTIFACTS`, media roles in the registry, built-in
+  skills `image-generation`, `video-generation`, `speech-audio`; vision (`read` on images → image
+  parts after the tool batch, downscaled JPEG data URIs, note for non-vision models); inline images
+  with ratatui-image (terminal protocol probe, half-block fallback). Live 2026-12-05:
+  qwen-image-3.0-pro 1024² in 56 s, wan2.7-image 19 s, wan3.0-video 480P/2 s in 99 s, TTS→ASR round
+  trips exact; vision on qwen4-max and qwen3.8-flash; agent loads skill, generates, copies and
+  verifies an image with vision. Not done: background jobs pane for video (CLI waits or
+  `--detach` + `gen status`); TTS playback (M4).
 - Known gaps: Windows untested (cross-check blocked by aws-lc needing mingw; add Windows CI);
   Shift+Enter needs kitty keyboard protocol (fallbacks: Alt+Enter, Ctrl+J, `\`+Enter).

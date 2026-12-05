@@ -10,6 +10,7 @@ pub mod sessions;
 pub mod skills;
 pub mod subagent;
 pub mod tools;
+pub mod vision;
 
 use log::{Entry, SessionLog, UserSource, new_id, project};
 use ql_provider::{ChatRequest, Provider, StreamEvent, ToolCall, Usage, models};
@@ -404,6 +405,16 @@ impl Agent {
             ("QWENLAKE_SESSION_ID".into(), self.log.id.clone()),
             ("QWENLAKE_PROJECT".into(), self.project.clone()),
             ("QWENLAKE_MODEL".into(), self.cfg.model.clone()),
+            (
+                "QWENLAKE_ARTIFACTS".into(),
+                dirs::data_local_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("qwenlake")
+                    .join("artifacts")
+                    .join(&self.log.id)
+                    .display()
+                    .to_string(),
+            ),
         ]);
         let Some(mc) = self.cfg.memory.clone() else { return };
         let (provider, ev, mem, current) = (self.provider.clone(), self.ev.clone(), self.memory.clone(), self.log.id.clone());
@@ -708,7 +719,8 @@ impl Agent {
 
     async fn request(&mut self) -> Step {
         let info = models::lookup(&self.cfg.model);
-        let messages = project(&self.log.entries, &self.system_prompt());
+        let mut messages = project(&self.log.entries, &self.system_prompt());
+        vision::prepare(&mut messages, info.map(|i| i.vision).unwrap_or(false));
         self.last_request_chars = message_chars(&messages);
         let req = ChatRequest {
             model: self.cfg.model.clone(),
@@ -1051,7 +1063,7 @@ impl Agent {
             name: call.name.clone(),
             output: out.output.clone(),
             is_error: out.is_error,
-            diff: None,
+            diff: None, images: vec![],
         });
         self.emit(Event::ToolFinished { call_id: call.id, is_error: out.is_error, output: out.output, diff: None });
         if let Some(skills::Effect::Unload { name, note }) = &effect {
@@ -1200,7 +1212,7 @@ impl Agent {
                 name: call.name.clone(),
                 output: outcome.output.clone(),
                 is_error: outcome.is_error,
-                diff: outcome.diff.clone(),
+                diff: outcome.diff.clone(), images: outcome.images.clone(),
             });
             self.emit(Event::ToolFinished { call_id: call.id, is_error: outcome.is_error, output: outcome.output, diff: outcome.diff });
             if cancelled {
@@ -1284,7 +1296,7 @@ impl Agent {
         for (c, r) in calls.into_iter().zip(by_index) {
             let r = r.unwrap_or(subagent::ChildResult { report: "subagent did not run".into(), session: String::new(), tool_calls: 0, is_error: true });
             let output = format!("{}\n\n[subagent session {} · {} tool calls]", r.report, r.session, r.tool_calls);
-            self.record(Entry::ToolResult { id: new_id(), call_id: c.id.clone(), name: c.name.clone(), output: output.clone(), is_error: r.is_error, diff: None });
+            self.record(Entry::ToolResult { id: new_id(), call_id: c.id.clone(), name: c.name.clone(), output: output.clone(), is_error: r.is_error, diff: None , images: vec![]});
             self.emit(Event::ToolFinished { call_id: c.id, is_error: r.is_error, output, diff: None });
         }
         if cancelled {
@@ -1313,7 +1325,7 @@ impl Agent {
                 name: c.name.clone(),
                 output: o.output.clone(),
                 is_error: o.is_error,
-                diff: None,
+                diff: None, images: o.images.clone(),
             });
             self.emit(Event::ToolFinished { call_id: c.id, is_error: o.is_error, output: o.output, diff: None });
         }

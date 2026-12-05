@@ -231,7 +231,7 @@ mod tests {
                 finish_reason: None,
                 interrupted: false,
             },
-            Entry::ToolResult { id: new_id(), call_id: cid, name: "shell".into(), output: "x".repeat(1000), is_error: false, diff: None },
+            Entry::ToolResult { id: new_id(), call_id: cid, name: "shell".into(), output: "x".repeat(1000), is_error: false, diff: None , images: vec![]},
         )
     }
     fn start() -> Entry {

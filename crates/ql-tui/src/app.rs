@@ -38,7 +38,30 @@ struct ToolView {
     arguments: String,
     output: String,
     diff: Option<String>,
+    /// Image files produced or viewed by this call (shown inline).
+    images: Vec<String>,
     status: ToolStatus,
+}
+
+/// Rows reserved for an inline image in the conversation.
+const IMG_ROWS: usize = 14;
+
+/// Images a tool call produced (`[artifact] <path>` lines) or viewed (`read` of an image).
+fn extract_images(name: &str, arguments: &str, output: &str) -> Vec<String> {
+    let is_img = |p: &str| {
+        let l = p.to_ascii_lowercase();
+        [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"].iter().any(|e| l.ends_with(e)) && std::path::Path::new(p).is_file()
+    };
+    let mut v: Vec<String> = output.lines().filter_map(|l| l.trim().strip_prefix("[artifact] ")).map(|p| p.trim().to_string()).filter(|p| is_img(p)).collect();
+    if name == "read" && output.starts_with("Image ") {
+        if let Some(p) = serde_json::from_str::<serde_json::Value>(arguments).ok().and_then(|a| a["path"].as_str().map(String::from)) {
+            if is_img(&p) {
+                v.push(p);
+            }
+        }
+    }
+    v.dedup();
+    v
 }
 
 #[derive(PartialEq)]
@@ -81,6 +104,10 @@ pub struct App {
     ctx_used: u64,
     ctx_limit: u64,
     skills_loaded: Vec<(String, usize)>,
+    /// Terminal graphics (kitty / sixel / iTerm2 / halfblocks); None disables inline images.
+    pub picker: Option<ratatui_image::picker::Picker>,
+    img_cache: HashMap<String, Option<ratatui_image::protocol::StatefulProtocol>>,
+    img_slots: Vec<(usize, String)>,
     side_tool: Option<String>,
     side_scroll: usize,
     conv_scroll: usize,
@@ -125,6 +152,9 @@ impl App {
             ctx_used: 0,
             ctx_limit: 0,
             skills_loaded: vec![],
+            picker: None,
+            img_cache: HashMap::new(),
+            img_slots: vec![],
             side_tool: None,
             side_scroll: 0,
             conv_scroll: 0,
@@ -191,7 +221,7 @@ impl App {
                 }
             }
             Event::ToolStarted { call_id, name, arguments } => {
-                self.tools.insert(call_id.clone(), ToolView { name, arguments, output: String::new(), diff: None, status: ToolStatus::Running });
+                self.tools.insert(call_id.clone(), ToolView { name, arguments, output: String::new(), diff: None, images: vec![], status: ToolStatus::Running });
                 self.tool_order.push(call_id.clone());
                 self.items.push(Item::Tool(call_id.clone()));
                 if self.side_visible {
@@ -210,6 +240,7 @@ impl App {
                     t.status = if is_error { ToolStatus::Failed } else { ToolStatus::Ok };
                     t.output = if t.name == "agent" { format!("{}\n── report ──\n{output}", t.output.trim_end()) } else { output };
                     t.diff = diff;
+                    t.images = extract_images(&t.name, &t.arguments, &t.output);
                 }
                 if has_diff && !self.side_user_closed {
                     self.side_visible = true;
@@ -270,7 +301,7 @@ impl App {
         let label = if before > 0 { format!("context ~{} → ~{} tokens", fmt_k(before), fmt_k(after)) } else { "context compacted".into() };
         self.tools.insert(
             call_id.clone(),
-            ToolView { name: "compact".into(), arguments: serde_json::json!({ "command": label }).to_string(), output: summary, diff: None, status: ToolStatus::Ok },
+            ToolView { name: "compact".into(), arguments: serde_json::json!({ "command": label }).to_string(), output: summary, diff: None, images: vec![], status: ToolStatus::Ok },
         );
         self.tool_order.push(call_id.clone());
         self.items.push(Item::Tool(call_id));
@@ -290,6 +321,7 @@ impl App {
                 arguments: serde_json::json!({ "command": cmd }).to_string(),
                 output,
                 diff: None,
+                images: vec![],
                 status: if failed { ToolStatus::Failed } else { ToolStatus::Ok },
             },
         );
@@ -321,7 +353,7 @@ impl App {
                     for c in tool_calls {
                         self.tools.insert(
                             c.id.clone(),
-                            ToolView { name: c.name, arguments: c.arguments, output: String::new(), diff: None, status: ToolStatus::Failed },
+                            ToolView { name: c.name, arguments: c.arguments, output: String::new(), diff: None, images: vec![], status: ToolStatus::Failed },
                         );
                         self.tool_order.push(c.id.clone());
                         self.items.push(Item::Tool(c.id));
@@ -332,6 +364,7 @@ impl App {
                 }
                 Entry::ToolResult { call_id, output, is_error, diff, .. } => {
                     if let Some(t) = self.tools.get_mut(&call_id) {
+                        t.images = extract_images(&t.name, &t.arguments, &output);
                         t.output = output;
                         t.diff = diff;
                         t.status = if is_error { ToolStatus::Failed } else { ToolStatus::Ok };
@@ -623,6 +656,7 @@ impl App {
         let w = inner.width as usize;
         let mut lines: Vec<Line> = vec![];
         let mut owner: Vec<Option<String>> = vec![];
+        let mut slots: Vec<(usize, String)> = vec![];
         let push = |lines: &mut Vec<Line<'static>>, owner: &mut Vec<Option<String>>, l: Line<'static>, o: Option<String>| {
             lines.push(l);
             owner.push(o);
@@ -689,6 +723,15 @@ impl App {
                         header.spans.insert(0, Span::styled("▶", Style::default().fg(ACCENT)));
                     }
                     push(&mut lines, &mut owner, header, Some(id.clone()));
+                    if self.picker.is_some() {
+                        for img in t.images.iter().take(2) {
+                            push(&mut lines, &mut owner, Line::styled(format!("  🖼 {img}"), Style::default().fg(DIM)), Some(id.clone()));
+                            slots.push((lines.len(), img.clone()));
+                            for _ in 0..IMG_ROWS {
+                                push(&mut lines, &mut owner, Line::raw(""), Some(id.clone()));
+                            }
+                        }
+                    }
                     if expanded {
                         let body = if t.name == "compact" { t.output.clone() } else { t.diff.clone().unwrap_or_else(|| t.output.clone()) };
                         let all: Vec<&str> = body.trim_end().lines().collect();
@@ -781,10 +824,27 @@ impl App {
         self.line_owner = owner;
         let visible: Vec<Line> = lines.into_iter().skip(top).take(h).collect();
         f.render_widget(Paragraph::new(visible), inner);
+        // Inline images: draw those whose reserved rows are fully on screen.
+        for (start, path) in &slots {
+            if *start >= top && start + IMG_ROWS <= top + h {
+                let r = Rect { x: inner.x + 2, y: inner.y + (start - top) as u16, width: inner.width.saturating_sub(2).min(72), height: IMG_ROWS as u16 };
+                self.draw_image(f, r, path);
+            }
+        }
+        self.img_slots = slots;
         if self.conv_scroll > 0 {
             let tag = format!(" ↓ {} more ", self.conv_scroll);
             let r = Rect { x: inner.right().saturating_sub(tag.len() as u16 + 1), y: inner.bottom().saturating_sub(1), width: tag.len() as u16, height: 1 };
             f.render_widget(Paragraph::new(Span::styled(tag, Style::default().fg(Color::Black).bg(WARN))), r);
+        }
+    }
+
+    fn draw_image(&mut self, f: &mut Frame, r: Rect, path: &str) {
+        let Some(picker) = &self.picker else { return };
+        let entry = self.img_cache.entry(path.to_string()).or_insert_with(|| image::open(path).ok().map(|img| picker.new_resize_protocol(img)));
+        match entry {
+            Some(proto) => f.render_stateful_widget(ratatui_image::StatefulImage::default(), r, proto),
+            None => f.render_widget(Paragraph::new(Span::styled("(cannot display image)", Style::default().fg(ERR))), r),
         }
     }
 
@@ -808,9 +868,18 @@ impl App {
             .title(Line::styled(title, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
             .title(Line::styled(idx, Style::default().fg(DIM)).centered())
             .title(Line::styled("[x]", Style::default().fg(ERR)).right_aligned());
-        let inner = block.inner(area);
+        let mut inner = block.inner(area);
         f.render_widget(block, area);
         self.rects.side_close = Some(Rect { x: area.right().saturating_sub(4), y: area.y, width: 3, height: 1 });
+        // Image preview at the top of the side pane.
+        let preview = tool.and_then(|(_, t)| t.images.first().cloned()).filter(|_| self.picker.is_some());
+        if let Some(img) = preview {
+            let ih = (inner.height / 2).clamp(6, 24);
+            let r = Rect { height: ih, ..inner };
+            self.draw_image(f, r, &img);
+            inner = Rect { y: inner.y + ih + 1, height: inner.height.saturating_sub(ih + 1), ..inner };
+        }
+        let tool = self.side_tool.as_ref().and_then(|id| self.tools.get(id).map(|t| (id, t)));
 
         let w = inner.width as usize;
         let mut lines: Vec<Line> = vec![];
@@ -1175,5 +1244,26 @@ mod tests {
         assert!(sc.contains("loaded (~1.0k tokens)"));
         assert!(sc.contains("skills: nfs-debug 1.0k"));
         assert!(sc.contains("suggested to the agent: nfs-debug"));
+    }
+
+    #[test]
+    fn renders_generated_image_inline_and_in_side_pane() {
+        let img = std::env::temp_dir().join(format!("ql-ui-img-{}.png", std::process::id()));
+        image::RgbImage::from_pixel(64, 64, image::Rgb([220, 30, 30])).save(&img).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        let mut term = Terminal::new(TestBackend::new(110, 40)).unwrap();
+        app.on_core(Event::ToolStarted { call_id: "g1".into(), name: "shell".into(), arguments: r#"{"command":"qwenlake gen image \"red square\""}"#.into() });
+        app.on_core(Event::ToolFinished { call_id: "g1".into(), is_error: false, output: format!("[artifact] {}\n1 image(s)\n[exit code: 0]", img.display()), diff: None });
+        term.draw(|f| app.draw(f)).unwrap();
+        let sc = screen(&term);
+        assert!(sc.contains("🖼"), "{sc}");
+        assert!(sc.contains('▀') || sc.contains('▄') || sc.contains('█'), "image should render as half-blocks:\n{sc}");
+        // the image cell colors come from the picture
+        let buf = term.backend().buffer();
+        let red = (0..buf.area.height).flat_map(|y| (0..buf.area.width).map(move |x| (x, y))).any(|(x, y)| matches!(buf[(x, y)].fg, Color::Rgb(r, g, _) if r > 180 && g < 80));
+        assert!(red, "expected red image cells");
+        let _ = std::fs::remove_file(img);
     }
 }

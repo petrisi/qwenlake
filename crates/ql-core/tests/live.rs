@@ -461,3 +461,127 @@ async fn live_subagents_parallel() {
         assert!(summary.contains(&format!("{name}: port {port}, db {db}")), "missing {name}");
     }
 }
+
+/// Vision: `read` on an image shows it to a vision model.
+#[tokio::test]
+#[ignore]
+async fn live_vision_read_image() {
+    let key = std::env::var("QWENLAKE_API_KEY").expect("QWENLAKE_API_KEY");
+    let model = std::env::var("QL_LIVE_MODEL").unwrap_or_else(|_| "qwen4-max".into());
+    let dir = std::env::temp_dir().join(format!("ql-vis-{}", ql_core::log::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shape.png");
+    let mut img = image::RgbImage::from_pixel(400, 300, image::Rgb([20, 40, 200]));
+    for x in 150..250 {
+        for y in 100..200 {
+            img.put_pixel(x, y, image::Rgb([220, 20, 20]));
+        }
+    }
+    img.save(&path).unwrap();
+    let p = Arc::new(OpenAiProvider::new(TOKEN_PLAN_BASE, key).unwrap());
+    let cfg = CoreConfig {
+        model: model.clone(),
+        shell: ShellKind::platform_default(),
+        cwd: dir.clone(),
+        sessions_dir: None,
+        resume: None,
+        effort: None,
+        compact_at: 160_000,
+        keep_recent_tokens: 20_000,
+        skills: None,
+        skill_hint_min_score: None,
+        memory: None,
+        embeddings: None,
+        subagent: None,
+        max_steps: None,
+        role_prompt: None,
+        shared_embedder: None,
+        metadata: Default::default(),
+    };
+    let mut h = ql_core::spawn(p, cfg);
+    h.commands
+        .send(Command::Submit(format!("Look at {} with the read tool. In one short sentence: what shape and which two colors do you see?", path.display())))
+        .unwrap();
+    let (mut text, mut idle) = (String::new(), 0);
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(120), h.events.recv()).await {
+        match ev {
+            Event::TextDelta(d) => text.push_str(&d),
+            Event::Error(e) => panic!("{e}"),
+            Event::State(AgentState::Idle) => {
+                idle += 1;
+                if idle == 2 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    eprintln!("model={model} reply={text:?}");
+    let t = text.to_lowercase();
+    assert!(t.contains("red") && t.contains("blue") && t.contains("square"));
+}
+
+/// Media: the agent generates an image via the built-in skill + CLI, then inspects it with vision.
+/// Needs `cargo build` (the agent runs the `qwenlake` binary).
+#[tokio::test]
+#[ignore]
+async fn live_agent_generates_and_checks_image() {
+    let key = std::env::var("QWENLAKE_API_KEY").expect("QWENLAKE_API_KEY");
+    let model = std::env::var("QL_LIVE_MODEL").unwrap_or_else(|_| "qwen4-max".into());
+    let dir = std::env::temp_dir().join(format!("ql-gen-{}", ql_core::log::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug");
+    unsafe { std::env::set_var("PATH", format!("{}:{}", bin.canonicalize().unwrap().display(), std::env::var("PATH").unwrap_or_default())) };
+    let lib = ql_skills::Library::load(ql_skills::builtin::BUILTIN, &[]);
+    let p = Arc::new(OpenAiProvider::new(TOKEN_PLAN_BASE, key).unwrap());
+    let cfg = CoreConfig {
+        model: model.clone(),
+        shell: ShellKind::platform_default(),
+        cwd: dir.clone(),
+        sessions_dir: Some(dir.join("sessions")),
+        resume: None,
+        effort: None,
+        compact_at: 160_000,
+        keep_recent_tokens: 20_000,
+        skills: Some(Arc::new(lib)),
+        skill_hint_min_score: Some(8.0),
+        memory: None,
+        embeddings: None,
+        subagent: None,
+        max_steps: None,
+        role_prompt: None,
+        shared_embedder: None,
+        metadata: Default::default(),
+    };
+    let mut h = ql_core::spawn(p, cfg);
+    h.commands
+        .send(Command::Submit(format!(
+            "Make a picture of a single green apple on a white table and save a copy as {}/apple.png. \
+             Then look at it and tell me in one sentence whether it matches the request.",
+            dir.display()
+        )))
+        .unwrap();
+    let (mut tools, mut text, mut idle) = (vec![], String::new(), 0);
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(300), h.events.recv()).await {
+        match ev {
+            Event::ToolStarted { name, arguments, .. } => {
+                eprintln!("  {name} {}", arguments.chars().take(140).collect::<String>());
+                tools.push(format!("{name} {arguments}"));
+            }
+            Event::TextDelta(d) => text.push_str(&d),
+            Event::Error(e) => panic!("{e}"),
+            Event::State(AgentState::Idle) => {
+                idle += 1;
+                if idle == 2 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    eprintln!("model={model} reply={:?}", text.trim());
+    assert!(tools.iter().any(|t| t.contains("qwenlake gen image")), "should use the CLI");
+    assert!(dir.join("apple.png").is_file(), "copy saved");
+    assert!(tools.iter().any(|t| t.starts_with("read ") && t.contains(".png")), "should look at the image");
+    assert!(text.to_lowercase().contains("apple"));
+}
