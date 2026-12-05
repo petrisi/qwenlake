@@ -133,11 +133,24 @@ Explicit `cache_control` breakpoints: (1) end of system prompt + tool definition
 last compaction summary, (3) rolling breakpoint on the latest stable message. Context edits before a
 breakpoint invalidate the cache; the UI shows this cost. Breakpoint count/TTL per model in registry.
 
-### 5.5 Compaction
+### 5.5 Compaction [implemented]
 
-Triggered at a configurable token threshold (well below the model window, default 160k, for cost).
-The digest role writes a structured summary; a `ContextEdit::Compact` replaces the range. The same
-summary seeds the session digest.
+Trigger: estimated context ≥ `compact_at` (default 160k, capped at 75% of the model window), checked
+at every step boundary; or `/compact [focus]`. Estimate = last usage (prompt + completion) + new
+chars/3; tool-schema overhead is measured from usage.
+
+Plan: split at the earliest step boundary (User or Assistant entry) whose tail fits
+`keep_recent_tokens`; everything before is compacted. Never splits a tool call from its result.
+
+Summary: `compact` role model, fixed sections (Goal, Current state, Next steps, Key facts, Files,
+Decisions, Dead ends, Open questions). Input transcript honours earlier edits, so repeated
+compactions merge the previous summary. Large tool outputs are middle-truncated for the summarizer.
+
+Result: `ContextEdit::Compact` anchored at the session start; projection emits one user message =
+header (continue from Next steps, don't ask the user to repeat, re-read files for exact contents) +
+summary + all user messages verbatim (budgeted, first message favoured). Rejected if the summary is
+malformed or the context would not shrink by ≥10%; backoff prevents loops. The turn continues.
+The same summary will seed the session digest (M2).
 
 ### 5.6 Core ↔ UI boundary
 
@@ -219,5 +232,11 @@ Prototypes:
   session resume. Live probe 2026-12-05: all 14 text models pass streaming, reasoning parsing,
   tool call + round trip; read→edit→read verified live on qwen3.8-flash, qwen4-max,
   deepseek-v4.1-flash-1017.
+- **P3** (done): compaction (structured summary + verbatim user messages + verbatim recent tail,
+  step-boundary split, merge on repeat, no-shrink guard, `/compact [focus]`, context meter);
+  `!cmd` user shell (output joins context, no turn); keyboard browsing of tool calls (Alt+↑/↓,
+  Ctrl+O); parallel `read` calls; system prompt without time-of-day (prompt-cache stability).
+  Live eval 2026-12-05 (10 files, forced mid-task compaction ×2): qwen3.8-flash, qwen4-max,
+  deepseek-v4.1-flash-1017 all finished correctly with no re-reads and no questions to the user.
 - Known gaps: Windows untested (cross-check blocked by aws-lc needing mingw; add Windows CI);
   Shift+Enter needs kitty keyboard protocol (fallbacks: Alt+Enter, Ctrl+J, `\`+Enter).

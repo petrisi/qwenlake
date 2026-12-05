@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use ql_provider::{Message, Role, ToolCall, Usage};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -14,6 +14,8 @@ pub enum UserSource {
     Queued,
     Voice,
     Job,
+    /// A shell command the user ran with `!cmd`; text holds command and output.
+    Shell,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -130,16 +132,8 @@ impl SessionLog {
 ///   tool_call_id so the transcript stays valid.)
 /// - Every assistant tool call gets exactly one tool result; missing ones become "cancelled".
 pub fn project(entries: &[Entry], system_prompt: &str) -> Vec<Message> {
-    let mut replaced: std::collections::HashMap<&str, &str> = Default::default();
-    let mut dropped: HashSet<&str> = Default::default();
-    for e in entries {
-        if let Entry::ContextEdit { targets, replacement, .. } = e {
-            if let Some((first, rest)) = targets.split_first() {
-                replaced.insert(first.as_str(), replacement.as_str());
-                dropped.extend(rest.iter().map(String::as_str));
-            }
-        }
-    }
+    let view = crate::compact::View::of(entries);
+    let (replaced, dropped) = (&view.replaced, &view.dropped);
 
     let mut out = vec![Message::system(system_prompt)];
     let mut pending: Vec<String> = vec![]; // tool call ids awaiting results
@@ -152,6 +146,11 @@ pub fn project(entries: &[Entry], system_prompt: &str) -> Vec<Message> {
 
     for e in entries {
         let id = e.id().unwrap_or("");
+        if let Some(summary) = view.anchors.get(id) {
+            flush_pending(&mut out, &mut pending);
+            out.push(Message::user(*summary));
+            continue;
+        }
         if dropped.contains(id) {
             continue;
         }

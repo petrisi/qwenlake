@@ -165,7 +165,17 @@ async fn main() -> anyhow::Result<()> {
                 (Some(_), _, None) | (None, true, None) => anyhow::bail!("sessions are not saved (--no-save)"),
                 _ => None,
             };
-            let cfg = CoreConfig { model: model.clone(), shell, cwd, sessions_dir, resume, effort, metadata };
+            let cfg = CoreConfig {
+                model: model.clone(),
+                shell,
+                cwd,
+                sessions_dir,
+                resume,
+                effort,
+                compact_at: s.cfg.compact_at.unwrap_or(160_000),
+                keep_recent_tokens: s.cfg.keep_recent_tokens.unwrap_or(20_000),
+                metadata,
+            };
             let name = provider.name().to_string();
             let core = ql_core::spawn(provider, cfg);
             ql_tui::run(core, model, name).await

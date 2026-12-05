@@ -1,6 +1,7 @@
 //! qwenlake core: session log, context projection, agent turn loop with queue and cancellation.
 //! The core never depends on the UI: it takes `Command`s and emits `Event`s.
 
+pub mod compact;
 pub mod fileops;
 pub mod log;
 pub mod sessions;
@@ -26,6 +27,12 @@ pub enum Command {
     /// Continue sending queued messages after a cancel paused the queue.
     ResumeQueue,
     SetModel(String),
+    /// Compact the context now (or at the next step boundary if busy), with optional focus hint.
+    Compact(Option<String>),
+    /// Run a shell command typed by the user (`!cmd`); output joins the model's context.
+    UserShell(String),
+    /// Internal: a user shell command finished; payload is the context text.
+    ShellDone(String),
     Shutdown,
 }
 
@@ -36,6 +43,7 @@ pub enum AgentState {
     Thinking,
     Responding,
     RunningTool(String),
+    Compacting,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +62,9 @@ pub enum Event {
     QueueChanged { items: Vec<String>, paused: bool },
     QueuePopped(String),
     Usage { last: Usage, total: Usage },
+    /// Estimated context size vs. the auto-compaction threshold.
+    Context { used: u64, limit: u64 },
+    Compacted { call_id: String, summary: String, before: u64, after: u64 },
     ModelChanged(String),
     Notice(String),
     Error(String),
@@ -70,6 +81,10 @@ pub struct CoreConfig {
     pub resume: Option<PathBuf>,
     /// Reasoning effort (only sent if the model supports the value).
     pub effort: Option<String>,
+    /// Auto-compact when the context reaches this many tokens (capped at 75% of the model window).
+    pub compact_at: u64,
+    /// Recent context kept verbatim after compaction (tokens, approximate).
+    pub keep_recent_tokens: u64,
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
@@ -86,8 +101,9 @@ pub struct CoreHandle {
 pub fn spawn(provider: Arc<dyn Provider>, cfg: CoreConfig) -> CoreHandle {
     let (ctx, crx) = mpsc::unbounded_channel();
     let (etx, erx) = mpsc::unbounded_channel();
+    let ctx2 = ctx.clone();
     let task = tokio::spawn(async move {
-        let mut agent = Agent::new(provider, cfg, crx, etx);
+        let mut agent = Agent::new(provider, cfg, crx, ctx2, etx);
         agent.run().await;
     });
     CoreHandle { commands: ctx, events: erx, task }
@@ -101,8 +117,23 @@ struct Agent {
     queue_paused: bool,
     total: Usage,
     cmd_rx: mpsc::UnboundedReceiver<Command>,
+    cmd_tx: mpsc::UnboundedSender<Command>,
     ev: mpsc::UnboundedSender<Event>,
     shutdown: bool,
+    busy: bool,
+    /// Prompt tokens of the last request (+ its completion), and chars appended since.
+    last_ctx_tokens: u64,
+    chars_since_usage: usize,
+    /// Don't auto-compact again before the context reaches this (avoids loops when the tail is huge).
+    min_next_compact: u64,
+    /// Tokens not accounted for by message text (tool schemas, formatting), measured from usage.
+    overhead_tokens: u64,
+    /// Message chars of the last request, to measure `overhead_tokens`.
+    last_request_chars: usize,
+    pending_compact: Option<Option<String>>,
+    /// Results of user `!` commands waiting for the next step boundary.
+    pending_context: Vec<String>,
+    user_shell_cancel: CancellationToken,
 }
 
 enum Busy {
@@ -117,7 +148,13 @@ enum Step {
 }
 
 impl Agent {
-    fn new(provider: Arc<dyn Provider>, cfg: CoreConfig, cmd_rx: mpsc::UnboundedReceiver<Command>, ev: mpsc::UnboundedSender<Event>) -> Self {
+    fn new(
+        provider: Arc<dyn Provider>,
+        cfg: CoreConfig,
+        cmd_rx: mpsc::UnboundedReceiver<Command>,
+        cmd_tx: mpsc::UnboundedSender<Command>,
+        ev: mpsc::UnboundedSender<Event>,
+    ) -> Self {
         let id = new_id();
         let resumed = cfg.resume.as_ref().and_then(|p| match SessionLog::open(p) {
             Ok(l) => Some(l),
@@ -136,7 +173,46 @@ impl Agent {
             None => SessionLog::in_memory(id.clone()),
             },
         };
-        Self { provider, cfg, log, queue: VecDeque::new(), queue_paused: false, total: Usage::default(), cmd_rx, ev, shutdown: false }
+        Self {
+            provider,
+            cfg,
+            log,
+            queue: VecDeque::new(),
+            queue_paused: false,
+            total: Usage::default(),
+            cmd_rx,
+            cmd_tx,
+            ev,
+            shutdown: false,
+            busy: false,
+            last_ctx_tokens: 0,
+            chars_since_usage: 0,
+            min_next_compact: 0,
+            overhead_tokens: 1_000,
+            last_request_chars: 0,
+            pending_compact: None,
+            pending_context: vec![],
+            user_shell_cancel: CancellationToken::new(),
+        }
+    }
+
+    /// Append to the session log, tracking context growth.
+    fn record(&mut self, e: Entry) {
+        self.chars_since_usage += compact::entry_chars(&e);
+        self.log.append(e);
+    }
+
+    fn threshold(&self) -> u64 {
+        let window = models::lookup(&self.cfg.model).map(|m| m.context).filter(|c| *c > 0).unwrap_or(128_000);
+        self.cfg.compact_at.min(window * 3 / 4)
+    }
+
+    fn context_estimate(&self) -> u64 {
+        self.last_ctx_tokens + self.chars_since_usage as u64 / 3
+    }
+
+    fn emit_context(&self) {
+        self.emit(Event::Context { used: self.context_estimate(), limit: self.threshold() });
     }
 
     fn emit(&self, e: Event) {
@@ -155,14 +231,17 @@ impl Agent {
                 }
             }
             self.emit(Event::History(self.log.entries.clone()));
-            self.log.append(Entry::Note { text: format!("resumed with model {}", self.cfg.model) });
+            self.record(Entry::Note { text: format!("resumed with model {}", self.cfg.model) });
             self.emit(Event::SessionStarted { id: self.log.id.clone(), path: self.log.path.clone(), model: self.cfg.model.clone() });
             self.emit(Event::Usage { last: Usage::default(), total: self.total.clone() });
+            self.last_ctx_tokens = self.overhead_tokens;
+            self.chars_since_usage = message_chars(&project(&self.log.entries, &self.system_prompt()));
+            self.emit_context();
             self.emit(Event::State(AgentState::Idle));
             return self.main_loop().await;
         }
         let host = hostname();
-        self.log.append(Entry::SessionStart {
+        self.record(Entry::SessionStart {
             id: self.log.id.clone(),
             created_at: chrono::Utc::now(),
             cwd: self.cfg.cwd.display().to_string(),
@@ -179,14 +258,27 @@ impl Agent {
     async fn main_loop(&mut self) {
         while !self.shutdown {
             if !self.queue.is_empty() && !self.queue_paused {
+                self.busy = true;
                 self.run_turn().await;
+                self.busy = false;
+                self.emit(Event::State(AgentState::Idle));
+                continue;
+            }
+            if let Some(focus) = self.pending_compact.take() {
+                self.busy = true;
+                self.compact(focus).await;
+                self.busy = false;
                 self.emit(Event::State(AgentState::Idle));
                 continue;
             }
             match self.cmd_rx.recv().await {
                 None => break,
                 Some(cmd) => {
-                    let _ = self.handle(cmd);
+                    if let Busy::Cancel = self.handle(cmd) {
+                        // Idle: Esc stops user `!` commands.
+                        self.user_shell_cancel.cancel();
+                        self.user_shell_cancel = CancellationToken::new();
+                    }
                 }
             }
         }
@@ -221,8 +313,23 @@ impl Agent {
                     self.emit(Event::Notice(format!("model `{m}` is not in the built-in registry; using it anyway")));
                 }
                 self.cfg.model = m.clone();
-                self.log.append(Entry::Note { text: format!("model switched to {m}") });
+                self.record(Entry::Note { text: format!("model switched to {m}") });
                 self.emit(Event::ModelChanged(m));
+            }
+            Command::Compact(focus) => {
+                self.pending_compact = Some(focus);
+                if self.busy {
+                    self.emit(Event::Notice("compaction scheduled for the next step boundary".into()));
+                }
+            }
+            Command::UserShell(cmd) => self.spawn_user_shell(cmd),
+            Command::ShellDone(text) => {
+                if self.busy {
+                    self.pending_context.push(text);
+                } else {
+                    self.record(Entry::User { id: new_id(), text, source: UserSource::Shell });
+                    self.emit_context();
+                }
             }
             Command::Cancel => return Busy::Cancel,
             Command::Shutdown => {
@@ -235,12 +342,15 @@ impl Agent {
 
     /// Step boundary: move queued messages into the log. Returns true if anything was added.
     fn drain_queue(&mut self, source: UserSource) -> bool {
+        for text in std::mem::take(&mut self.pending_context) {
+            self.record(Entry::User { id: new_id(), text, source: UserSource::Shell });
+        }
         if self.queue.is_empty() {
             return false;
         }
         while let Some(text) = self.queue.pop_front() {
             self.emit(Event::UserMessage { text: text.clone(), source: source.clone() });
-            self.log.append(Entry::User { id: new_id(), text, source: source.clone() });
+            self.record(Entry::User { id: new_id(), text, source: source.clone() });
         }
         self.emit_queue();
         true
@@ -250,6 +360,9 @@ impl Agent {
         // The first queued message starts the turn; any others that piled up go with it.
         self.drain_queue(UserSource::Typed);
         loop {
+            if !self.maybe_compact().await {
+                return;
+            }
             match self.request().await {
                 Step::Failed | Step::Interrupted => return,
                 Step::Done(calls) if calls.is_empty() => return, // outer loop picks up any queued input
@@ -274,19 +387,24 @@ impl Agent {
              Inspect before you change things. Prefer small, verifiable steps. Be concise in prose; \
              put commands and code in fenced blocks.\n\
              The user can type while you work: their extra messages arrive between your steps. \
-             Take them into account immediately.",
+             Take them into account immediately. Messages marked as shell commands the user ran are context, \
+             not instructions to repeat them.\n\
+             Long sessions are compacted automatically: older steps may be replaced by a summary. When that \
+             happens, continue from its \"Next steps\" without asking the user to restate anything.",
             os = std::env::consts::OS,
             shell = self.cfg.shell.label(),
             cwd = self.cfg.cwd.display(),
-            date = chrono::Local::now().format("%Y-%m-%d %H:%M %Z"),
+            date = chrono::Local::now().format("%Y-%m-%d (%A)"),
         )
     }
 
     async fn request(&mut self) -> Step {
         let info = models::lookup(&self.cfg.model);
+        let messages = project(&self.log.entries, &self.system_prompt());
+        self.last_request_chars = message_chars(&messages);
         let req = ChatRequest {
             model: self.cfg.model.clone(),
-            messages: project(&self.log.entries, &self.system_prompt()),
+            messages,
             tools: tools::definitions(self.cfg.shell),
             extra: models::registry().thinking_extra(&self.cfg.model, self.cfg.effort.as_deref()),
             replay_reasoning: info.map(|i| i.replay_reasoning).unwrap_or(true),
@@ -370,7 +488,7 @@ impl Agent {
         };
         let partial = interrupted || failed.is_some();
         if !(text.is_empty() && reasoning.is_empty() && tool_calls.is_empty()) {
-            self.log.append(Entry::Assistant {
+            self.record(Entry::Assistant {
                 id: new_id(),
                 model: self.cfg.model.clone(),
                 reasoning: (!reasoning.is_empty()).then_some(reasoning),
@@ -383,8 +501,12 @@ impl Agent {
         self.emit(Event::AssistantDone { interrupted: partial });
         if let Some(u) = usage {
             self.total.add(&u);
-            self.log.append(Entry::Usage { model: self.cfg.model.clone(), usage: u.clone() });
+            self.record(Entry::Usage { model: self.cfg.model.clone(), usage: u.clone() });
+            self.last_ctx_tokens = u.prompt_tokens + u.completion_tokens;
+            self.overhead_tokens = u.prompt_tokens.saturating_sub(self.last_request_chars as u64 / 3);
+            self.chars_since_usage = 0;
             self.emit(Event::Usage { last: u, total: self.total.clone() });
+            self.emit_context();
         }
         if let Some(e) = failed {
             self.emit(Event::Error(e.to_string()));
@@ -398,7 +520,7 @@ impl Agent {
     }
 
     fn pause_queue_after_cancel(&mut self) {
-        self.log.append(Entry::Note { text: "interrupted by user".into() });
+        self.record(Entry::Note { text: "interrupted by user".into() });
         if !self.queue.is_empty() {
             self.queue_paused = true;
             self.emit_queue();
@@ -406,8 +528,149 @@ impl Agent {
         self.emit(Event::Notice("interrupted".into()));
     }
 
+    /// Step-boundary check: compact if requested or over the threshold. Returns false if cancelled.
+    async fn maybe_compact(&mut self) -> bool {
+        if let Some(focus) = self.pending_compact.take() {
+            return self.compact(focus).await;
+        }
+        let est = self.context_estimate();
+        if est >= self.threshold() && est >= self.min_next_compact {
+            return self.compact(None).await;
+        }
+        true
+    }
+
+    /// Summarize older steps into a `ContextEdit::Compact`. Returns false if the user cancelled.
+    async fn compact(&mut self, focus: Option<String>) -> bool {
+        let before = self.context_estimate();
+        let keep_chars = (self.cfg.keep_recent_tokens * 3) as usize;
+        let Some(plan) = compact::plan(&self.log.entries, keep_chars) else {
+            self.emit(Event::Notice("nothing to compact yet".into()));
+            self.min_next_compact = before + before / 4;
+            return true;
+        };
+        self.emit(Event::State(AgentState::Compacting));
+        let transcript = compact::transcript(&self.log.entries, plan.split);
+        let users = compact::user_messages(&self.log.entries, plan.split, 24_000);
+        let hour = chrono::Utc::now().format("%H").to_string().parse().unwrap_or(0);
+        let reg = models::registry();
+        let model = reg.role("compact", hour).or_else(|| reg.role("digest", hour)).unwrap_or(&self.cfg.model).to_string();
+        let mut system = compact::SYSTEM.to_string();
+        if let Some(f) = focus.as_ref().filter(|f| !f.trim().is_empty()) {
+            system.push_str(&format!("\n\nThe user asked this compaction to focus on: {f}"));
+        }
+        let req = ChatRequest {
+            model: model.clone(),
+            messages: vec![
+                ql_provider::Message::system(system),
+                ql_provider::Message::user(format!("<transcript>\n{transcript}\n</transcript>\n\nWrite the summary now.")),
+            ],
+            tools: vec![],
+            extra: reg.thinking_extra(&model, None),
+            replay_reasoning: false,
+        };
+        let mut rx = self.provider.stream_chat(req);
+        let mut summary = String::new();
+        let mut usage = None;
+        let mut error = None;
+        enum Sel {
+            Ev(Option<Result<StreamEvent, ql_provider::ProviderError>>),
+            Cmd(Option<Command>),
+        }
+        loop {
+            let sel = tokio::select! {
+                ev = rx.recv() => Sel::Ev(ev),
+                cmd = self.cmd_rx.recv() => Sel::Cmd(cmd),
+            };
+            match sel {
+                Sel::Ev(None) => break,
+                Sel::Ev(Some(Ok(StreamEvent::TextDelta(d)))) => summary.push_str(&d),
+                Sel::Ev(Some(Ok(StreamEvent::Usage(u)))) => usage = Some(u),
+                Sel::Ev(Some(Ok(_))) => {}
+                Sel::Ev(Some(Err(e))) => {
+                    error = Some(e.to_string());
+                    break;
+                }
+                Sel::Cmd(None) => {
+                    self.shutdown = true;
+                    return false;
+                }
+                Sel::Cmd(Some(cmd)) => {
+                    if let Busy::Cancel = self.handle(cmd) {
+                        self.emit(Event::Notice("compaction cancelled".into()));
+                        self.pause_queue_after_cancel();
+                        return false;
+                    }
+                }
+            }
+        }
+        if let Some(u) = usage {
+            self.total.add(&u);
+            self.record(Entry::Usage { model: model.clone(), usage: u.clone() });
+            self.emit(Event::Usage { last: u, total: self.total.clone() });
+        }
+        let missing_sections = ["## Goal", "## Next steps"].iter().any(|h| !summary.contains(h));
+        if error.is_some() || summary.trim().len() < 200 || missing_sections {
+            let why = error.unwrap_or_else(|| "summary was empty or malformed".into());
+            self.emit(Event::Error(format!("compaction failed ({why}); continuing with full context")));
+            self.min_next_compact = before + before / 4;
+            return true;
+        }
+        let n = 1 + self.log.entries.iter().filter(|e| matches!(e, Entry::ContextEdit { kind: log::EditKind::Compact, .. })).count();
+        let replacement = compact::replacement(&summary, &users, n);
+        let edit_id = new_id();
+        let edit = Entry::ContextEdit { id: edit_id.clone(), kind: log::EditKind::Compact, targets: plan.targets, replacement: replacement.clone() };
+        let mut trial = self.log.entries.clone();
+        trial.push(edit.clone());
+        let projected = message_chars(&project(&trial, &self.system_prompt()));
+        let after = self.overhead_tokens + projected as u64 / 3;
+        if after * 10 > before * 9 {
+            self.emit(Event::Notice(format!("compaction skipped: it would not shrink the context (~{before} → ~{after} tokens)")));
+            self.min_next_compact = before + before / 4;
+            return true;
+        }
+        self.record(edit);
+        self.last_ctx_tokens = self.overhead_tokens;
+        self.chars_since_usage = projected;
+        let after = self.context_estimate();
+        self.min_next_compact = after + after / 4;
+        self.emit(Event::Compacted { call_id: format!("compact-{edit_id}"), summary: replacement, before, after });
+        self.emit_context();
+        true
+    }
+
+    fn spawn_user_shell(&mut self, cmd: String) {
+        let call_id = format!("user-{}", new_id());
+        let args = serde_json::json!({ "command": cmd }).to_string();
+        self.emit(Event::ToolStarted { call_id: call_id.clone(), name: "!".into(), arguments: args.clone() });
+        let (ev, tx, shell, cancel) = (self.ev.clone(), self.cmd_tx.clone(), self.cfg.shell, self.user_shell_cancel.clone());
+        tokio::spawn(async move {
+            let (ptx, mut prx) = mpsc::unbounded_channel::<String>();
+            let fwd = {
+                let (ev, id) = (ev.clone(), call_id.clone());
+                tokio::spawn(async move {
+                    while let Some(chunk) = prx.recv().await {
+                        let _ = ev.send(Event::ToolOutput { call_id: id.clone(), chunk });
+                    }
+                })
+            };
+            let out = tools::execute("shell", &args, shell, cancel, ptx).await;
+            let _ = fwd.await;
+            let _ = ev.send(Event::ToolFinished { call_id, is_error: out.is_error, output: out.output.clone(), diff: None });
+            let text = format!(
+                "[The user ran this shell command themselves (not you); output for context]\n$ {cmd}\n{}",
+                tools::truncate_middle(&out.output, 10_000)
+            );
+            let _ = tx.send(Command::ShellDone(text));
+        });
+    }
+
     /// Run tool calls sequentially. Returns false if cancelled.
     async fn run_tools(&mut self, calls: Vec<ToolCall>) -> bool {
+        if calls.len() > 1 && calls.iter().all(|c| c.name == "read") {
+            self.run_reads_parallel(calls).await;
+            return true;
+        }
         for call in calls {
             self.emit(Event::State(AgentState::RunningTool(call.name.clone())));
             self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
@@ -448,7 +711,7 @@ impl Agent {
             while let Ok(chunk) = prx.try_recv() {
                 self.emit(Event::ToolOutput { call_id: call.id.clone(), chunk });
             }
-            self.log.append(Entry::ToolResult {
+            self.record(Entry::ToolResult {
                 id: new_id(),
                 call_id: call.id.clone(),
                 name: call.name.clone(),
@@ -464,6 +727,39 @@ impl Agent {
         }
         true
     }
+}
+
+impl Agent {
+    /// Read-only calls are safe to run concurrently.
+    async fn run_reads_parallel(&mut self, calls: Vec<ToolCall>) {
+        self.emit(Event::State(AgentState::RunningTool(format!("read ×{}", calls.len()))));
+        for c in &calls {
+            self.emit(Event::ToolStarted { call_id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() });
+        }
+        let shell = self.cfg.shell;
+        let futs = calls.iter().map(|c| {
+            let (ptx, _prx) = mpsc::unbounded_channel();
+            tools::execute(&c.name, &c.arguments, shell, CancellationToken::new(), ptx)
+        });
+        let outs = futures::future::join_all(futs).await;
+        for (c, o) in calls.into_iter().zip(outs) {
+            self.record(Entry::ToolResult {
+                id: new_id(),
+                call_id: c.id.clone(),
+                name: c.name.clone(),
+                output: o.output.clone(),
+                is_error: o.is_error,
+                diff: None,
+            });
+            self.emit(Event::ToolFinished { call_id: c.id, is_error: o.is_error, output: o.output, diff: None });
+        }
+    }
+}
+
+fn message_chars(msgs: &[ql_provider::Message]) -> usize {
+    msgs.iter()
+        .map(|m| m.content.len() + m.reasoning.as_ref().map_or(0, |r| r.len()) + m.tool_calls.iter().map(|c| c.arguments.len() + 40).sum::<usize>())
+        .sum()
 }
 
 fn hostname() -> String {
@@ -488,6 +784,8 @@ mod tests {
             sessions_dir: None,
             resume: None,
             effort: None,
+            compact_at: 160_000,
+            keep_recent_tokens: 20_000,
             metadata: Default::default(),
         }
     }
@@ -552,6 +850,58 @@ mod tests {
         let entries = sessions::load_entries(&s[0].path).unwrap();
         assert_eq!(entries.iter().filter(|e| matches!(e, Entry::User { .. })).count(), 2);
         assert_eq!(entries.iter().filter(|e| matches!(e, Entry::SessionStart { .. })).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_compaction_mid_turn_keeps_going() {
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+        let mut c = cfg();
+        c.compact_at = 1_000; // mock usage reports 1.2k prompt tokens per request
+        c.keep_recent_tokens = 10;
+        let mut h = spawn(p, c);
+        for i in 0..4 {
+            // Bulk comes from command output (as in real sessions), not from user text.
+            h.commands.send(Command::UserShell("seq 1 3000".into())).unwrap();
+            while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(5), h.events.recv()).await {
+                if matches!(e, Event::Context { .. }) {
+                    break;
+                }
+            }
+            h.commands.send(Command::Submit(format!("please run step {i}"))).unwrap();
+            let evs = collect_until_idle(&mut h, 0).await;
+            if let Some(Event::Compacted { summary, before, after, .. }) = evs.iter().find(|e| matches!(e, Event::Compacted { .. })) {
+                assert!(summary.contains("## Next steps"));
+                assert!(summary.contains("please run step 0"), "user messages kept verbatim");
+                assert!(after < before);
+                // the turn continued after compaction
+                assert!(evs.iter().any(|e| matches!(e, Event::TextDelta(_))));
+                return;
+            }
+        }
+        panic!("expected an automatic compaction");
+    }
+
+    #[tokio::test]
+    async fn user_shell_output_joins_context_without_a_turn() {
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+        let mut h = spawn(p, cfg());
+        h.commands.send(Command::UserShell("echo from-user".into())).unwrap();
+        let mut finished = false;
+        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(5), h.events.recv()).await {
+            match e {
+                Event::ToolFinished { output, .. } => {
+                    assert!(output.contains("from-user"));
+                    finished = true;
+                }
+                Event::Context { .. } if finished => break,
+                Event::State(AgentState::Waiting) => panic!("a user shell must not start a model turn"),
+                _ => {}
+            }
+        }
+        assert!(finished);
+        h.commands.send(Command::Submit("what did I run?".into())).unwrap();
+        let evs = collect_until_idle(&mut h, 0).await;
+        assert!(evs.iter().any(|e| matches!(e, Event::TextDelta(_))));
     }
 
     #[tokio::test]

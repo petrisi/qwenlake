@@ -74,6 +74,12 @@ pub struct App {
     side_visible: bool,
     /// The user closed the side pane; don't auto-open it again until they reopen it.
     side_user_closed: bool,
+    /// Keyboard browsing of tool calls (Alt+↑/↓) is active; the selected call is `side_tool`.
+    browsing: bool,
+    scroll_to_selected: bool,
+    expanded: std::collections::HashSet<String>,
+    ctx_used: u64,
+    ctx_limit: u64,
     side_tool: Option<String>,
     side_scroll: usize,
     conv_scroll: usize,
@@ -90,8 +96,9 @@ impl App {
         Self {
             cmd,
             items: vec![Item::Notice(
-                "Welcome to qwenlake (prototype P2). Enter sends · Alt+Enter, Ctrl+J or \\+Enter newline · Esc cancels · \
-                 type while the agent works to queue messages · F2 side pane · Ctrl+R reasoning · /help"
+                "Welcome to qwenlake (prototype P3). Enter sends · Alt+Enter, Ctrl+J or \\+Enter newline · Esc cancels · \
+                 type while the agent works to queue messages · !cmd runs a shell command · Alt+↑/↓ browse tool calls · \
+                 F2 side pane · /compact · /help"
                     .into(),
             )],
             tools: HashMap::new(),
@@ -108,6 +115,11 @@ impl App {
             show_reasoning: true,
             side_visible: false,
             side_user_closed: false,
+            browsing: false,
+            scroll_to_selected: false,
+            expanded: Default::default(),
+            ctx_used: 0,
+            ctx_limit: 0,
             side_tool: None,
             side_scroll: 0,
             conv_scroll: 0,
@@ -214,6 +226,13 @@ impl App {
                 self.usage_last = last;
                 self.usage_total = total;
             }
+            Event::Context { used, limit } => {
+                self.ctx_used = used;
+                self.ctx_limit = limit;
+            }
+            Event::Compacted { call_id, summary, before, after } => {
+                self.add_compaction(call_id, summary, before, after);
+            }
             Event::ModelChanged(m) => {
                 self.items.push(Item::Notice(format!("model → {m}")));
                 self.model = m;
@@ -227,14 +246,49 @@ impl App {
         }
     }
 
+    fn add_compaction(&mut self, call_id: String, summary: String, before: u64, after: u64) {
+        let label = if before > 0 { format!("context ~{} → ~{} tokens", fmt_k(before), fmt_k(after)) } else { "context compacted".into() };
+        self.tools.insert(
+            call_id.clone(),
+            ToolView { name: "compact".into(), arguments: serde_json::json!({ "command": label }).to_string(), output: summary, diff: None, status: ToolStatus::Ok },
+        );
+        self.tool_order.push(call_id.clone());
+        self.items.push(Item::Tool(call_id));
+    }
+
+    fn add_user_shell_from_log(&mut self, text: &str) {
+        let mut lines = text.lines();
+        lines.next(); // "[The user ran …]"
+        let cmd = lines.next().unwrap_or("").trim_start_matches("$ ").to_string();
+        let output: String = lines.collect::<Vec<_>>().join("\n");
+        let failed = !output.contains("[exit code: 0]");
+        let id = format!("user-{}", self.tool_order.len());
+        self.tools.insert(
+            id.clone(),
+            ToolView {
+                name: "!".into(),
+                arguments: serde_json::json!({ "command": cmd }).to_string(),
+                output,
+                diff: None,
+                status: if failed { ToolStatus::Failed } else { ToolStatus::Ok },
+            },
+        );
+        self.tool_order.push(id.clone());
+        self.items.push(Item::Tool(id));
+    }
+
     fn load_history(&mut self, entries: Vec<ql_core::log::Entry>) {
         use ql_core::log::Entry;
         let mut n = 0;
         for e in entries {
             match e {
+                Entry::User { text, source, .. } if source == UserSource::Shell => self.add_user_shell_from_log(&text),
                 Entry::User { text, source, .. } => {
                     n += 1;
                     self.items.push(Item::User { text, queued: source == UserSource::Queued });
+                }
+                Entry::ContextEdit { id, kind: ql_core::log::EditKind::Compact, replacement, .. } => {
+                    self.add_compaction(format!("compact-{id}"), replacement, 0, 0);
                 }
                 Entry::Assistant { reasoning, text, tool_calls, interrupted, .. } => {
                     if let Some(r) = reasoning {
@@ -350,6 +404,22 @@ impl App {
             KeyCode::Esc => {
                 if self.busy() {
                     self.send(Command::Cancel);
+                } else if self.browsing {
+                    self.browsing = false;
+                } else {
+                    // Idle: also stops any running `!` command.
+                    self.send(Command::Cancel);
+                }
+            }
+            KeyCode::Up if alt => self.browse(-1),
+            KeyCode::Down if alt => self.browse(1),
+            KeyCode::Char('o') if ctrl => {
+                if let Some(id) = self.side_tool.clone().or_else(|| self.tool_order.last().cloned()) {
+                    if !self.expanded.remove(&id) {
+                        self.expanded.insert(id.clone());
+                    }
+                    self.side_tool = Some(id);
+                    self.scroll_to_selected = true;
                 }
             }
             KeyCode::Enter if shift || alt => self.editor.newline(),
@@ -392,6 +462,29 @@ impl App {
         }
     }
 
+    /// Alt+↑/↓: select the previous/next tool call, scroll it into view, show it in the side pane.
+    fn browse(&mut self, d: isize) {
+        if self.tool_order.is_empty() {
+            return;
+        }
+        let n = self.tool_order.len() as isize;
+        let cur = if self.browsing {
+            self.side_tool.as_ref().and_then(|t| self.tool_order.iter().position(|x| x == t)).map(|i| i as isize)
+        } else {
+            None
+        };
+        let next = match cur {
+            Some(c) => (c + d).clamp(0, n - 1),
+            None => n - 1, // start from the most recent call
+        };
+        self.browsing = true;
+        self.side_tool = Some(self.tool_order[next as usize].clone());
+        self.side_visible = true;
+        self.side_user_closed = false;
+        self.side_scroll = if self.tools.get(&self.tool_order[next as usize]).is_some_and(|t| t.diff.is_some() || t.name == "compact") { usize::MAX } else { 0 };
+        self.scroll_to_selected = true;
+    }
+
     fn cycle_side(&mut self, d: isize) {
         if self.tool_order.is_empty() {
             return;
@@ -416,6 +509,15 @@ impl App {
             self.slash(cmd);
             return;
         }
+        if let Some(cmd) = trimmed.strip_prefix('!') {
+            let cmd = cmd.trim().to_string();
+            self.editor.take();
+            if !cmd.is_empty() {
+                self.send(Command::UserShell(cmd));
+                self.conv_scroll = 0;
+            }
+            return;
+        }
         let t = self.editor.take();
         self.send(Command::Submit(t));
         self.conv_scroll = 0;
@@ -433,11 +535,17 @@ impl App {
                 }
             },
             "clear" => self.items.clear(),
+            "compact" => {
+                let focus: Vec<&str> = parts.collect();
+                self.send(Command::Compact((!focus.is_empty()).then(|| focus.join(" "))));
+            }
             "help" => self.items.push(Item::Notice(
                 "Keys: Enter send · Shift/Alt+Enter, Ctrl+J newline · Esc cancel · ↑ on empty input pulls the last queued \
                  message back · Enter on empty input resumes a paused queue · PgUp/PgDn or wheel scroll · F2 side pane · \
                  Shift+←/→ switch tool in side pane · click a tool line to inspect it · Ctrl+R toggle reasoning · \
-                 Ctrl+C clear/cancel/quit (twice). Commands: /model [id] · /clear · /quit"
+                 Alt+↑/↓ browse tool calls (Esc stops browsing) · Ctrl+O expand/collapse the selected call · \
+                 Ctrl+C clear/cancel/quit (twice). Input: !cmd runs a shell command in the project directory; its output \
+                 is added to the agent's context. Commands: /model [id] · /compact [focus] · /clear · /quit"
                     .into(),
             )),
             other => self.items.push(Item::Error(format!("unknown command /{other} (try /help)"))),
@@ -532,20 +640,49 @@ impl App {
                         ToolStatus::Ok => ("✓", Style::default().fg(OK)),
                         ToolStatus::Failed => ("✗", Style::default().fg(ERR)),
                     };
+                    let selected = self.browsing && self.side_tool.as_deref() == Some(id.as_str());
+                    let expanded = self.expanded.contains(id);
                     let summary = summarize_args(&t.arguments);
-                    let head = format!(" {} ", t.name);
-                    let room = w.saturating_sub(head.chars().count() + 3);
+                    let (label, label_bg) = match t.name.as_str() {
+                        "!" => (" $ you ".to_string(), WARN),
+                        "compact" => (" ⟲ compact ".to_string(), REASON),
+                        n => (format!(" {n} "), DIM),
+                    };
+                    let room = w.saturating_sub(label.chars().count() + 3);
                     let summary: String = summary.chars().take(room).collect();
-                    push(
-                        &mut lines,
-                        &mut owner,
-                        Line::from(vec![
-                            Span::styled(format!("{icon}"), st),
-                            Span::styled(head, Style::default().fg(Color::Black).bg(DIM)),
-                            Span::styled(format!(" {summary}"), Style::default().fg(CODE)),
-                        ]),
-                        Some(id.clone()),
-                    );
+                    let mut header = Line::from(vec![
+                        Span::styled(format!("{icon}"), st),
+                        Span::styled(label, Style::default().fg(Color::Black).bg(label_bg)),
+                        Span::styled(format!(" {summary}"), Style::default().fg(CODE)),
+                    ]);
+                    if selected {
+                        header = header.style(Style::default().bg(Color::Rgb(55, 60, 75)).add_modifier(Modifier::BOLD));
+                        header.spans.insert(0, Span::styled("▶", Style::default().fg(ACCENT)));
+                    }
+                    push(&mut lines, &mut owner, header, Some(id.clone()));
+                    if expanded {
+                        let body = if t.name == "compact" { t.output.clone() } else { t.diff.clone().unwrap_or_else(|| t.output.clone()) };
+                        let all: Vec<&str> = body.trim_end().lines().collect();
+                        for l in all.iter().take(400) {
+                            for chunk in wrap(l, w.saturating_sub(4)) {
+                                push(&mut lines, &mut owner, Line::from(vec![Span::styled("  │ ", Style::default().fg(DIM)), Span::raw(chunk)]), Some(id.clone()));
+                            }
+                        }
+                        if all.len() > 400 {
+                            push(&mut lines, &mut owner, Line::styled(format!("  … {} more lines in the side pane", all.len() - 400), Style::default().fg(DIM)), Some(id.clone()));
+                        }
+                        continue;
+                    }
+                    if t.name == "compact" {
+                        let words = t.output.split_whitespace().count();
+                        push(
+                            &mut lines,
+                            &mut owner,
+                            Line::styled(format!("  summary: {words} words (Ctrl+O or click to read)"), Style::default().fg(DIM).add_modifier(Modifier::ITALIC)),
+                            Some(id.clone()),
+                        );
+                        continue;
+                    }
                     if t.diff.is_some() || matches!(t.name.as_str(), "edit" | "write" | "read") {
                         if t.status != ToolStatus::Running {
                             let first = if t.name == "read" && t.status == ToolStatus::Ok {
@@ -569,7 +706,7 @@ impl App {
                         push(
                             &mut lines,
                             &mut owner,
-                            Line::styled(format!("  … {} lines (click or F2 to view)", out_lines.len()), Style::default().fg(DIM).add_modifier(Modifier::ITALIC)),
+                            Line::styled(format!("  … {} lines (Ctrl+O expand · click or Alt+↑ to inspect)", out_lines.len()), Style::default().fg(DIM).add_modifier(Modifier::ITALIC)),
                             Some(id.clone()),
                         );
                     }
@@ -589,6 +726,16 @@ impl App {
 
         let h = inner.height as usize;
         let max_scroll = lines.len().saturating_sub(h);
+        if self.scroll_to_selected {
+            self.scroll_to_selected = false;
+            if let Some(idx) = self.side_tool.as_ref().and_then(|id| owner.iter().position(|o| o.as_deref() == Some(id.as_str()))) {
+                let top = self.conv_top;
+                if idx < top || idx >= top + h {
+                    let want_top = idx.saturating_sub(h / 3).min(max_scroll);
+                    self.conv_scroll = max_scroll - want_top;
+                }
+            }
+        }
         self.conv_scroll = self.conv_scroll.min(max_scroll);
         let top = max_scroll - self.conv_scroll;
         self.conv_top = top;
@@ -653,6 +800,10 @@ impl App {
                     }
                 }
             }
+            Some((_, t)) if t.name == "compact" => {
+                let th = crate::markdown::Theme { accent: ACCENT, code: CODE, dim: DIM };
+                lines.extend(crate::markdown::render(&t.output, w, &th));
+            }
             Some((_, t)) => {
                 let cmd = summarize_args(&t.arguments);
                 for l in wrap(&format!("$ {cmd}"), w) {
@@ -690,7 +841,8 @@ impl App {
     fn draw_input(&mut self, f: &mut Frame, area: Rect, ed_lines: &[String], cursor: (usize, usize)) {
         self.rects.input = area;
         let busy = self.busy();
-        let border = if busy { WARN } else { ACCENT };
+        let shell_mode = self.editor.text().trim_start().starts_with('!');
+        let border = if shell_mode { CODE } else if busy { WARN } else { ACCENT };
         let block = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(border));
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -699,7 +851,7 @@ impl App {
         let top = cursor.0.saturating_sub(h.saturating_sub(1));
         let text: Vec<Line> = if self.editor.is_empty() {
             vec![Line::styled(
-                if busy { "message — type to queue it for the agent's next step…" } else { "message — ask anything, or /help" },
+                if busy { "prompt — type to queue it for the agent's next step…" } else { "prompt — ask anything · !cmd runs a shell command · /help" },
                 Style::default().fg(DIM),
             )]
         } else {
@@ -717,6 +869,7 @@ impl App {
             AgentState::Thinking => (format!("{spin} thinking"), REASON),
             AgentState::Responding => (format!("{spin} responding"), ACCENT),
             AgentState::RunningTool(n) => (format!("{spin} running {n}"), WARN),
+            AgentState::Compacting => (format!("{spin} compacting context"), REASON),
         };
         let hour = chrono::Utc::now().format("%H").to_string().parse::<u32>().unwrap_or(0);
         let night = models::is_night_utc(hour);
@@ -727,18 +880,26 @@ impl App {
             _ => String::new(),
         };
         let u = &self.usage_total;
-        let ctx = self.usage_last.prompt_tokens;
+        let ctx = if self.ctx_limit > 0 {
+            let pct = (self.ctx_used * 100 / self.ctx_limit).min(100);
+            let filled = (pct as usize * 8).div_ceil(100).min(8);
+            let bar = format!("{}{}", "▰".repeat(filled), "▱".repeat(8 - filled));
+            let color = if pct >= 85 { ERR } else if pct >= 60 { WARN } else { DIM };
+            Span::styled(format!(" ctx {}/{} {bar} ", fmt_k(self.ctx_used), fmt_k(self.ctx_limit)), Style::default().fg(color))
+        } else {
+            Span::raw("")
+        };
         let left = vec![
             Span::styled(" qwenlake ", Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)),
             Span::styled(format!(" {} ", self.model), Style::default().fg(ACCENT)),
             Span::styled(format!("· {} ", self.provider), Style::default().fg(DIM)),
             Span::styled(format!(" {state} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
             Span::styled(night_tag, Style::default().fg(REASON)),
+            ctx,
         ];
         let quit_hint = if self.quit_armed.is_some() { " press Ctrl+C again to quit " } else { "" };
         let right = format!(
-            "{quit_hint} ctx {} · in {} (cached {}) · out {} · {} ",
-            fmt_k(ctx),
+            "{quit_hint} in {} (cached {}) · out {} · {} ",
             fmt_k(u.prompt_tokens),
             fmt_k(u.cached_tokens),
             fmt_k(u.completion_tokens),
@@ -815,6 +976,8 @@ mod tests {
             sessions_dir: None,
             resume: None,
             effort: None,
+            compact_at: 160_000,
+            keep_recent_tokens: 20_000,
             metadata: Default::default(),
         };
         let mut core = ql_core::spawn(Arc::new(MockProvider { delay: Duration::from_millis(2) }), cfg);
@@ -876,5 +1039,45 @@ mod tests {
         assert!(s.contains("+    println!(\"hello qwenlake\");"));
         assert!(s.contains("• greeting now says qwenlake"));
         assert!(s.contains("Edited src/hello.rs"));
+    }
+
+    fn alt(code: KeyCode) -> TermEvent {
+        TermEvent::Key(KeyEvent { code, modifiers: KeyModifiers::ALT, kind: KeyEventKind::Press, state: KeyEventState::NONE })
+    }
+    fn ctrl(c: char) -> TermEvent {
+        TermEvent::Key(KeyEvent { code: KeyCode::Char(c), modifiers: KeyModifiers::CONTROL, kind: KeyEventKind::Press, state: KeyEventState::NONE })
+    }
+
+    #[test]
+    fn browse_expand_compact_and_user_shell() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        for (id, cmd, out) in [("a", "ls -la", "file1\nfile2\nfile3\nfile4\nfile5"), ("b", "cargo build", "Compiling x\nFinished")] {
+            app.on_core(Event::ToolStarted { call_id: id.into(), name: "shell".into(), arguments: format!(r#"{{"command":"{cmd}"}}"#) });
+            app.on_core(Event::ToolFinished { call_id: id.into(), is_error: false, output: out.into(), diff: None });
+        }
+        app.on_core(Event::Compacted { call_id: "compact-x".into(), summary: "## Goal\nShip it.\n## Next steps\n1. Test.".into(), before: 150_000, after: 22_000 });
+        app.on_core(Event::Context { used: 22_000, limit: 160_000 });
+
+        app.on_term(alt(KeyCode::Up)); // selects most recent (compaction)
+        app.on_term(alt(KeyCode::Up)); // cargo build
+        app.on_term(alt(KeyCode::Up)); // ls -la
+        app.on_term(ctrl('o')); // expand it inline
+        term.draw(|f| app.draw(f)).unwrap();
+        let sc = screen(&term);
+        if let Ok(p) = std::env::var("QL_DUMP_SCREEN3") { std::fs::write(p, &sc).unwrap(); }
+        assert!(sc.contains("▶"), "selected tool is marked");
+        assert!(sc.contains("│ file5"), "expanded output shown inline");
+        assert!(sc.contains("⟲ compact"));
+        assert!(sc.contains("ctx 22.0k/160.0k"));
+
+        type_str(&mut app, "!echo hi");
+        app.on_term(key(KeyCode::Enter));
+        let mut got = None;
+        while let Ok(c) = rx.try_recv() {
+            if let Command::UserShell(c) = c { got = Some(c); }
+        }
+        assert_eq!(got.as_deref(), Some("echo hi"));
     }
 }

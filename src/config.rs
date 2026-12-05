@@ -11,6 +11,8 @@ pub const SAMPLE: &str = r#"# qwenlake configuration
 # shell = "bash"                 # bash | pwsh (default: bash on Linux, pwsh on Windows)
 # sessions_dir = "/path/to/sessions"
 # max_concurrency = 3            # in-flight model requests (Token Plan Standard: 3-4)
+# compact_at = 160000            # auto-compact at this many context tokens (capped at 75% of the model window)
+# keep_recent_tokens = 20000     # recent context kept verbatim after compaction
 "#;
 
 #[derive(Debug, Default, Deserialize)]
@@ -23,6 +25,8 @@ pub struct Config {
     pub shell: Option<String>,
     pub sessions_dir: Option<PathBuf>,
     pub max_concurrency: Option<usize>,
+    pub compact_at: Option<u64>,
+    pub keep_recent_tokens: Option<u64>,
 }
 
 pub fn config_dir() -> Option<PathBuf> {

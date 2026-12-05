@@ -33,6 +33,18 @@ impl Provider for MockProvider {
                 .take_while(|m| m.role == Role::User)
                 .map(|m| m.content.clone())
                 .collect();
+            if req.messages.first().is_some_and(|m| m.role == Role::System && m.content.contains("compact the working memory")) {
+                let summary = "## Goal\nMock goal from the transcript.\n## Current state\nSome steps done.\n## Next steps\n1. Continue.\n\
+                               ## Key facts\nnone\n## Files\nnone\n## Decisions\nnone\n## Dead ends\nnone\n## Open questions\nnone\n\
+                               (padding so the summary passes the minimum length check of the harness)";
+                for w in summary.split_inclusive(' ') {
+                    if tx.send(Ok(StreamEvent::TextDelta(w.into()))).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = tx.send(Ok(StreamEvent::Usage(Usage { prompt_tokens: 5000, completion_tokens: 300, cached_tokens: 0, reasoning_tokens: 0 }))).await;
+                return;
+            }
             let wants_tool = matches!(&last, Some(m) if m.role == Role::User)
                 && (last_user.contains("run") || last_user.contains("shell"));
 
