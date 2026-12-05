@@ -3,6 +3,7 @@
 mod app;
 mod editor;
 mod markdown;
+pub mod voice;
 mod wrap;
 
 use crossterm::event::{
@@ -49,7 +50,7 @@ impl Drop for TermGuard {
 }
 
 /// Run the interactive UI until the user quits.
-pub async fn run(mut core: CoreHandle, model: String, provider: String) -> anyhow::Result<()> {
+pub async fn run(mut core: CoreHandle, model: String, provider: String, voice_setup: Option<voice::VoiceSetup>) -> anyhow::Result<()> {
     let guard = TermGuard::enter()?;
     let kbd = guard.kbd;
     let prev = std::panic::take_hook();
@@ -77,6 +78,8 @@ pub async fn run(mut core: CoreHandle, model: String, provider: String) -> anyho
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(90));
     let mut exiting_since: Option<std::time::Instant> = None;
+    let (vui_tx, mut vui_rx) = tokio::sync::mpsc::unbounded_channel::<voice::Ui>();
+    let mut voice = voice_setup.map(|s| voice::Voice::new(s, vui_tx.clone()));
 
     loop {
         terminal.draw(|f| app.draw(f))?;
@@ -94,7 +97,34 @@ pub async fn run(mut core: CoreHandle, model: String, provider: String) -> anyho
                 None => break,
             },
             _ = tick.tick() => app.on_tick(),
+            Some(v) = vui_rx.recv() => match v {
+                voice::Ui::Notice(n) => app.notice(n),
+                voice::Ui::Error(e) => app.error(e),
+                voice::Ui::Dictated(t) => app.insert_dictation(&t),
+                voice::Ui::Heard(t) => app.notice(format!("🎙 you: {t}")),
+                voice::Ui::Spoke(t) => app.notice(format!("🔊 {t}")),
+                voice::Ui::Delegate(task) => {
+                    app.notice(format!("🎙 → agent: {task}"));
+                    let _ = core.commands.send(Command::Submit(task));
+                    if let Some(v) = voice.as_mut() { v.delegated(); }
+                }
+                voice::Ui::RealtimeReady => {}
+                voice::Ui::RealtimeClosed => if let Some(v) = voice.as_mut() { v.closed(); },
+            },
         }
+        if let Some(a) = app.voice_action.take() {
+            match voice.as_mut() {
+                Some(v) => v.act(a),
+                None if a != voice::Action::StopAudio => app.notice("voice is not available (no API key or audio disabled)"),
+                None => {}
+            }
+        }
+        if let Some(t) = app.turn_done.take() {
+            if let Some(v) = voice.as_mut() {
+                v.turn_finished(&t, &core.commands);
+            }
+        }
+        app.voice_status = voice.as_ref().map(|v| v.status()).unwrap_or_default();
         if app.exited {
             break;
         }

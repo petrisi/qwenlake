@@ -165,16 +165,93 @@ impl Client {
         v["output"]["audio"]["url"].as_str().map(String::from).ok_or_else(|| format!("no audio url: {}", truncate(&v.to_string(), 300)))
     }
 
+    /// Streaming TTS: 24 kHz mono PCM16 chunks as they are synthesized (SSE). Dropping the
+    /// receiver stops the request.
+    pub fn tts_stream(&self, req: &TtsRequest) -> tokio::sync::mpsc::Receiver<Result<Vec<i16>>> {
+        use futures::StreamExt;
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let mut input = json!({ "text": req.text, "voice": req.voice, "format": "pcm", "sample_rate": 24000 });
+        if let Some(r) = req.rate {
+            input["rate"] = json!(r);
+        }
+        if let Some(i) = &req.instruction {
+            input["instruction"] = json!(i);
+        }
+        let body = json!({ "model": req.model, "input": input });
+        let r = self
+            .http
+            .post(format!("{}/api/v1/services/audio/tts/SpeechSynthesizer", self.base))
+            .bearer_auth(&self.key)
+            .header("X-DashScope-SSE", "enable")
+            .json(&body);
+        tokio::spawn(async move {
+            let resp = match r.send().await {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    let st = r.status().as_u16();
+                    let t = r.text().await.unwrap_or_default();
+                    let _ = tx.send(Err(format!("HTTP {st}: {}", truncate(&t, 300)))).await;
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string())).await;
+                    return;
+                }
+            };
+            let mut stream = resp.bytes_stream();
+            let mut sse = ql_provider::sse::SseParser::default();
+            while let Some(chunk) = stream.next().await {
+                let Ok(chunk) = chunk else { break };
+                for data in sse.push(&chunk) {
+                    let v: Value = serde_json::from_str(&data).unwrap_or_default();
+                    if let Some(code) = v["code"].as_str().filter(|c| !c.is_empty()) {
+                        let _ = tx.send(Err(format!("{code} {}", v["message"].as_str().unwrap_or("")))).await;
+                        return;
+                    }
+                    if let Some(b64) = v["output"]["audio"]["data"].as_str().filter(|d| !d.is_empty()) {
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            let pcm: Vec<i16> = bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+                            if tx.send(Ok(pcm)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        rx
+    }
+
     /// Speech recognition of a local file or URL (≤ 5 minutes).
     pub async fn asr(&self, model: &str, audio: &str, language: Option<&str>) -> Result<String> {
         let ext = Path::new(audio).extension().and_then(|e| e.to_str()).unwrap_or("mp3").to_ascii_lowercase();
+        self.asr_data(model, &to_data_uri(audio)?, &ext, language).await
+    }
+
+    /// Recognize in-memory 16 kHz mono PCM16 (e.g. a push-to-talk recording).
+    pub async fn asr_pcm(&self, model: &str, pcm: &[i16], language: Option<&str>) -> Result<String> {
+        let mut wav = Vec::with_capacity(44 + pcm.len() * 2);
+        let n = (pcm.len() * 2) as u32;
+        for part in [&b"RIFF"[..], &(36 + n).to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &1u16.to_le_bytes(), &1u16.to_le_bytes(),
+            &16000u32.to_le_bytes(), &32000u32.to_le_bytes(), &2u16.to_le_bytes(), &16u16.to_le_bytes(), b"data", &n.to_le_bytes()] {
+            wav.extend_from_slice(part);
+        }
+        for x in pcm {
+            wav.extend_from_slice(&x.to_le_bytes());
+        }
+        let uri = format!("data:audio/wav;base64,{}", base64::engine::general_purpose::STANDARD.encode(wav));
+        self.asr_data(model, &uri, "wav", language).await
+    }
+
+    async fn asr_data(&self, model: &str, data_uri: &str, ext: &str, language: Option<&str>) -> Result<String> {
+        let audio = data_uri;
         let mut params = json!({ "format": ext });
         if let Some(l) = language {
             params["language_hints"] = json!([l]);
         }
         let body = json!({
             "model": model,
-            "input": {"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": to_data_uri(audio)?}}]}]},
+            "input": {"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": audio}}]}]},
             "parameters": params,
         });
         let v = self.post("/api/v1/services/aigc/multimodal-generation/generation", &body, false).await?;

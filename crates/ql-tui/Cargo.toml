@@ -11,8 +11,11 @@ crossterm = { version = "0.29.0", features = ["event-stream"] }
 futures = "0.3.34"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
+ql-audio = { version = "0.1.0", path = "../ql-audio" }
 ql-core = { version = "0.1.0", path = "../ql-core" }
+ql-media = { version = "0.1.0", path = "../ql-media" }
 ql-provider = { version = "0.1.0", path = "../ql-provider" }
+ql-voice = { version = "0.1.0", path = "../ql-voice" }
 ratatui = "0.30.2"
 ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
 serde_json = "1.0.154"

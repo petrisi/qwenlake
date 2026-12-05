@@ -311,8 +311,23 @@ async fn main() -> anyhow::Result<()> {
             for e in library_errors {
                 eprintln!("skill library: {e}");
             }
+            let voice_setup = (!cli.mock && s.cfg.voice.unwrap_or(true)).then(|| {
+                let key = std::env::var(s.cfg.api_key_env.clone().unwrap_or_else(|| "QWENLAKE_API_KEY".into())).unwrap_or_default();
+                ql_tui::voice::VoiceSetup {
+                    base_url: s.base_url(),
+                    key,
+                    asr_model: reg.role("asr", hour).unwrap_or("qwen-audio-3.0-asr-flash").into(),
+                    tts_model: reg.role("tts", hour).unwrap_or("qwen-audio-3.0-tts-plus").into(),
+                    tts_voice: s.cfg.tts_voice.clone().unwrap_or_else(|| "longanlingxin".into()),
+                    realtime_model: reg.role("realtime", hour).unwrap_or("qwen-audio-3.0-realtime-plus").into(),
+                    realtime_voice: s.cfg.realtime_voice.clone().unwrap_or_else(|| "longanqian".into()),
+                    language: Some(s.cfg.voice_language.clone().unwrap_or_else(|| "en".into())),
+                    full_duplex: s.cfg.voice_full_duplex.unwrap_or(false),
+                    turn_detection: s.cfg.voice_turn_detection.clone().unwrap_or_else(|| "server_vad".into()),
+                }
+            });
             let core = ql_core::spawn(provider, cfg);
-            ql_tui::run(core, model, name).await
+            ql_tui::run(core, model, name, voice_setup).await
         }
     }
 }

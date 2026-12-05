@@ -3,7 +3,7 @@
 Interactive terminal agent harness for QwenCloud (coding + system maintenance). See
 [docs/DESIGN.md](docs/DESIGN.md) for the design and decisions.
 
-Status: **M3 media + subagents**: full minimal toolset (`shell`, `read`, `edit`, `write`, `skill`, `agent`), skill
+Status: **M4 voice**: full minimal toolset (`shell`, `read`, `edit`, `write`, `skill`, `agent`), skill
 library, cross-session memory, local semantic search, on top of prototype P3: streaming agent loop with reasoning; tools `shell`, `read`, `edit`, `write`;
 message queue injected at step boundaries; cancel; automatic context compaction; `!cmd` user shell;
 markdown rendering; diffs in the side pane; keyboard browsing of tool calls; TOML config + model
@@ -65,6 +65,9 @@ Session logs (JSONL) go to `~/.local/share/qwenlake/sessions/` (`--no-save` to d
 | `!cmd` | run `cmd` in the project directory; output is added to the agent's context (no turn is started) |
 | Ctrl+R | show / hide reasoning |
 | Ctrl+C | clear input → cancel → quit (press twice) |
+| F4 | dictate (press again to stop) |
+| F6 / `/voice` | realtime voice mode |
+| `/speak` | read replies aloud |
 | `/model [id]`, `/compact [focus]`, `/clear`, `/help`, `/quit` | commands |
 
 ## Tests
@@ -78,6 +81,8 @@ QL_LIVE_MODEL=qwen3.8-flash cargo test -p ql-core --test live live_skill -- --ig
 # vision and media: read an image; generate an image via skill + CLI and check it with vision
 QL_LIVE_MODEL=qwen4-max cargo test -p ql-core --test live live_vision -- --ignored --nocapture
 cargo build && cargo test -p ql-core --test live live_agent_generates -- --ignored --nocapture
+# voice: synthetic speech → realtime session → delegate call → spoken summary; dictation path
+cargo test -p ql-voice --test live -- --ignored --nocapture
 # subagents: parent fans out one subagent per service in parallel and combines the reports
 QL_LIVE_MODEL=qwen4-max cargo test -p ql-core --test live live_subagents -- --ignored --nocapture
 # cross-session memory: session A explores, session B must go straight to the remembered file
@@ -133,6 +138,20 @@ Vision: `read` on an image file shows it to the model (downscaled to ≤1280 px,
 without vision get a note instead. Generated and viewed images are drawn inline in the conversation
 and in the side pane: kitty, sixel or iTerm2 graphics when the terminal supports them, coloured
 half-blocks otherwise (`QWENLAKE_GRAPHICS=off` forces half-blocks).
+
+## Voice
+
+| | how | model |
+|---|---|---|
+| Dictation | F4 starts recording, F4 again stops; the transcript lands in the input box to review | qwen-audio-3.0-asr-flash |
+| Spoken replies | `/speak` toggles; each final answer is read aloud as it streams (code blocks skipped); Esc stops | qwen-audio-3.0-tts-plus |
+| Voice mode | `/voice` or F6: talk naturally; the realtime model chats and hands work to the agent with a `delegate` tool, then speaks a summary of the agent's result | qwen-audio-3.0-realtime-plus |
+
+Voice mode is half-duplex by default (the microphone is muted while the assistant speaks, so it
+does not hear itself); with headphones set `voice_full_duplex = true` to interrupt it by talking.
+Transcripts appear in the conversation (🎙 you / 🔊 assistant). Audio uses cpal (ALSA/PipeWire on
+Linux, WASAPI on Windows, CoreAudio on macOS); building on Linux needs `libasound2-dev`. Config:
+`voice`, `voice_language`, `tts_voice`, `realtime_voice`, `voice_full_duplex`, `voice_turn_detection`.
 
 ## Subagents
 

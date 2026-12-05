@@ -283,5 +283,13 @@ Prototypes:
   trips exact; vision on qwen4-max and qwen3.8-flash; agent loads skill, generates, copies and
   verifies an image with vision. Not done: background jobs pane for video (CLI waits or
   `--detach` + `gen status`); TTS playback (M4).
+- **M4** (done): `ql-audio` (cpal capture → 16 kHz mono, playback ← 24 kHz with resampling and
+  barge-in clear, WAV), streaming TTS (SSE PCM), in-memory ASR, `ql-voice` realtime client
+  (session.update with `delegate` tool, server VAD, audio/transcript/function-call events,
+  response.create queued until the current response is done), TUI: F4 dictation into the editor,
+  `/speak` spoken replies, `/voice` realtime front end (delegate → agent queue; agent's final answer
+  → `[agent result]` → spoken summary; half-duplex echo guard). Live 2026-12-05 with synthetic
+  speech: exact transcript, `delegate` with a well-formed task, correct spoken summary of an injected
+  result; dictation PCM→ASR exact. Real microphone/speaker devices open (smoke test).
 - Known gaps: Windows untested (cross-check blocked by aws-lc needing mingw; add Windows CI);
   Shift+Enter needs kitty keyboard protocol (fallbacks: Alt+Enter, Ctrl+J, `\`+Enter).

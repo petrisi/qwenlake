@@ -120,6 +120,14 @@ pub struct App {
     /// Shutdown requested; waiting for the core (exit digest).
     pub exiting: bool,
     pub exited: bool,
+    /// Voice action requested by a key or command (handled by the UI loop).
+    pub voice_action: Option<crate::voice::Action>,
+    pub voice_status: String,
+    /// Text of the current assistant message and the last finished answer of this turn.
+    cur_msg: String,
+    last_answer: String,
+    /// Set when an agent turn ends: its final answer (for spoken replies / voice mode).
+    pub turn_done: Option<String>,
 }
 
 impl App {
@@ -166,11 +174,28 @@ impl App {
             quit: false,
             exiting: false,
             exited: false,
+            voice_action: None,
+            voice_status: String::new(),
+            cur_msg: String::new(),
+            last_answer: String::new(),
+            turn_done: None,
         }
     }
 
     pub fn notice(&mut self, text: impl Into<String>) {
         self.items.push(Item::Notice(text.into()));
+    }
+
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.items.push(Item::Error(text.into()));
+    }
+
+    /// Append dictated text to the input box (the user reviews and sends it).
+    pub fn insert_dictation(&mut self, text: &str) {
+        if !self.editor.is_empty() && !self.editor.text().ends_with(' ') {
+            self.editor.insert_char(' ');
+        }
+        self.editor.insert_str(text);
     }
 
     pub fn on_tick(&mut self) {
@@ -202,7 +227,12 @@ impl App {
                     self.items.push(Item::Notice(format!("session log: {}", p.display())));
                 }
             }
-            Event::State(s) => self.state = s,
+            Event::State(s) => {
+                if s == AgentState::Idle && self.state != AgentState::Idle && !self.last_answer.is_empty() {
+                    self.turn_done = Some(std::mem::take(&mut self.last_answer));
+                }
+                self.state = s;
+            }
             Event::UserMessage { text, source } => {
                 self.items.push(Item::User { text, queued: source == UserSource::Queued });
                 self.conv_scroll = 0;
@@ -211,11 +241,18 @@ impl App {
                 Some(Item::Reasoning(r)) => r.push_str(&d),
                 _ => self.items.push(Item::Reasoning(d)),
             },
-            Event::TextDelta(d) => match self.items.last_mut() {
+            Event::TextDelta(d) => match {
+                self.cur_msg.push_str(&d);
+                self.items.last_mut()
+            } {
                 Some(Item::Assistant(t)) => t.push_str(&d),
                 _ => self.items.push(Item::Assistant(d)),
             },
             Event::AssistantDone { interrupted } => {
+                let m = std::mem::take(&mut self.cur_msg);
+                if !m.trim().is_empty() && !interrupted {
+                    self.last_answer = m;
+                }
                 if interrupted {
                     self.items.push(Item::Notice("⏹ interrupted".into()));
                 }
@@ -462,7 +499,10 @@ impl App {
                     self.side_tool = self.tool_order.last().cloned();
                 }
             }
+            KeyCode::F(4) => self.voice_action = Some(crate::voice::Action::ToggleDictation),
+            KeyCode::F(6) => self.voice_action = Some(crate::voice::Action::ToggleRealtime),
             KeyCode::Esc => {
+                self.voice_action = Some(crate::voice::Action::StopAudio);
                 if self.busy() {
                     self.send(Command::Cancel);
                 } else if self.browsing {
@@ -596,6 +636,9 @@ impl App {
                 }
             },
             "clear" => self.items.clear(),
+            "voice" => self.voice_action = Some(crate::voice::Action::ToggleRealtime),
+            "speak" => self.voice_action = Some(crate::voice::Action::ToggleSpeak),
+            "dictate" => self.voice_action = Some(crate::voice::Action::ToggleDictation),
             "compact" => {
                 let focus: Vec<&str> = parts.collect();
                 self.send(Command::Compact((!focus.is_empty()).then(|| focus.join(" "))));
@@ -606,7 +649,8 @@ impl App {
                  Shift+←/→ switch tool in side pane · click a tool line to inspect it · Ctrl+R toggle reasoning · \
                  Alt+↑/↓ browse tool calls (Esc stops browsing) · Ctrl+O expand/collapse the selected call · \
                  Ctrl+C clear/cancel/quit (twice). Input: !cmd runs a shell command in the project directory; its output \
-                 is added to the agent's context. Commands: /model [id] · /compact [focus] · /clear · /quit"
+                 is added to the agent's context. Voice: F4 dictate (press again to stop) · /speak read replies aloud · \
+                 /voice or F6 talk with the agent (realtime). Commands: /model [id] · /compact [focus] · /clear · /quit"
                     .into(),
             )),
             other => self.items.push(Item::Error(format!("unknown command /{other} (try /help)"))),
@@ -1005,6 +1049,7 @@ impl App {
             Span::styled(format!(" {state} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
             Span::styled(night_tag, Style::default().fg(REASON)),
             ctx,
+            Span::styled(if self.voice_status.is_empty() { String::new() } else { format!(" {} ", self.voice_status) }, Style::default().fg(ERR).add_modifier(Modifier::BOLD)),
             Span::styled(
                 if self.skills_loaded.is_empty() {
                     String::new()
@@ -1265,5 +1310,30 @@ mod tests {
         let red = (0..buf.area.height).flat_map(|y| (0..buf.area.width).map(move |x| (x, y))).any(|(x, y)| matches!(buf[(x, y)].fg, Color::Rgb(r, g, _) if r > 180 && g < 80));
         assert!(red, "expected red image cells");
         let _ = std::fs::remove_file(img);
+    }
+
+    #[test]
+    fn voice_plumbing_turn_answer_keys_and_dictation() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
+        app.on_core(Event::UserMessage { text: "check disk".into(), source: UserSource::Typed });
+        app.on_core(Event::State(AgentState::Responding));
+        app.on_core(Event::TextDelta("Running df.".into()));
+        app.on_core(Event::AssistantDone { interrupted: false });
+        app.on_core(Event::State(AgentState::RunningTool("shell".into())));
+        app.on_core(Event::TextDelta("You have 180 GB free.".into()));
+        app.on_core(Event::AssistantDone { interrupted: false });
+        assert!(app.turn_done.is_none(), "turn not finished yet");
+        app.on_core(Event::State(AgentState::Idle));
+        assert_eq!(app.turn_done.take().as_deref(), Some("You have 180 GB free."));
+
+        app.on_term(key(KeyCode::F(4)));
+        assert_eq!(app.voice_action.take(), Some(crate::voice::Action::ToggleDictation));
+        type_str(&mut app, "/voice");
+        app.on_term(key(KeyCode::Enter));
+        assert_eq!(app.voice_action.take(), Some(crate::voice::Action::ToggleRealtime));
+        type_str(&mut app, "please");
+        app.insert_dictation("list the files");
+        assert_eq!(app.editor.text(), "please list the files");
     }
 }
