@@ -130,6 +130,12 @@ pub struct App {
     jobs: std::collections::BTreeMap<u32, ql_core::jobs::JobInfo>,
     /// Images to send with the next message.
     attachments: Vec<String>,
+    /// Session picker overlay (`/sessions`).
+    sessions_ui: Option<crate::picker::Picker>,
+    /// (sessions dir, knowledge dir) for the picker.
+    pub paths: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// Set when the user picked a session to switch to; the UI exits and resumes it.
+    pub resume_request: Option<std::path::PathBuf>,
     /// Side pane shows background jobs instead of a tool call.
     side_jobs: bool,
     /// Text of the current assistant message and the last finished answer of this turn.
@@ -193,6 +199,9 @@ impl App {
             quota_refresh: false,
             jobs: Default::default(),
             attachments: vec![],
+            sessions_ui: None,
+            paths: None,
+            resume_request: None,
             side_jobs: false,
             cur_msg: String::new(),
             last_answer: String::new(),
@@ -525,6 +534,10 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyEvent) {
+        if self.sessions_ui.is_some() {
+            self.picker_key(k);
+            return;
+        }
         // A pending safeguard prompt is modal: only y / a / n / Esc do anything.
         if !self.approvals.is_empty() {
             use ql_core::safety::Decision;
@@ -675,6 +688,79 @@ impl App {
         self.scroll_to_selected = true;
     }
 
+    fn picker_key(&mut self, k: KeyEvent) {
+        let Some(p) = self.sessions_ui.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc => self.sessions_ui = None,
+            KeyCode::Up => p.move_by(-1),
+            KeyCode::Down => p.move_by(1),
+            KeyCode::PageUp => p.move_by(-10),
+            KeyCode::PageDown => p.move_by(10),
+            KeyCode::Backspace => {
+                p.filter.pop();
+                p.selected = 0;
+            }
+            KeyCode::Enter => {
+                if let Some(s) = p.current_row() {
+                    self.items.push(Item::Notice(format!("switching to session {}…", s.id)));
+                    self.resume_request = Some(s.path);
+                    self.sessions_ui = None;
+                    self.quit = true;
+                }
+            }
+            KeyCode::Tab => {
+                match p.context_snippet() {
+                    Some(t) => {
+                        self.editor.insert_str(&t);
+                        self.sessions_ui = None;
+                    }
+                    None => self.items.push(Item::Notice("that session has no digest yet".into())),
+                }
+            }
+            KeyCode::Char(c) => {
+                p.filter.push(c);
+                p.selected = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_picker(&mut self, f: &mut Frame, area: Rect) {
+        let Some(p) = self.sessions_ui.as_ref() else { return };
+        f.render_widget(Clear, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(ACCENT))
+            .title(Line::styled(format!(" sessions — filter: {}▏ ", p.filter), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
+            .title(Line::styled(" Enter switch · Tab use as context · Esc close ", Style::default().fg(DIM)).right_aligned());
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(45), Constraint::Percentage(55)]).split(inner);
+        let rows = p.rows();
+        let h = cols[0].height as usize;
+        let top = p.selected.saturating_sub(h.saturating_sub(1));
+        let w = cols[0].width as usize;
+        let lines: Vec<Line> = rows
+            .iter()
+            .enumerate()
+            .skip(top)
+            .take(h)
+            .map(|(i, r)| {
+                let proj = r.s.project.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+                let mark = if r.has_digest { "●" } else { "○" };
+                let text: String = format!("{mark} {} {proj:<12.12} {}", r.s.created.get(5..16).unwrap_or(""), r.title.replace('\n', " ")).chars().take(w).collect();
+                let st = if i == p.selected { Style::default().fg(Color::Black).bg(ACCENT) } else { Style::default() };
+                Line::styled(format!("{text:<w$}"), st)
+            })
+            .collect();
+        f.render_widget(Paragraph::new(if lines.is_empty() { vec![Line::styled("no matching sessions", Style::default().fg(DIM))] } else { lines }), cols[0]);
+        let th = crate::markdown::Theme { accent: ACCENT, code: CODE, dim: DIM };
+        let prev = crate::markdown::render(&p.preview(), cols[1].width.saturating_sub(2) as usize, &th);
+        let area = Rect { x: cols[1].x + 2, width: cols[1].width.saturating_sub(2), ..cols[1] };
+        f.render_widget(Paragraph::new(prev.into_iter().take(area.height as usize).collect::<Vec<_>>()), area);
+    }
+
     fn cycle_side(&mut self, d: isize) {
         if self.tool_order.is_empty() {
             return;
@@ -773,6 +859,17 @@ impl App {
                     }
                 }
             },
+            "sessions" => match &self.paths {
+                Some((s, k)) => {
+                    let p = crate::picker::Picker::open(s, k, &self.session);
+                    if p.all.is_empty() {
+                        self.items.push(Item::Notice("no earlier sessions".into()));
+                    } else {
+                        self.sessions_ui = Some(p);
+                    }
+                }
+                None => self.items.push(Item::Notice("sessions are not saved in this mode".into())),
+            },
             "paste" => self.paste_clipboard_image(),
             "detach" => {
                 self.attachments.clear();
@@ -791,7 +888,7 @@ impl App {
                  Shift+←/→ switch tool in side pane · click a tool line to inspect it · Ctrl+R toggle reasoning · \
                  Alt+↑/↓ browse tool calls (Esc stops browsing) · Ctrl+O expand/collapse the selected call · \
                  Ctrl+C clear/cancel/quit (twice). Input: !cmd runs a shell command in the project directory; its output \
-                 is added to the agent's context. Images: @path in a message, drag a file in, or Alt+V / /paste from the clipboard (/detach clears). \
+                 is added to the agent's context. Sessions: /sessions to browse, switch or reuse earlier work. Images: @path in a message, drag a file in, or Alt+V / /paste from the clipboard (/detach clears). \
                  Jobs: F3 view · /jobs · /jobs cancel N. Voice: F4 dictate (press again to stop) · /speak read replies aloud · \
                  /voice or F6 talk with the agent (realtime). Commands: /model [id] · /compact [focus] · /clear · /quit"
                     .into(),
@@ -827,6 +924,9 @@ impl App {
         };
 
         self.draw_conversation(f, conv_area);
+        if self.sessions_ui.is_some() {
+            self.draw_picker(f, rows[0]);
+        }
         self.rects.side = side_area;
         self.rects.side_close = None;
         if let Some(s) = side_area {
@@ -1684,5 +1784,31 @@ mod tests {
         app.on_term(key(KeyCode::Enter));
         assert!(matches!(rx.try_recv().unwrap(), Command::Submit(_)));
         let _ = std::fs::remove_file(img);
+    }
+
+    #[test]
+    fn session_picker_filters_and_resumes() {
+        let root = std::env::temp_dir().join(format!("ql-picker-{}", std::process::id()));
+        let (sd, kd) = (root.join("s"), root.join("k"));
+        std::fs::create_dir_all(&sd).unwrap();
+        for (id, first) in [("aaa111", "fix the nfs mount on nas01"), ("bbb222", "write release notes")] {
+            let start = serde_json::json!({"type":"session_start","id":id,"created_at":"2026-12-01T10:00:00Z","cwd":"/w","host":"h","os":"linux","model":"m","metadata":{"project":"github.com/x/ops"}});
+            let user = serde_json::json!({"type":"user","id":"u","text":first,"source":"typed"});
+            std::fs::write(sd.join(format!("2026-{id}.jsonl")), format!("{start}\n{user}\n")).unwrap();
+        }
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
+        app.paths = Some((sd.clone(), kd));
+        type_str(&mut app, "/sessions");
+        app.on_term(key(KeyCode::Enter));
+        type_str(&mut app, "nfs");
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let sc = screen(&term);
+        assert!(sc.contains("filter: nfs") && sc.contains("fix the nfs mount") && !sc.contains("release notes"), "{sc}");
+        app.on_term(key(KeyCode::Enter));
+        assert!(app.quit);
+        assert!(app.resume_request.as_ref().unwrap().to_string_lossy().contains("aaa111"));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

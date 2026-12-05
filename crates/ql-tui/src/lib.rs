@@ -3,6 +3,7 @@
 mod app;
 mod editor;
 mod markdown;
+pub mod picker;
 pub mod quota;
 pub mod voice;
 mod wrap;
@@ -57,7 +58,8 @@ pub async fn run(
     provider: String,
     voice_setup: Option<voice::VoiceSetup>,
     mut approvals: Option<tokio::sync::mpsc::UnboundedReceiver<ql_core::safety::ApprovalRequest>>,
-) -> anyhow::Result<()> {
+    paths: Option<(std::path::PathBuf, std::path::PathBuf)>,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
     let guard = TermGuard::enter()?;
     let kbd = guard.kbd;
     let prev = std::panic::take_hook();
@@ -76,6 +78,7 @@ pub async fn run(
     };
     let mut app = app::App::new(core.commands.clone(), model, provider);
     app.picker = Some(picker);
+    app.paths = paths;
     if !kbd {
         app.notice(
             "This terminal does not report Shift+Enter separately from Enter. For a newline use Alt+Enter, Ctrl+J, \
@@ -171,5 +174,5 @@ pub async fn run(
     }
     let _ = tokio::time::timeout(Duration::from_secs(3), &mut core.task).await;
     drop(guard);
-    Ok(())
+    Ok(app.resume_request.take())
 }

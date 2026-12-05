@@ -333,8 +333,18 @@ async fn main() -> anyhow::Result<()> {
                     turn_detection: s.cfg.voice_turn_detection.clone().unwrap_or_else(|| "server_vad".into()),
                 }
             });
-            let core = ql_core::spawn(provider, cfg);
-            ql_tui::run(core, model, name, voice_setup, Some(approvals_rx)).await
+            let picker_paths = cfg.sessions_dir.clone().map(|d| (d, historycmd::paths(&s.cfg).knowledge));
+            let (mut cfg, mut approvals_rx) = (cfg, approvals_rx);
+            loop {
+                let core = ql_core::spawn(provider.clone(), cfg.clone());
+                let next = ql_tui::run(core, model.clone(), name.clone(), voice_setup.clone(), Some(approvals_rx), picker_paths.clone()).await?;
+                // `/sessions` → Enter: resume the chosen session in a fresh core.
+                let Some(path) = next else { return Ok(()) };
+                let (a, rx) = ql_core::safety::Approvals::new();
+                cfg.approvals = Some(a);
+                cfg.resume = Some(path);
+                approvals_rx = rx;
+            }
         }
     }
 }

@@ -15,6 +15,9 @@ pub struct SessionSummary {
     pub first_user: String,
     pub turns: usize,
     pub agent_name: Option<String>,
+    /// "subagent" for sessions run by the agent tool.
+    pub role: Option<String>,
+    pub project: String,
 }
 
 pub fn load_entries(path: &Path) -> std::io::Result<Vec<Entry>> {
@@ -38,6 +41,8 @@ pub fn summarize(path: &Path) -> Option<SessionSummary> {
         first_user: users.first().map(|s| s.replace('\n', " ")).unwrap_or_default(),
         turns: users.len(),
         agent_name: metadata.get("agent_name").and_then(|v| v.as_str()).map(String::from),
+        role: metadata.get("role").and_then(|v| v.as_str()).map(String::from),
+        project: metadata.get("project").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| cwd.clone()),
     })
 }
 

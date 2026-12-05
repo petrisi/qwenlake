@@ -302,8 +302,7 @@ Prototypes:
 
 ## 11. Backlog
 
-Approved, not yet built (2026-12-05): history-hint eval; scroll performance (cached wrapped lines); session picker
-(`/sessions`); better learnings
+Approved, not yet built (2026-12-05): history-hint eval; scroll performance (cached wrapped lines); better learnings
 capture (proposed learnings from digests); registry refresh (`models refresh` command + published registry + thin skill; sources: `/models`
 endpoint, QwenCloud CDN catalog, `qwencloud models info`, per-model docs pages). QwenCloud CLI integration done 2026-12-05:
 built-in `qwencloud-account` skill (own content adapted from QwenCloud/qwencloud-ai, Apache-2.0), quota in
@@ -321,3 +320,4 @@ Postponed (by the user, 2026-12-05):
 Done 2026-12-05: stream retry (2 retries, backoff, partial discarded); generic background jobs
 (shell `background: true`, completion delivered as a Job message, F3 view, `/jobs`, max 4).
 Done 2026-12-05: image attachments in user messages (`@path`, dragged paths, Alt+V clipboard via arboard).
+Done 2026-12-05: session picker (`/sessions`: filter, digest preview, Enter resumes via a fresh core, Tab inserts digest).

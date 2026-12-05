@@ -70,6 +70,7 @@ Session logs (JSONL) go to `~/.local/share/qwenlake/sessions/` (`--no-save` to d
 | F4 | dictate (press again to stop) |
 | F6 / `/voice` | realtime voice mode |
 | `/speak` | read replies aloud |
+| `/sessions` | browse earlier sessions: type to filter, Enter switches to one, Tab puts its digest into your input |
 | `/model [id]`, `/compact [focus]`, `/clear`, `/help`, `/quit` | commands |
 
 ## Tests

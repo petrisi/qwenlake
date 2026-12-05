@@ -3121,6 +3121,7 @@ dependencies = [
  "ql-audio",
  "ql-core",
  "ql-media",
+ "ql-memory",
  "ql-provider",
  "ql-voice",
  "ratatui",
