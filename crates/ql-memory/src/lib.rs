@@ -48,6 +48,8 @@ pub struct SessionInfo {
     pub project: String,
     pub model: String,
     pub agent_name: Option<String>,
+    /// "subagent" for sessions run by the agent tool.
+    pub role: Option<String>,
     pub first_user: String,
     /// user (typed/queued/voice) + assistant entries
     pub turns: usize,
@@ -70,6 +72,7 @@ pub fn read_session(path: &Path) -> Option<SessionInfo> {
         project: md["project"].as_str().map(String::from).unwrap_or_else(|| start["cwd"].as_str().unwrap_or("").to_string()),
         model: start["model"].as_str().unwrap_or("").to_string(),
         agent_name: md["agent_name"].as_str().map(String::from),
+        role: md["role"].as_str().map(String::from),
         turns: entries.iter().filter(is_turn).count(),
         first_user,
         entries,
@@ -543,7 +546,7 @@ pub fn sessions_needing_digest(paths: &Paths, exclude: Option<&str>, min_idle: s
                 return None;
             }
             let info = read_session(&p)?;
-            if Some(info.id.as_str()) == exclude || info.turns < min_turns || digests.get(&info.id).is_some_and(|c| *c >= info.turns) {
+            if Some(info.id.as_str()) == exclude || info.role.as_deref() == Some("subagent") || info.turns < min_turns || digests.get(&info.id).is_some_and(|c| *c >= info.turns) {
                 return None;
             }
             Some((mtime, info))

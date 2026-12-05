@@ -202,7 +202,9 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         None => {
-            let provider: Arc<dyn Provider> = if cli.mock { Arc::new(MockProvider::default()) } else { Arc::new(s.provider()?) };
+            let base: Arc<dyn Provider> = if cli.mock { Arc::new(MockProvider::default()) } else { Arc::new(s.provider()?) };
+            // One cap on in-flight requests for the agent and all its subagents (Token Plan concurrency).
+            let provider: Arc<dyn Provider> = Arc::new(ql_provider::limit::LimitedProvider::new(base, s.cfg.max_concurrency.unwrap_or(3)));
             let mut metadata = std::collections::BTreeMap::new();
             if let Some(n) = cli.name {
                 metadata.insert("agent_name".into(), serde_json::json!(n));
@@ -238,6 +240,14 @@ async fn main() -> anyhow::Result<()> {
                 skills: Some(Arc::new(library)),
                 skill_hint_min_score: if s.cfg.skill_hints.unwrap_or(true) { Some(s.cfg.skill_hint_min_score.unwrap_or(skillcmd::DEFAULT_HINT_SCORE)) } else { None },
                 embeddings: embedcfg::config(&s.cfg),
+                subagent: s.cfg.subagents.unwrap_or(true).then(|| ql_core::subagent::SubagentConfig {
+                    model: reg.role("subagent", hour).unwrap_or("qwen3.8-flash").to_string(),
+                    max_parallel: s.cfg.max_concurrency.unwrap_or(3),
+                    max_steps: s.cfg.subagent_max_steps.unwrap_or(40),
+                }),
+                max_steps: None,
+                role_prompt: None,
+                shared_embedder: None,
                 memory: if cli.no_save {
                     None
                 } else {

@@ -3,7 +3,8 @@
 Interactive terminal agent harness for QwenCloud (coding + system maintenance). See
 [docs/DESIGN.md](docs/DESIGN.md) for the design and decisions.
 
-Status: **M2**: skill library, cross-session memory, local semantic search, on top of prototype P3: streaming agent loop with reasoning; tools `shell`, `read`, `edit`, `write`;
+Status: **M2 + subagents**: full minimal toolset (`shell`, `read`, `edit`, `write`, `skill`, `agent`), skill
+library, cross-session memory, local semantic search, on top of prototype P3: streaming agent loop with reasoning; tools `shell`, `read`, `edit`, `write`;
 message queue injected at step boundaries; cancel; automatic context compaction; `!cmd` user shell;
 markdown rendering; diffs in the side pane; keyboard browsing of tool calls; TOML config + model
 registry; session resume; `doctor --probe`.
@@ -69,6 +70,8 @@ cargo test --workspace
 QL_LIVE_MODEL=qwen4-max cargo test -p ql-core --test live -- --ignored --nocapture
 # skill discovery: search → load → follow → unload (QL_HINTS=1 enables turn-start hints)
 QL_LIVE_MODEL=qwen3.8-flash cargo test -p ql-core --test live live_skill -- --ignored --nocapture
+# subagents: parent fans out one subagent per service in parallel and combines the reports
+QL_LIVE_MODEL=qwen4-max cargo test -p ql-core --test live live_subagents -- --ignored --nocapture
 # cross-session memory: session A explores, session B must go straight to the remembered file
 cargo build && QL_LIVE_MODEL=qwen4-max cargo test -p ql-core --test live live_cross -- --ignored --nocapture
 # compaction continuity eval (QL_FILES, QL_COMPACT_AT adjustable)
@@ -106,6 +109,18 @@ accurate here. Hints use cosine similarity (skills ≥ 0.74, history ≥ 0.75): 
 scored ≥ 0.74, off-topic queries ≤ 0.71. Embeddings are cached by content hash
 (`~/.cache/qwenlake/embeddings`); models live in `~/.local/share/qwenlake/models`
 (`QWENLAKE_MODELS_DIR` overrides). ONNX Runtime is linked statically.
+
+## Subagents
+
+The `agent` tool delegates a self-contained task to a child agent with a fresh context and the same
+tools (no nested subagents). The parent receives only the child's final report, so exploration,
+large logs and large skills (passed via `skills`) stay out of the parent's context. Several agent
+calls in one step run in parallel. Children use the registry role `subagent` (default
+deepseek-v4.1-flash-1017), have a step budget (`subagent_max_steps`, default 40), share the skill
+library and embedder, are cancelled with Esc, and log to their own session (linked by
+`parent_session`, excluded from digests). All model requests — parent and children — share one
+in-flight cap (`max_concurrency`, default 3, matching the Token Plan Standard tier). In the UI each
+agent call streams its child's activity; the side pane shows the activity and the report.
 
 ## Memory across sessions
 

@@ -27,6 +27,8 @@ pub const SAMPLE: &str = r#"# qwenlake configuration
 # embed_model = "granite"        # granite | gte-modernbert
 # skill_hint_min_similarity = 0.74
 # history_hint_min_similarity = 0.75
+# subagents = true               # enable the agent tool (model: registry role "subagent")
+# subagent_max_steps = 40        # model calls per subagent before it must report
 "#;
 
 #[derive(Debug, Default, Deserialize)]
@@ -55,6 +57,8 @@ pub struct Config {
     pub embed_model: Option<String>,
     pub skill_hint_min_similarity: Option<f32>,
     pub history_hint_min_similarity: Option<f32>,
+    pub subagents: Option<bool>,
+    pub subagent_max_steps: Option<usize>,
 }
 
 pub fn expand_home(p: &str) -> PathBuf {

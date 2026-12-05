@@ -45,6 +45,24 @@ impl Provider for MockProvider {
                 let _ = tx.send(Ok(StreamEvent::Usage(Usage { prompt_tokens: 5000, completion_tokens: 300, cached_tokens: 0, reasoning_tokens: 0 }))).await;
                 return;
             }
+            // "delegate …": fan out two parallel agent calls (tests the agent tool offline).
+            if matches!(&last, Some(m) if m.role == Role::User) && last_user.contains("delegate") {
+                for (i, who) in ["alpha", "beta"].iter().enumerate() {
+                    let args = serde_json::json!({ "description": format!("say {who}"), "task": format!("Reply with the word {who}.") }).to_string();
+                    let _ = tx
+                        .send(Ok(StreamEvent::ToolCallDelta { index: i, id: Some(format!("agent_call_{i}")), name: Some("agent".into()), arguments: args }))
+                        .await;
+                }
+                let _ = tx.send(Ok(StreamEvent::Finish("tool_calls".into()))).await;
+                return;
+            }
+            // Subagent task from the test above: answer with the requested word.
+            if let Some(w) = last_user.strip_prefix("Reply with the word ").map(|w| w.trim_end_matches('.').to_string()) {
+                tokio::time::sleep(delay * 10).await;
+                let _ = tx.send(Ok(StreamEvent::TextDelta(format!("Report: {w}")))).await;
+                let _ = tx.send(Ok(StreamEvent::Finish("stop".into()))).await;
+                return;
+            }
             let wants_tool = matches!(&last, Some(m) if m.role == Role::User)
                 && (last_user.contains("run") || last_user.contains("shell"));
 

@@ -8,6 +8,7 @@ pub mod fileops;
 pub mod log;
 pub mod sessions;
 pub mod skills;
+pub mod subagent;
 pub mod tools;
 
 use log::{Entry, SessionLog, UserSource, new_id, project};
@@ -108,6 +109,14 @@ pub struct CoreConfig {
     pub memory: Option<MemoryConfig>,
     /// Local embeddings for hybrid skill/history search; `None` = keyword search only.
     pub embeddings: Option<embeddings::EmbedConfig>,
+    /// Enables the `agent` tool (children get `None`: no nested subagents).
+    pub subagent: Option<subagent::SubagentConfig>,
+    /// Model requests per turn before the agent is told to wrap up (subagents).
+    pub max_steps: Option<usize>,
+    /// Extra system prompt text (e.g. the subagent role).
+    pub role_prompt: Option<String>,
+    /// Embedder already loaded by a parent agent.
+    pub shared_embedder: Option<embeddings::Shared>,
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
@@ -218,6 +227,7 @@ impl Agent {
             },
         };
         let library = cfg.skills.clone();
+        let embedder = Arc::new(std::sync::RwLock::new(cfg.shared_embedder.as_ref().map(|s| s.0.clone())));
         Self {
             provider,
             cfg,
@@ -244,7 +254,7 @@ impl Agent {
             digest_running: Default::default(),
             history_hinted: false,
             project: String::new(),
-            embedder: Default::default(),
+            embedder,
         }
     }
 
@@ -641,7 +651,21 @@ impl Agent {
         self.drain_queue(UserSource::Typed);
         self.history_hints(&texts.join("\n"));
         self.skill_hints(&texts.join("\n"));
+        let mut steps = 0usize;
         loop {
+            steps += 1;
+            if let Some(max) = self.cfg.max_steps {
+                if steps == max + 1 {
+                    self.record(Entry::User {
+                        id: new_id(),
+                        text: format!("[qwenlake] Step budget reached ({max} model calls). Stop using tools and write your final report now."),
+                        source: UserSource::Hint,
+                    });
+                } else if steps > max + 3 {
+                    self.emit(Event::Error(format!("step budget exceeded ({max})")));
+                    return;
+                }
+            }
             if !self.maybe_compact().await {
                 return;
             }
@@ -677,7 +701,8 @@ impl Agent {
             shell = self.cfg.shell.label(),
             cwd = self.cfg.cwd.display(),
             date = chrono::Local::now().format("%Y-%m-%d (%A)"),
-            skills = self.library.as_ref().map(|l| skills::prompt_section(l)).unwrap_or_default(),
+            skills = self.library.as_ref().map(|l| skills::prompt_section(l)).unwrap_or_default()
+                + self.cfg.role_prompt.as_deref().unwrap_or(""),
         )
     }
 
@@ -937,6 +962,9 @@ impl Agent {
         if let Some(l) = &self.library {
             defs.push(skills::definition(l));
         }
+        if let Some(sc) = &self.cfg.subagent {
+            defs.push(subagent::definition(sc));
+        }
         defs
     }
 
@@ -1113,7 +1141,16 @@ impl Agent {
             self.run_reads_parallel(calls).await;
             return true;
         }
+        if self.cfg.subagent.is_some() && calls.iter().all(|c| c.name == "agent") {
+            return self.run_agents(calls).await;
+        }
         for call in calls {
+            if call.name == "agent" && self.cfg.subagent.is_some() {
+                if !self.run_agents(vec![call]).await {
+                    return false;
+                }
+                continue;
+            }
             if call.name == "skill" && self.library.is_some() {
                 self.run_skill_call(call);
                 continue;
@@ -1176,6 +1213,87 @@ impl Agent {
 }
 
 impl Agent {
+    /// Run `agent` tool calls: each spawns a child core; up to `max_parallel` run at once.
+    async fn run_agents(&mut self, calls: Vec<ToolCall>) -> bool {
+        use futures::StreamExt;
+        let Some(sc) = self.cfg.subagent.clone() else { return true };
+        self.emit(Event::State(AgentState::RunningTool(if calls.len() > 1 { format!("agent ×{}", calls.len()) } else { "agent".into() })));
+        let cancel = CancellationToken::new();
+        let mut jobs = vec![];
+        for (i, c) in calls.iter().enumerate() {
+            self.emit(Event::ToolStarted { call_id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() });
+            let args: serde_json::Value = serde_json::from_str(&c.arguments).unwrap_or_default();
+            let description = args["description"].as_str().unwrap_or("subagent").to_string();
+            let mut task = args["task"].as_str().unwrap_or("").to_string();
+            if let (Some(names), Some(lib)) = (args["skills"].as_array(), &self.library) {
+                for n in names.iter().filter_map(|n| n.as_str()) {
+                    if let Some(s) = lib.get(n) {
+                        task.push_str(&format!("\n\nPreloaded skill (follow it):\n{}", s.render_for_model()));
+                    }
+                }
+            }
+            let mut metadata = BTreeMap::new();
+            metadata.insert("parent_session".into(), serde_json::json!(self.log.id));
+            metadata.insert("agent_name".into(), serde_json::json!(description));
+            metadata.insert("role".into(), serde_json::json!("subagent"));
+            metadata.insert("project".into(), serde_json::json!(self.project));
+            let child = CoreConfig {
+                model: sc.model.clone(),
+                shell: self.cfg.shell,
+                cwd: self.cfg.cwd.clone(),
+                sessions_dir: self.cfg.sessions_dir.clone(),
+                resume: None,
+                effort: None,
+                compact_at: self.cfg.compact_at,
+                keep_recent_tokens: self.cfg.keep_recent_tokens,
+                skills: self.library.clone(),
+                skill_hint_min_score: None,
+                memory: None,
+                embeddings: None,
+                subagent: None,
+                max_steps: Some(sc.max_steps),
+                role_prompt: Some(subagent::ROLE_PROMPT.into()),
+                shared_embedder: self.embedder().map(embeddings::Shared),
+                metadata,
+            };
+            let handle = spawn(self.provider.clone(), child);
+            jobs.push((i, handle, task, c.id.clone()));
+        }
+        let ev = self.ev.clone();
+        let work = futures::stream::iter(jobs.into_iter().map(|(i, h, task, id)| {
+            let (ev, cancel) = (ev.clone(), cancel.clone());
+            async move { (i, subagent::drive(h, task, id, ev, cancel).await) }
+        }))
+        .buffer_unordered(sc.max_parallel.max(1))
+        .collect::<Vec<_>>();
+        tokio::pin!(work);
+        let mut cancelled = false;
+        let results = loop {
+            tokio::select! {
+                r = &mut work => break r,
+                cmd = self.cmd_rx.recv(), if !cancelled => match cmd {
+                    None => { self.shutdown = true; cancelled = true; cancel.cancel(); }
+                    Some(c) => if let Busy::Cancel = self.handle(c) { cancelled = true; cancel.cancel(); },
+                },
+            }
+        };
+        let mut by_index: Vec<Option<subagent::ChildResult>> = (0..calls.len()).map(|_| None).collect();
+        for (i, r) in results {
+            by_index[i] = Some(r);
+        }
+        for (c, r) in calls.into_iter().zip(by_index) {
+            let r = r.unwrap_or(subagent::ChildResult { report: "subagent did not run".into(), session: String::new(), tool_calls: 0, is_error: true });
+            let output = format!("{}\n\n[subagent session {} · {} tool calls]", r.report, r.session, r.tool_calls);
+            self.record(Entry::ToolResult { id: new_id(), call_id: c.id.clone(), name: c.name.clone(), output: output.clone(), is_error: r.is_error, diff: None });
+            self.emit(Event::ToolFinished { call_id: c.id, is_error: r.is_error, output, diff: None });
+        }
+        if cancelled {
+            self.pause_queue_after_cancel();
+            return false;
+        }
+        true
+    }
+
     /// Read-only calls are safe to run concurrently.
     async fn run_reads_parallel(&mut self, calls: Vec<ToolCall>) {
         self.emit(Event::State(AgentState::RunningTool(format!("read ×{}", calls.len()))));
@@ -1236,6 +1354,10 @@ mod tests {
             skill_hint_min_score: None,
             memory: None,
             embeddings: None,
+            subagent: None,
+            max_steps: None,
+            role_prompt: None,
+            shared_embedder: None,
             metadata: Default::default(),
         }
     }
@@ -1352,6 +1474,46 @@ mod tests {
         h.commands.send(Command::Submit("what did I run?".into())).unwrap();
         let evs = collect_until_idle(&mut h, 0).await;
         assert!(evs.iter().any(|e| matches!(e, Event::TextDelta(_))));
+    }
+
+    #[tokio::test]
+    async fn agent_tool_runs_children_in_parallel() {
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(5) });
+        let mut c = cfg();
+        c.subagent = Some(subagent::SubagentConfig { model: "mock".into(), max_parallel: 2, max_steps: 10 });
+        let mut h = spawn(p, c);
+        h.commands.send(Command::Submit("please delegate this".into())).unwrap();
+        let evs = collect_until_idle(&mut h, 1).await;
+        let started = evs.iter().filter(|e| matches!(e, Event::ToolStarted { name, .. } if name == "agent")).count();
+        assert_eq!(started, 2);
+        let reports: Vec<&String> = evs.iter().filter_map(|e| if let Event::ToolFinished { output, is_error: false, .. } = e { Some(output) } else { None }).collect();
+        assert!(reports.iter().any(|r| r.starts_with("Report: alpha")), "{reports:?}");
+        assert!(reports.iter().any(|r| r.starts_with("Report: beta")), "{reports:?}");
+        // the parent turn continued after the subagents reported
+        assert!(evs.iter().any(|e| matches!(e, Event::TextDelta(_))));
+        // children streamed their activity into the parent's tool output
+        assert!(evs.iter().any(|e| matches!(e, Event::ToolOutput { chunk, .. } if chunk.starts_with("· Report"))));
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_subagents() {
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(200) });
+        let mut c = cfg();
+        c.subagent = Some(subagent::SubagentConfig { model: "mock".into(), max_parallel: 2, max_steps: 10 });
+        let mut h = spawn(p, c);
+        h.commands.send(Command::Submit("please delegate this".into())).unwrap();
+        loop {
+            if let Some(Event::ToolStarted { name, .. }) = h.events.recv().await {
+                if name == "agent" {
+                    break;
+                }
+            }
+        }
+        h.commands.send(Command::Cancel).unwrap();
+        let t = std::time::Instant::now();
+        let evs = collect_until_idle(&mut h, 0).await;
+        assert!(t.elapsed() < Duration::from_secs(8));
+        assert!(evs.iter().any(|e| matches!(e, Event::ToolFinished { output, .. } if output.contains("cancelled"))));
     }
 
     #[tokio::test]

@@ -266,5 +266,12 @@ Prototypes:
   and learnings (raw turns stay BM25). Background model load + vector attach at session start;
   keyword search until ready. Live cross-session test with embeddings: qwen4-max 14→1,
   deepseek 3→2 exploration steps; first action hits the remembered file.
+- **Subagents** (done): `agent` tool (description, task, skills), in-process child cores with fresh
+  context, role `subagent` model, step budget, shared library/embedder, child sessions linked via
+  `parent_session` and excluded from digests, parallel execution (buffer_unordered, max_parallel),
+  cancel propagation, live activity streamed as tool output; `LimitedProvider` caps in-flight
+  requests across parent and children. Live 2026-12-05: qwen4-max and qwen3.8-flash parents each
+  ran 3 deepseek-v4.1-flash-1017 subagents in parallel (3 concurrent), correct combined result,
+  parent context ≤ 5.6k tokens, ~41 s.
 - Known gaps: Windows untested (cross-check blocked by aws-lc needing mingw; add Windows CI);
   Shift+Enter needs kitty keyboard protocol (fallbacks: Alt+Enter, Ctrl+J, `\`+Enter).

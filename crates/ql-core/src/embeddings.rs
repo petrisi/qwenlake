@@ -55,3 +55,13 @@ pub fn attach_memory(mem: &mut ql_memory::Memory, emb: &Embedder) -> Result<usiz
 pub fn query_vec(emb: &Embedder, q: &str) -> Option<Vec<f32>> {
     emb.embed(&[q]).ok().and_then(|mut v| v.pop())
 }
+
+/// An already-loaded embedder handed to subagents (avoids loading the model twice).
+#[derive(Clone)]
+pub struct Shared(pub Arc<Embedder>);
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Embedder({})", self.0.spec.name)
+    }
+}

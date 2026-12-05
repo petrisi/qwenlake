@@ -208,7 +208,7 @@ impl App {
                 let has_diff = diff.is_some();
                 if let Some(t) = self.tools.get_mut(&call_id) {
                     t.status = if is_error { ToolStatus::Failed } else { ToolStatus::Ok };
-                    t.output = output;
+                    t.output = if t.name == "agent" { format!("{}\n── report ──\n{output}", t.output.trim_end()) } else { output };
                     t.diff = diff;
                 }
                 if has_diff && !self.side_user_closed {
@@ -674,6 +674,7 @@ impl App {
                     let (label, label_bg) = match t.name.as_str() {
                         "!" => (" $ you ".to_string(), WARN),
                         "compact" => (" ⟲ compact ".to_string(), REASON),
+                        "agent" => (" ⧉ agent ".to_string(), ACCENT),
                         n => (format!(" {n} "), DIM),
                     };
                     let room = w.saturating_sub(label.chars().count() + 3);
@@ -698,6 +699,14 @@ impl App {
                         }
                         if all.len() > 400 {
                             push(&mut lines, &mut owner, Line::styled(format!("  … {} more lines in the side pane", all.len() - 400), Style::default().fg(DIM)), Some(id.clone()));
+                        }
+                        continue;
+                    }
+                    if t.name == "agent" && t.status != ToolStatus::Running {
+                        let report = t.output.split("── report ──").nth(1).unwrap_or("").trim();
+                        for l in report.lines().filter(|l| !l.trim().is_empty()).take(2) {
+                            let s: String = l.chars().take(w.saturating_sub(2)).collect();
+                            push(&mut lines, &mut owner, Line::from(vec![Span::raw("  "), Span::styled(s, Style::default().fg(DIM))]), Some(id.clone()));
                         }
                         continue;
                     }
@@ -973,6 +982,7 @@ fn skill_result_summary(out: &str) -> String {
 
 fn summarize_args(args: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(args) {
+        Ok(v) if v.get("task").is_some() => v["description"].as_str().unwrap_or("subagent").to_string(),
         Ok(v) if v.get("action").is_some() => {
             let a = v["action"].as_str().unwrap_or("");
             let arg = v.get("name").or_else(|| v.get("query")).and_then(|x| x.as_str()).unwrap_or("");
@@ -1040,6 +1050,10 @@ mod tests {
             skill_hint_min_score: None,
             memory: None,
             embeddings: None,
+            subagent: None,
+            max_steps: None,
+            role_prompt: None,
+            shared_embedder: None,
             metadata: Default::default(),
         };
         let mut core = ql_core::spawn(Arc::new(MockProvider { delay: Duration::from_millis(2) }), cfg);

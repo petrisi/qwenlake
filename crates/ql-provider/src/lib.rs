@@ -1,5 +1,6 @@
 //! QwenCloud provider: OpenAI-compatible chat completions (streaming), plus a mock provider.
 
+pub mod limit;
 pub mod mock;
 pub mod models;
 pub mod openai;

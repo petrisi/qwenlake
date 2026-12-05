@@ -30,6 +30,10 @@ async fn live_edit_and_read_roundtrip() {
         skill_hint_min_score: None,
         memory: None,
         embeddings: None,
+        subagent: None,
+        max_steps: None,
+        role_prompt: None,
+        shared_embedder: None,
         metadata: Default::default(),
     };
     let mut h = ql_core::spawn(p, cfg);
@@ -108,6 +112,10 @@ async fn live_compaction_continuity() {
         skill_hint_min_score: None,
         memory: None,
         embeddings: None,
+        subagent: None,
+        max_steps: None,
+        role_prompt: None,
+        shared_embedder: None,
         metadata: Default::default(),
     };
     let mut h = ql_core::spawn(p, cfg);
@@ -185,6 +193,10 @@ async fn live_skill_discovery_and_use() {
         skill_hint_min_score: std::env::var("QL_HINTS").ok().map(|_| 8.0),
         memory: None,
         embeddings: None,
+        subagent: None,
+        max_steps: None,
+        role_prompt: None,
+        shared_embedder: None,
         metadata: Default::default(),
     };
     let mut h = ql_core::spawn(p, cfg);
@@ -282,6 +294,10 @@ async fn live_cross_session_memory() {
             skill_hint_similarity: 0.74,
             history_hint_similarity: 0.75,
         }),
+        subagent: None,
+        max_steps: None,
+        role_prompt: None,
+        shared_embedder: None,
         metadata: Default::default(),
     };
 
@@ -353,4 +369,95 @@ async fn live_cross_session_memory() {
     eprintln!("model={model} exploration steps before first edit: A={a_steps} B={b_steps}; B went straight to the file: {direct}\nfinal file: {text:?}");
     assert!(text.contains("max_age_days = 45"));
     assert!(direct || b_steps < a_steps, "memory should take B straight to the setting (A={a_steps}, B={b_steps})");
+}
+
+/// Subagents: the parent fans out one subagent per service in parallel, then combines the reports.
+#[tokio::test]
+#[ignore]
+async fn live_subagents_parallel() {
+    let key = std::env::var("QWENLAKE_API_KEY").expect("QWENLAKE_API_KEY");
+    let model = std::env::var("QL_LIVE_MODEL").unwrap_or_else(|_| "qwen4-max".into());
+    let sub_model = std::env::var("QL_SUB_MODEL").unwrap_or_else(|_| "deepseek-v4.1-flash-1017".into());
+    let dir = std::env::temp_dir().join(format!("ql-sub-{}", ql_core::log::new_id()));
+    let services = [("orders", 8081, "orders_pg"), ("billing", 8442, "ledger_mysql"), ("search", 9200, "opensearch_cluster")];
+    for (name, port, db) in services {
+        let base = dir.join("services").join(name);
+        for (rel, text) in [
+            ("README.md".to_string(), format!("# {name}\nSee deploy/ for runtime settings.\n")),
+            ("src/main.py".to_string(), "import os\nPORT = int(os.environ.get('PORT', 8000))  # overridden in deploy\n".to_string()),
+            ("deploy/base.env".to_string(), "LOG_LEVEL=info\nPORT=8000\n".to_string()),
+            ("deploy/prod/override.env".to_string(), format!("PORT={port}\n")),
+            ("deploy/prod/datasource.yaml".to_string(), format!("primary:\n  name: {db}\n  pool: 10\n")),
+        ] {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+    }
+    let base: Arc<dyn ql_provider::Provider> = Arc::new(OpenAiProvider::new(TOKEN_PLAN_BASE, key).unwrap());
+    let p: Arc<dyn ql_provider::Provider> = Arc::new(ql_provider::limit::LimitedProvider::new(base, 3));
+    let cfg = CoreConfig {
+        model: model.clone(),
+        shell: ShellKind::platform_default(),
+        cwd: dir.clone(),
+        sessions_dir: None,
+        resume: None,
+        effort: None,
+        compact_at: 160_000,
+        keep_recent_tokens: 20_000,
+        skills: None,
+        skill_hint_min_score: None,
+        memory: None,
+        embeddings: None,
+        subagent: Some(ql_core::subagent::SubagentConfig { model: sub_model.clone(), max_parallel: 3, max_steps: 30 }),
+        max_steps: None,
+        role_prompt: None,
+        shared_embedder: None,
+        metadata: Default::default(),
+    };
+    let mut h = ql_core::spawn(p, cfg);
+    let t0 = std::time::Instant::now();
+    h.commands
+        .send(Command::Submit(format!(
+            "There are three services under {d}/services. Use subagents in parallel, one per service, to find each service's \
+             effective production HTTP port and its primary database name. Then write {d}/summary.md with exactly one line per \
+             service, sorted by name: `<name>: port <port>, db <database>`. Reply DONE when finished.",
+            d = dir.display()
+        )))
+        .unwrap();
+    let (mut agents, mut idle, mut max_running, mut running, mut parent_prompt) = (0, 0, 0usize, 0usize, 0u64);
+    let mut agent_ids = std::collections::HashSet::new();
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(300), h.events.recv()).await {
+        match ev {
+            Event::ToolStarted { call_id, name, arguments } => {
+                if name == "agent" {
+                    agents += 1;
+                    running += 1;
+                    max_running = max_running.max(running);
+                    agent_ids.insert(call_id);
+                }
+                eprintln!("  {name} {}", arguments.chars().take(120).collect::<String>());
+            }
+            Event::ToolFinished { call_id, output, .. } if agent_ids.contains(&call_id) => {
+                running -= 1;
+                eprintln!("  ← report: {}", output.lines().filter(|l| !l.trim().is_empty()).take(3).collect::<Vec<_>>().join(" | "));
+            }
+            Event::Usage { last, .. } => parent_prompt = parent_prompt.max(last.prompt_tokens),
+            Event::Error(e) => panic!("{e}"),
+            Event::State(AgentState::Idle) => {
+                idle += 1;
+                if idle == 2 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap_or_default();
+    eprintln!("parent={model} sub={sub_model} agents={agents} max_parallel_seen={max_running} parent_max_prompt_tokens={parent_prompt} elapsed={:.0?}\n{summary}", t0.elapsed());
+    assert!(agents >= 3, "one subagent per service expected");
+    assert!(max_running >= 2, "subagents should run in parallel");
+    for (name, port, db) in services {
+        assert!(summary.contains(&format!("{name}: port {port}, db {db}")), "missing {name}");
+    }
 }
