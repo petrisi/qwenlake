@@ -170,6 +170,15 @@ existing learning are flagged and unchecked by default. Review state is kept in 
 (`learnings-reviewed.txt`), so a proposal is not offered again on another machine. Digests older than
 30 days are not mined.
 
+## Web search
+
+`qwenlake web search "<query>" [--recent day|week|month|year] [-n 8]`, `qwenlake web scrape <url>`
+(page as markdown; long pages saved to the session folder) and `qwenlake web images "<query>"
+[--download N]` use [serper.dev](https://serper.dev) (Google results; 2,500 free queries on signup).
+Set `SERPER_API_KEY`; `qwenlake doctor` shows whether it is set. The built-in `web-search` skill
+teaches the agent when to search, to read primary sources before answering, to cite URLs, and to
+treat page content as untrusted. Cost: 1 credit per search, 2 or more per scrape (by page size).
+
 ## Background jobs
 
 The agent can run any shell command as a background job (`"background": true`): long builds, test

@@ -824,3 +824,63 @@ async fn live_digest_proposals() {
     assert!(props.is_empty() || bracketed > 0);
     let _ = std::fs::remove_dir_all(k);
 }
+
+/// The agent finds the web-search skill and answers a current-facts question from the web.
+/// Needs SERPER_API_KEY and the `qwenlake` binary built (cargo build). Uses a few Serper credits.
+#[tokio::test]
+#[ignore]
+async fn live_web_search_skill() {
+    let key = std::env::var("QWENLAKE_API_KEY").expect("QWENLAKE_API_KEY");
+    assert!(std::env::var("SERPER_API_KEY").is_ok(), "SERPER_API_KEY");
+    let model = std::env::var("QL_LIVE_MODEL").unwrap_or_else(|_| "qwen4-max".into());
+    let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug");
+    unsafe { std::env::set_var("PATH", format!("{}:{}", bin.canonicalize().unwrap().display(), std::env::var("PATH").unwrap_or_default())) };
+    let dir = std::env::temp_dir().join(format!("ql-web-{}", ql_core::log::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = ql_skills::Library::load(ql_skills::builtin::BUILTIN, &[]);
+    let p = Arc::new(OpenAiProvider::new(TOKEN_PLAN_BASE, key).unwrap());
+    let cfg = CoreConfig {
+        model: model.clone(),
+        shell: ShellKind::platform_default(),
+        cwd: dir.clone(),
+        sessions_dir: None,
+        resume: None,
+        effort: None,
+        compact_at: 160_000,
+        keep_recent_tokens: 20_000,
+        skills: Some(Arc::new(lib)),
+        skill_hint_min_score: None,
+        memory: None,
+        embeddings: None,
+        subagent: None,
+        max_steps: None,
+        role_prompt: None,
+        shared_embedder: None,
+        safety: None,
+        approvals: None,
+        metadata: Default::default(),
+    };
+    let mut h = ql_core::spawn(p, cfg);
+    h.commands.send(Command::Submit("What is the newest released version of the ratatui crate, and what date was it released? Check online; give the source URL.".into())).unwrap();
+    let (mut cmds, mut text, mut idle) = (vec![], String::new(), 0);
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(180), h.events.recv()).await {
+        match ev {
+            Event::ToolStarted { name, arguments, .. } => {
+                eprintln!("  {name} {}", arguments.chars().take(160).collect::<String>());
+                cmds.push(arguments);
+            }
+            Event::TextDelta(d) => text.push_str(&d),
+            Event::Error(e) => panic!("{e}"),
+            Event::State(AgentState::Idle) => {
+                idle += 1;
+                if idle == 2 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    eprintln!("model={model}\nanswer: {}", text.trim());
+    assert!(cmds.iter().any(|c| c.contains("qwenlake web ")), "should use qwenlake web search or scrape");
+    assert!(text.contains("0.") && text.contains("http"), "version and a source URL");
+}

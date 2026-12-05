@@ -5,6 +5,7 @@ mod historycmd;
 mod mediacmd;
 mod modelscmd;
 mod skillcmd;
+mod webcmd;
 
 use clap::{Parser, Subcommand};
 use ql_core::{CoreConfig, tools::ShellKind};
@@ -104,6 +105,11 @@ enum Cmd {
         #[command(subcommand)]
         action: historycmd::LearnCmd,
     },
+    /// Web search, page scraping and image search (serper.dev; key in SERPER_API_KEY).
+    Web {
+        #[command(subcommand)]
+        what: webcmd::WebCmd,
+    },
     /// Generate images and videos (QwenCloud media models); files go to the artifacts folder.
     Gen {
         #[command(subcommand)]
@@ -194,6 +200,10 @@ async fn main() -> anyhow::Result<()> {
         Some(Cmd::Doctor { probe, models }) => {
             let p = s.provider()?;
             println!("endpoint: {}", s.base_url());
+            println!(
+                "web:      {}",
+                if std::env::var(webcmd::KEY_VAR).is_ok_and(|k| !k.trim().is_empty()) { format!("{} set (qwenlake web …)", webcmd::KEY_VAR) } else { format!("{} not set (web search unavailable)", webcmd::KEY_VAR) }
+            );
             if probe {
                 doctor::probe(Arc::new(p), models, s.cfg.max_concurrency.unwrap_or(3)).await
             } else {
@@ -260,6 +270,7 @@ async fn main() -> anyhow::Result<()> {
             historycmd::history(action, &s.cfg, || Ok(Arc::new(s.provider()?) as Arc<dyn Provider>)).await
         }
         Some(Cmd::Learn { action }) => historycmd::learn(action, &s.cfg),
+        Some(Cmd::Web { what }) => webcmd::run(what).await,
         Some(Cmd::Gen { what }) => mediacmd::generate(what, &s.media()?).await,
         Some(Cmd::Tts { text, file, voice, format, rate, instruction, out }) => mediacmd::tts(&s.media()?, text, file, voice, format, rate, instruction, out).await,
         Some(Cmd::Asr { file, language }) => mediacmd::asr(&s.media()?, file, language).await,

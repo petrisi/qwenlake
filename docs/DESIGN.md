@@ -324,4 +324,9 @@ Done 2026-12-05: proposed learnings from digest Learned bullets (`- [subjects] f
 Done 2026-12-05: history-hint eval (`qwenlake eval history`, eval/history); hint rule changed to gate 0.79 on best cosine + 0.03 margin, BM25-only threshold 25. Tuned on the same set (no hold-out); revisit with real digests.
 Done 2026-12-05: `models refresh` (/models + CDN catalog table + optional `qwencloud models info`; deterministic, no LLM extraction: the catalog is a structured table and docs pages have no stable per-model URL; --probe, --write to models.toml; `meta.ignored_ids`), `models update` (published registry.toml layered between built-in and models.toml, validated, used only if newer), skill note in qwenlake-config.
 
+Done 2026-12-06: web search via serper.dev (`SERPER_API_KEY`): `qwenlake web search|scrape|images`, built-in `web-search` skill
+(search procedure, primary sources, citations, untrusted-content rule, credit costs).
+Web search — consider later (serper.dev endpoints not in v1): news, scholar, patents, videos, places/maps, shopping,
+autocomplete; also lens/reviews if Serper documents them. Search-result caching per session.
+
 Open (not yet scheduled): learn model quirks from runtime API errors (e.g. a rejected parameter → proposed `models.toml` note); hold-out set for the history-hint eval from real digests.
