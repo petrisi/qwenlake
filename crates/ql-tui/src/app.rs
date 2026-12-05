@@ -128,6 +128,10 @@ pub struct App {
     last_answer: String,
     /// Set when an agent turn ends: its final answer (for spoken replies / voice mode).
     pub turn_done: Option<String>,
+    /// Commands waiting for the user's approval (safeguard); the front one is shown.
+    approvals: std::collections::VecDeque<ql_core::safety::ApprovalRequest>,
+    /// When the front prompt appeared: keys in the first moment are ignored (typing-ahead guard).
+    approval_shown: Option<Instant>,
 }
 
 impl App {
@@ -179,11 +183,33 @@ impl App {
             cur_msg: String::new(),
             last_answer: String::new(),
             turn_done: None,
+            approvals: Default::default(),
+            approval_shown: None,
         }
     }
 
     pub fn notice(&mut self, text: impl Into<String>) {
         self.items.push(Item::Notice(text.into()));
+    }
+
+    pub fn push_approval(&mut self, req: ql_core::safety::ApprovalRequest) {
+        if self.approvals.is_empty() {
+            self.approval_shown = Some(Instant::now());
+        }
+        self.approvals.push_back(req);
+    }
+
+    fn answer_approval(&mut self, d: ql_core::safety::Decision) {
+        if let Some(req) = self.approvals.pop_front() {
+            let what = match d {
+                ql_core::safety::Decision::Once => "✔ allowed once",
+                ql_core::safety::Decision::Session => "✔ allowed for this session",
+                ql_core::safety::Decision::Deny => "✖ denied",
+            };
+            self.items.push(Item::Notice(format!("{what}: {}", req.command)));
+            let _ = req.respond.send(d);
+            self.approval_shown = (!self.approvals.is_empty()).then(Instant::now);
+        }
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
@@ -459,6 +485,20 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyEvent) {
+        // A pending safeguard prompt is modal: only y / a / n / Esc do anything.
+        if !self.approvals.is_empty() {
+            use ql_core::safety::Decision;
+            if self.approval_shown.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(600)) {
+                return; // keys typed just before the prompt appeared must not answer it
+            }
+            match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.answer_approval(Decision::Once),
+                KeyCode::Char('a') | KeyCode::Char('A') => self.answer_approval(Decision::Session),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.answer_approval(Decision::Deny),
+                _ => {}
+            }
+            return;
+        }
         if self.exiting {
             // Any of Ctrl+C / Esc / q while exiting skips the digest.
             if matches!(k.code, KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('q')) {
@@ -664,12 +704,14 @@ impl App {
         let input_w = area.width.saturating_sub(4) as usize;
         let (ed_lines, cursor) = self.editor.layout(input_w.max(1));
         let queue_h = if self.queue.is_empty() { 0 } else { 1 };
+        let approval_h: u16 = if self.approvals.is_empty() { 0 } else { 6 };
         let input_h = (ed_lines.len().clamp(1, 8) + 2) as u16;
 
         let rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(3), Constraint::Length(queue_h), Constraint::Length(input_h), Constraint::Length(1)])
+            .constraints([Constraint::Min(3), Constraint::Length(approval_h), Constraint::Length(queue_h), Constraint::Length(input_h), Constraint::Length(1)])
             .split(area);
+        let rows = [rows[0], rows[2], rows[3], rows[4], rows[1]];
 
         let (conv_area, side_area) = if self.side_visible && rows[0].width >= 60 {
             let cols = Layout::default()
@@ -692,6 +734,9 @@ impl App {
         }
         self.draw_input(f, rows[2], &ed_lines, cursor);
         self.draw_status(f, rows[3]);
+        if approval_h > 0 {
+            self.draw_approval(f, rows[4]);
+        }
     }
 
     fn draw_conversation(&mut self, f: &mut Frame, area: Rect) {
@@ -975,6 +1020,32 @@ impl App {
         f.render_widget(Paragraph::new(lines.into_iter().skip(top).take(h).collect::<Vec<_>>()), inner);
     }
 
+    fn draw_approval(&self, f: &mut Frame, area: Rect) {
+        let Some(req) = self.approvals.front() else { return };
+        let more = if self.approvals.len() > 1 { format!(" (+{} more)", self.approvals.len() - 1) } else { String::new() };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Double)
+            .border_style(Style::default().fg(ERR))
+            .title(Line::styled(format!(" ⚠ {} wants to run{more} ", if req.agent == "main" { "the agent".to_string() } else { format!("subagent \"{}\"", req.agent) }), Style::default().fg(ERR).add_modifier(Modifier::BOLD)));
+        let inner = block.inner(area);
+        f.render_widget(Clear, area);
+        f.render_widget(block, area);
+        let w = inner.width as usize;
+        let cmd: String = req.command.replace('\n', " ⏎ ").chars().take(w.saturating_sub(4) * 2).collect();
+        let mut lines: Vec<Line> = wrap(&format!("$ {cmd}"), w).into_iter().take(2).map(|l| Line::styled(l, Style::default().fg(CODE).add_modifier(Modifier::BOLD))).collect();
+        lines.push(Line::styled(req.reason.chars().take(w).collect::<String>(), Style::default().fg(WARN)));
+        lines.push(Line::from(vec![
+            Span::styled(" y ", Style::default().fg(Color::Black).bg(OK)),
+            Span::raw(" allow once   "),
+            Span::styled(" a ", Style::default().fg(Color::Black).bg(WARN)),
+            Span::raw(" allow this for the session   "),
+            Span::styled(" n ", Style::default().fg(Color::Black).bg(ERR)),
+            Span::raw(" deny (Esc)"),
+        ]));
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
     fn draw_queue(&self, f: &mut Frame, area: Rect) {
         let mut spans = vec![Span::styled(
             if self.queue_paused { " ⏸ queued (paused — Enter to send): " } else { " ⏳ queued: " },
@@ -1168,6 +1239,8 @@ mod tests {
             max_steps: None,
             role_prompt: None,
             shared_embedder: None,
+            safety: None,
+            approvals: None,
             metadata: Default::default(),
         };
         let mut core = ql_core::spawn(Arc::new(MockProvider { delay: Duration::from_millis(2) }), cfg);
@@ -1335,5 +1408,32 @@ mod tests {
         type_str(&mut app, "please");
         app.insert_dictation("list the files");
         assert_eq!(app.editor.text(), "please list the files");
+    }
+
+    #[test]
+    fn approval_prompt_is_modal_and_answers() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
+        let (rtx, mut rrx) = tokio::sync::oneshot::channel();
+        app.push_approval(ql_core::safety::ApprovalRequest {
+            command: "rm -rf /srv/old-backups".into(),
+            reason: "recursive delete outside the project folder: /srv/old-backups".into(),
+            agent: "main".into(),
+            respond: rtx,
+        });
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let sc = screen(&term);
+        assert!(sc.contains("wants to run") && sc.contains("$ rm -rf /srv/old-backups") && sc.contains("allow once"), "{sc}");
+        // Typing that was already in flight when the prompt appeared does nothing.
+        type_str(&mut app, "yes, also");
+        assert!(app.editor.is_empty());
+        assert!(rrx.try_recv().is_err(), "no decision yet");
+        // After the guard period, keys answer; other keys are swallowed while the prompt is open.
+        app.approval_shown = Some(Instant::now() - std::time::Duration::from_secs(1));
+        type_str(&mut app, "x");
+        assert!(app.editor.is_empty());
+        app.on_term(key(KeyCode::Char('n')));
+        assert_eq!(rrx.try_recv().unwrap(), ql_core::safety::Decision::Deny);
     }
 }

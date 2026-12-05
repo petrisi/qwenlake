@@ -7,6 +7,7 @@ pub mod embeddings;
 pub mod fileops;
 pub mod log;
 pub mod sessions;
+pub mod safety;
 pub mod skills;
 pub mod subagent;
 pub mod tools;
@@ -118,6 +119,10 @@ pub struct CoreConfig {
     pub role_prompt: Option<String>,
     /// Embedder already loaded by a parent agent.
     pub shared_embedder: Option<embeddings::Shared>,
+    /// Command safeguard (None = off).
+    pub safety: Option<safety::SafetyConfig>,
+    /// Where confirmation prompts go (shared with subagents). None = confirmations are denied.
+    pub approvals: Option<safety::Approvals>,
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
@@ -1167,6 +1172,21 @@ impl Agent {
                 self.run_skill_call(call);
                 continue;
             }
+            if call.name == "shell" {
+                match self.guard_shell(&call).await {
+                    Guard::Run => {}
+                    Guard::Refused(msg) => {
+                        self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
+                        self.record(Entry::ToolResult { id: new_id(), call_id: call.id.clone(), name: call.name.clone(), output: msg.clone(), is_error: true, diff: None, images: vec![] });
+                        self.emit(Event::ToolFinished { call_id: call.id, is_error: true, output: msg, diff: None });
+                        continue;
+                    }
+                    Guard::Cancelled => {
+                        self.pause_queue_after_cancel();
+                        return false;
+                    }
+                }
+            }
             self.emit(Event::State(AgentState::RunningTool(call.name.clone())));
             self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
             let cancel = CancellationToken::new();
@@ -1224,7 +1244,64 @@ impl Agent {
     }
 }
 
+enum Guard {
+    Run,
+    Refused(String),
+    Cancelled,
+}
+
 impl Agent {
+    /// Safeguard for the agent's shell commands: block catastrophic ones, ask the user about
+    /// destructive ones (via the shared approval broker), let everything else run.
+    async fn guard_shell(&mut self, call: &ToolCall) -> Guard {
+        let Some(sc) = self.cfg.safety.clone() else { return Guard::Run };
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+        let Some(cmd) = args["command"].as_str() else { return Guard::Run };
+        let ctx = safety::Ctx::new(self.cfg.cwd.clone(), sc.mode, sc.allow.clone());
+        let v = safety::check(cmd, self.cfg.shell, &ctx);
+        match v.level {
+            safety::Level::Allow => Guard::Run,
+            safety::Level::Block => {
+                self.emit(Event::Notice(format!("⛔ blocked: {cmd} — {}", v.reason)));
+                Guard::Refused(format!(
+                    "BLOCKED by the qwenlake safeguard: {}. This command was not run. Do not try to achieve the same effect another \
+                     way. If it is genuinely needed, explain why to the user and let them run it themselves with `!<command>`.",
+                    v.reason
+                ))
+            }
+            safety::Level::Confirm => {
+                let Some(ap) = self.cfg.approvals.clone() else {
+                    return Guard::Refused(format!("Not run: {} needs the user's confirmation, which is not available here.", v.reason));
+                };
+                if ap.allowed_for_session(&v.key) {
+                    return Guard::Run;
+                }
+                let agent = self.cfg.metadata.get("agent_name").and_then(|a| a.as_str()).unwrap_or("main").to_string();
+                self.emit(Event::State(AgentState::RunningTool("awaiting your approval".into())));
+                let ask = ap.ask(cmd, &v, &agent, std::time::Duration::from_secs(300));
+                tokio::pin!(ask);
+                let decision = loop {
+                    tokio::select! {
+                        d = &mut ask => break Some(d),
+                        c = self.cmd_rx.recv() => match c {
+                            None => { self.shutdown = true; break None; }
+                            Some(c) => if let Busy::Cancel = self.handle(c) { break None; },
+                        },
+                    }
+                };
+                match decision {
+                    None => Guard::Cancelled,
+                    Some(safety::Decision::Deny) => Guard::Refused(format!(
+                        "DENIED by the user: {}. The command was not run. Do not retry it or work around it; choose another \
+                         approach or ask the user what they want.",
+                        v.reason
+                    )),
+                    Some(_) => Guard::Run,
+                }
+            }
+        }
+    }
+
     /// Run `agent` tool calls: each spawns a child core; up to `max_parallel` run at once.
     async fn run_agents(&mut self, calls: Vec<ToolCall>) -> bool {
         use futures::StreamExt;
@@ -1266,6 +1343,8 @@ impl Agent {
                 max_steps: Some(sc.max_steps),
                 role_prompt: Some(subagent::ROLE_PROMPT.into()),
                 shared_embedder: self.embedder().map(embeddings::Shared),
+                safety: self.cfg.safety.clone(),
+                approvals: self.cfg.approvals.clone(),
                 metadata,
             };
             let handle = spawn(self.provider.clone(), child);
@@ -1370,6 +1449,8 @@ mod tests {
             max_steps: None,
             role_prompt: None,
             shared_embedder: None,
+            safety: None,
+            approvals: None,
             metadata: Default::default(),
         }
     }
@@ -1526,6 +1607,46 @@ mod tests {
         let evs = collect_until_idle(&mut h, 0).await;
         assert!(t.elapsed() < Duration::from_secs(8));
         assert!(evs.iter().any(|e| matches!(e, Event::ToolFinished { output, .. } if output.contains("cancelled"))));
+    }
+
+    async fn guarded_run(prompt: &str, answer: Option<safety::Decision>) -> (Vec<Event>, usize) {
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+        let (ap, mut rx) = safety::Approvals::new();
+        let mut c = cfg();
+        c.cwd = PathBuf::from("/home/u/proj");
+        c.safety = Some(safety::SafetyConfig { mode: safety::Mode::Standard, allow: vec![] });
+        c.approvals = Some(ap);
+        let mut h = spawn(p, c);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a2 = asked.clone();
+        tokio::spawn(async move {
+            while let Some(req) = rx.recv().await {
+                a2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(d) = answer {
+                    let _ = req.respond.send(d);
+                }
+            }
+        });
+        h.commands.send(Command::Submit(prompt.into())).unwrap();
+        let evs = collect_until_idle(&mut h, 1).await;
+        (evs, asked.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn safeguard_blocks_without_asking() {
+        let (evs, asked) = guarded_run("guard-block please", None).await;
+        assert_eq!(asked, 0);
+        assert!(evs.iter().any(|e| matches!(e, Event::ToolFinished { output, is_error: true, .. } if output.starts_with("BLOCKED"))));
+    }
+
+    #[tokio::test]
+    async fn safeguard_confirm_deny_and_allow() {
+        let (evs, asked) = guarded_run("guard-confirm please", Some(safety::Decision::Deny)).await;
+        assert_eq!(asked, 1);
+        assert!(evs.iter().any(|e| matches!(e, Event::ToolFinished { output, .. } if output.starts_with("DENIED"))));
+        let (evs, _) = guarded_run("guard-confirm please", Some(safety::Decision::Once)).await;
+        // allowed: the (harmless) command actually ran
+        assert!(evs.iter().any(|e| matches!(e, Event::ToolFinished { output, .. } if output.contains("[exit code: 0]"))));
     }
 
     #[tokio::test]

@@ -50,7 +50,13 @@ impl Drop for TermGuard {
 }
 
 /// Run the interactive UI until the user quits.
-pub async fn run(mut core: CoreHandle, model: String, provider: String, voice_setup: Option<voice::VoiceSetup>) -> anyhow::Result<()> {
+pub async fn run(
+    mut core: CoreHandle,
+    model: String,
+    provider: String,
+    voice_setup: Option<voice::VoiceSetup>,
+    mut approvals: Option<tokio::sync::mpsc::UnboundedReceiver<ql_core::safety::ApprovalRequest>>,
+) -> anyhow::Result<()> {
     let guard = TermGuard::enter()?;
     let kbd = guard.kbd;
     let prev = std::panic::take_hook();
@@ -97,6 +103,9 @@ pub async fn run(mut core: CoreHandle, model: String, provider: String, voice_se
                 None => break,
             },
             _ = tick.tick() => app.on_tick(),
+            Some(req) = async { match approvals.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
+                app.push_approval(req);
+            }
             Some(v) = vui_rx.recv() => match v {
                 voice::Ui::Notice(n) => app.notice(n),
                 voice::Ui::Error(e) => app.error(e),

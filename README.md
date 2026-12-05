@@ -139,6 +139,22 @@ without vision get a note instead. Generated and viewed images are drawn inline 
 and in the side pane: kitty, sixel or iTerm2 graphics when the terminal supports them, coloured
 half-blocks otherwise (`QWENLAKE_GRAPHICS=off` forces half-blocks).
 
+## Safeguard
+
+Every shell command the agent (or a subagent) wants to run is parsed — quotes, `;`/`&&`/`|`,
+`$(…)`, `sudo`/`env`/`xargs`/`bash -c`/`find -exec` — and checked before it runs:
+
+| verdict | examples | what happens |
+|---|---|---|
+| block | `rm -rf` on `/`, `~`, `$HOME`, system folders, `..`; `--no-preserve-root`; `mkfs`, `wipefs`, `dd of=/dev/sdX`; recursive `chmod`/`chown` of `/`; `find / -delete`; fork bombs; PowerShell `Remove-Item -Recurse` on `C:\`, `Format-Volume`, `Clear-Disk` | not run; the agent is told not to work around it |
+| confirm | `rm -rf` outside the project folder or of the project itself; `rm -rf $VAR/…` (unresolved variable); force-push/delete of main; `git clean -fdx`; `git reset --hard` with uncommitted changes; `DROP DATABASE`; stopping sshd/networking; reboot | a prompt: **y** allow once, **a** allow for the session, **n**/Esc deny (5 min timeout = deny) |
+| allow | everything else, including `rm -rf` inside the project folder (`target`, `node_modules`, `build/*`) | runs |
+
+`safety = "strict"` also confirms any recursive delete, `sudo` and package removal; `safety = "off"`
+disables it; `safety_allow = ["rm -rf /scratch/*"]` adds exceptions. Your own `!cmd` commands are not
+checked. This is a guard against accidents, not a sandbox: a script that deletes files internally
+is not inspected — snapshots and git remain the real safety net.
+
 ## Voice
 
 | | how | model |

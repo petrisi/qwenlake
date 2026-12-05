@@ -63,6 +63,21 @@ impl Provider for MockProvider {
                 let _ = tx.send(Ok(StreamEvent::Finish("stop".into()))).await;
                 return;
             }
+            // Safeguard tests: commands the checker flags but that are harmless even if run
+            // (a non-existent folder; a program that does not exist).
+            let guarded = if last_user.contains("guard-confirm") {
+                Some(format!("rm -rf /tmp/qwenlake-guard-test-nonexistent-{}", std::process::id()))
+            } else if last_user.contains("guard-block") {
+                Some("mkfs.qwenlake-test /nonexistent-qwenlake-device".to_string())
+            } else {
+                None
+            };
+            if let (Some(cmd), true) = (guarded, matches!(&last, Some(m) if m.role == Role::User)) {
+                let args = serde_json::json!({ "command": cmd }).to_string();
+                let _ = tx.send(Ok(StreamEvent::ToolCallDelta { index: 0, id: Some("guard_call".into()), name: Some("shell".into()), arguments: args })).await;
+                let _ = tx.send(Ok(StreamEvent::Finish("tool_calls".into()))).await;
+                return;
+            }
             let wants_tool = matches!(&last, Some(m) if m.role == Role::User)
                 && (last_user.contains("run") || last_user.contains("shell"));
 

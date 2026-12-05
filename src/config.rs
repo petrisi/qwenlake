@@ -35,6 +35,8 @@ pub const SAMPLE: &str = r#"# qwenlake configuration
 # realtime_voice = "longanqian"  # voice mode (longanlingxin, longanlingxi, longanxiaoxin, longanlufeng)
 # voice_full_duplex = false      # keep the mic open while speaking (use headphones)
 # voice_turn_detection = "server_vad"   # or smart_turn_v2
+# safety = "standard"            # command safeguard: standard | strict | off
+# safety_allow = ["rm -rf /scratch/*"]   # commands (glob) the safeguard always allows
 "#;
 
 #[derive(Debug, Default, Deserialize)]
@@ -71,6 +73,8 @@ pub struct Config {
     pub realtime_voice: Option<String>,
     pub voice_full_duplex: Option<bool>,
     pub voice_turn_detection: Option<String>,
+    pub safety: Option<String>,
+    pub safety_allow: Option<Vec<String>>,
 }
 
 pub fn expand_home(p: &str) -> PathBuf {

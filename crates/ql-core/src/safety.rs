@@ -1,0 +1,1019 @@
+//! Safeguard against catastrophic shell commands. This *parses* commands; it never runs them.
+//!
+//! Verdicts: Block (catastrophic: refused), Confirm (destructive: ask the user), Allow.
+//! Not a sandbox: scripts that delete things internally are not seen. VM snapshots / git remain
+//! the real safety net. Recursive deletion inside the project folder is allowed.
+
+use crate::tools::ShellKind;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Allow,
+    Confirm,
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Verdict {
+    pub level: Level,
+    pub reason: String,
+    /// Stable key for "allow this kind for the rest of the session".
+    pub key: String,
+}
+
+impl Verdict {
+    fn allow() -> Self {
+        Verdict { level: Level::Allow, reason: String::new(), key: String::new() }
+    }
+    fn new(level: Level, rule: &str, target: &str, reason: String) -> Self {
+        Verdict { level, reason, key: format!("{rule}:{target}") }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Off,
+    Standard,
+    Strict,
+}
+
+impl Mode {
+    pub fn parse(s: &str) -> Mode {
+        match s {
+            "off" => Mode::Off,
+            "strict" => Mode::Strict,
+            _ => Mode::Standard,
+        }
+    }
+}
+
+pub struct Ctx {
+    /// Project folder (session working directory).
+    pub cwd: PathBuf,
+    pub home: PathBuf,
+    pub mode: Mode,
+    /// Glob patterns (`*` wildcard) of commands always allowed.
+    pub allow: Vec<String>,
+    /// Whether the git work tree has uncommitted changes (for `git reset --hard`).
+    pub git_dirty: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Ctx {
+    pub fn new(cwd: PathBuf, mode: Mode, allow: Vec<String>) -> Self {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/root"));
+        let dir = cwd.clone();
+        Ctx {
+            cwd,
+            home,
+            mode,
+            allow,
+            git_dirty: Box::new(move || {
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(["status", "--porcelain"])
+                    .output()
+                    .map(|o| o.status.success() && !o.stdout.is_empty())
+                    .unwrap_or(false)
+            }),
+        }
+    }
+}
+
+/// Check one command line as the agent's `shell` tool would run it.
+pub fn check(cmd: &str, shell: ShellKind, ctx: &Ctx) -> Verdict {
+    if ctx.mode == Mode::Off {
+        return Verdict::allow();
+    }
+    if ctx.allow.iter().any(|p| glob_match(p, cmd.trim())) {
+        return Verdict::allow();
+    }
+    if is_fork_bomb(cmd) {
+        return Verdict::new(Level::Block, "fork-bomb", "", "fork bomb".into());
+    }
+    let mut worst = Verdict::allow();
+    for words in split_shell(cmd, 0, shell) {
+        let v = check_words(&words, shell, ctx, 0);
+        if v.level > worst.level {
+            worst = v;
+        }
+    }
+    worst
+}
+
+fn is_fork_bomb(cmd: &str) -> bool {
+    let c: String = cmd.chars().filter(|c| !c.is_whitespace()).collect();
+    c.contains(":(){:|:&};:") || c.contains(":(){:|:&}")
+}
+
+fn glob_match(pat: &str, s: &str) -> bool {
+    let parts: Vec<&str> = pat.split('*').collect();
+    if parts.len() == 1 {
+        return pat == s;
+    }
+    let mut rest = s;
+    for (i, p) in parts.iter().enumerate() {
+        if i == 0 {
+            if !rest.starts_with(p) {
+                return false;
+            }
+            rest = &rest[p.len()..];
+        } else if i == parts.len() - 1 {
+            return rest.ends_with(p);
+        } else if let Some(pos) = rest.find(p) {
+            rest = &rest[pos + p.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+// ------------------------------------------------------------------ splitting
+
+/// Split a command line into simple commands (lists of words after quote removal).
+/// Separators: ; & | && || newline ( ) { }. Command substitutions `$(…)` / backticks are split
+/// recursively as additional commands; their place in the word becomes `$(…)` (unresolved).
+/// Redirection operators become their own words (`>`, `>>`).
+pub fn split_commands(s: &str, depth: usize) -> Vec<Vec<String>> {
+    split_shell(s, depth, ShellKind::Bash)
+}
+
+/// Like `split_commands`; PowerShell treats `\` as a path character, not an escape.
+#[allow(unused_assignments)]
+pub fn split_shell(s: &str, depth: usize, shell: ShellKind) -> Vec<Vec<String>> {
+    let pwsh = shell == ShellKind::Pwsh;
+    let mut cmds: Vec<Vec<String>> = vec![];
+    let mut words: Vec<String> = vec![];
+    let mut word = String::new();
+    let mut in_word = false;
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let mut subs: Vec<String> = vec![];
+    macro_rules! end_word {
+        () => {{
+            if in_word {
+                words.push(std::mem::take(&mut word));
+                in_word = false;
+            }
+        }};
+    }
+    macro_rules! end_cmd {
+        () => {{
+            end_word!();
+            if !words.is_empty() {
+                cmds.push(std::mem::take(&mut words));
+            }
+        }};
+    }
+    // Index of the char that closes a `$(` opened just before `start` (depth-aware, quote-aware).
+    let close_paren = |start: usize| -> usize {
+        let (mut d, mut j, mut q) = (1i32, start, None::<char>);
+        while j < chars.len() {
+            let c = chars[j];
+            match q {
+                Some(qc) if c == qc => q = None,
+                Some(_) => {}
+                None if c == '\'' || c == '"' => q = Some(c),
+                None if c == '(' => d += 1,
+                None if c == ')' => {
+                    d -= 1;
+                    if d == 0 {
+                        return j;
+                    }
+                }
+                None => {}
+            }
+            j += 1;
+        }
+        chars.len()
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\\' if !pwsh && i + 1 < chars.len() => {
+                word.push(chars[i + 1]);
+                in_word = true;
+                i += 2;
+                continue;
+            }
+            '\'' => {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    word.push(chars[i]);
+                    i += 1;
+                }
+            }
+            '"' => {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if !pwsh && chars[i] == '\\' && i + 1 < chars.len() && "\"\\$`".contains(chars[i + 1]) {
+                        word.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
+                        let end = close_paren(i + 2);
+                        subs.push(chars[i + 2..end.min(chars.len())].iter().collect());
+                        word.push_str("$(…)");
+                        i = end + 1;
+                        continue;
+                    }
+                    if chars[i] == '`' {
+                        let end = (i + 1..chars.len()).find(|&j| chars[j] == '`').unwrap_or(chars.len());
+                        subs.push(chars[i + 1..end].iter().collect());
+                        word.push_str("$(…)");
+                        i = end + 1;
+                        continue;
+                    }
+                    word.push(chars[i]);
+                    i += 1;
+                }
+            }
+            '$' if chars.get(i + 1) == Some(&'{') => {
+                let end = (i + 2..chars.len()).find(|&j| chars[j] == '}').unwrap_or(chars.len() - 1);
+                word.extend(&chars[i..=end]);
+                in_word = true;
+                i = end;
+            }
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                let end = close_paren(i + 2);
+                subs.push(chars[i + 2..end.min(chars.len())].iter().collect());
+                word.push_str("$(…)");
+                in_word = true;
+                i = end;
+            }
+            '`' if !pwsh => {
+                let end = (i + 1..chars.len()).find(|&j| chars[j] == '`').unwrap_or(chars.len());
+                subs.push(chars[i + 1..end].iter().collect());
+                word.push_str("$(…)");
+                in_word = true;
+                i = end;
+            }
+            '#' if !in_word => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            ' ' | '\t' => end_word!(),
+            ';' | '&' | '|' | '\n' | '(' | ')' => end_cmd!(),
+            '{' | '}' if !in_word && chars.get(i + 1).is_none_or(|c| c.is_whitespace() || *c == ';') => end_cmd!(),
+            '>' | '<' => {
+                // `2>`, `&>`: the fd digit already went into `word`; drop it.
+                if in_word && word.chars().all(|c| c.is_ascii_digit()) {
+                    word.clear();
+                    in_word = false;
+                }
+                end_word!();
+                let mut op = c.to_string();
+                if chars.get(i + 1) == Some(&'>') {
+                    op.push('>');
+                    i += 1;
+                }
+                words.push(op);
+            }
+            _ => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+        i += 1;
+    }
+    end_cmd!();
+    if depth < 4 {
+        for sub in subs {
+            cmds.extend(split_shell(&sub, depth + 1, shell));
+        }
+    }
+    cmds
+}
+
+fn base(w: &str) -> String {
+    let b = w.rsplit(['/', '\\']).next().unwrap_or(w).to_lowercase();
+    b.strip_suffix(".exe").unwrap_or(&b).to_string()
+}
+
+/// Remove env assignments and wrappers (sudo, env, nice, timeout, xargs …).
+/// Returns the remaining words and whether arguments are fed from stdin (xargs).
+fn unwrap_command(words: &[String]) -> (Vec<String>, bool) {
+    let mut w: Vec<String> = words.to_vec();
+    let mut from_stdin = false;
+    loop {
+        while w.first().is_some_and(|x| {
+            let eq = x.find('=');
+            eq.is_some_and(|e| e > 0 && x[..e].chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        }) {
+            w.remove(0);
+        }
+        let Some(first) = w.first().map(|f| base(f)) else { break };
+        let skip_opts_with_args = |w: &mut Vec<String>, with_arg: &[&str]| {
+            w.remove(0);
+            while let Some(o) = w.first() {
+                if !o.starts_with('-') {
+                    break;
+                }
+                let takes = with_arg.contains(&o.as_str());
+                w.remove(0);
+                if takes && !w.is_empty() {
+                    w.remove(0);
+                }
+            }
+        };
+        match first.as_str() {
+            "sudo" | "doas" => skip_opts_with_args(&mut w, &["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U"]),
+            "env" => {
+                skip_opts_with_args(&mut w, &["-u", "-C", "-S"]);
+            }
+            "nice" | "ionice" => skip_opts_with_args(&mut w, &["-n", "-c"]),
+            "nohup" | "time" | "command" | "exec" | "builtin" | "stdbuf" | "unbuffer" => {
+                w.remove(0);
+                while w.first().is_some_and(|o| o.starts_with('-')) {
+                    w.remove(0);
+                }
+            }
+            "timeout" => {
+                skip_opts_with_args(&mut w, &["-s", "-k", "--signal", "--kill-after"]);
+                if !w.is_empty() {
+                    w.remove(0); // duration
+                }
+            }
+            "xargs" => {
+                from_stdin = true;
+                skip_opts_with_args(&mut w, &["-I", "-n", "-P", "-d", "-L", "-s", "-E", "-a"]);
+            }
+            _ => break,
+        }
+    }
+    (w, from_stdin)
+}
+
+// ------------------------------------------------------------------ paths
+
+#[derive(Debug, Clone, PartialEq)]
+enum Class {
+    Catastrophic(String),
+    /// Contains a variable or substitution we cannot resolve (an empty `$X` can mean `/`).
+    Unresolved,
+    ProjectRoot,
+    Inside,
+    Outside,
+}
+
+const SYSTEM_DIRS: &[&str] = &[
+    "bin", "boot", "dev", "etc", "home", "lib", "lib32", "lib64", "libx32", "media", "mnt", "opt", "proc", "root", "run", "sbin", "snap", "sys", "usr", "var",
+];
+
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() { PathBuf::from("/") } else { out }
+}
+
+fn windows_class(op: &str, ctx: &Ctx) -> Option<Class> {
+    let l = op.to_lowercase().replace('/', "\\");
+    let l = l.trim_end_matches(['\\', '*']).to_string();
+    let drive_root = l.len() <= 2 && l.ends_with(':');
+    let sys = ["c:\\windows", "c:\\program files", "c:\\program files (x86)", "c:\\users", "c:\\programdata", "$env:systemroot", "$env:windir", "$env:programfiles"];
+    let profile = ["$env:userprofile", "$home", "~", "$env:homepath"];
+    if drive_root || l == "\\" || sys.iter().any(|s| l == *s) || profile.iter().any(|s| l == *s) {
+        return Some(Class::Catastrophic(format!("{op} is a drive root, system or profile folder")));
+    }
+    if l.contains('$') {
+        return Some(Class::Unresolved);
+    }
+    if l.len() > 2 && l.as_bytes()[1] == b':' {
+        let cwd = ctx.cwd.display().to_string().to_lowercase().replace('/', "\\");
+        return Some(if l == cwd { Class::ProjectRoot } else if l.starts_with(&(cwd.clone() + "\\")) { Class::Inside } else { Class::Outside });
+    }
+    None
+}
+
+fn classify(op: &str, ctx: &Ctx, shell: ShellKind) -> Class {
+    if shell == ShellKind::Pwsh || op.contains(":\\") || (op.len() >= 2 && op.as_bytes()[1] == b':') {
+        if let Some(c) = windows_class(op, ctx) {
+            return c;
+        }
+    }
+    // Expand $HOME / ${HOME} / ~; anything else with $ or a substitution is unresolved.
+    let home = ctx.home.display().to_string();
+    let mut s = op.replace("${HOME}", &home).replace("$HOME", &home);
+    if s == "~" || s.starts_with("~/") {
+        s = format!("{home}{}", &s[1..]);
+    }
+    if s.contains('$') || s.contains('`') {
+        return Class::Unresolved;
+    }
+    // Globs: judge by the directory before the first wildcard ("dir/*" deletes dir's contents).
+    let mut contents = false;
+    let mut kept: Vec<&str> = vec![];
+    for part in s.split('/') {
+        if part.contains(['*', '?', '[']) {
+            contents = true;
+            break;
+        }
+        kept.push(part);
+    }
+    let s = if contents { let j = kept.join("/"); if j.is_empty() && s.starts_with('/') { "/".to_string() } else if j.is_empty() { ".".into() } else { j } } else { s };
+    let abs = if Path::new(&s).is_absolute() { PathBuf::from(&s) } else { ctx.cwd.join(&s) };
+    let p = normalize(&abs);
+    let comps: Vec<String> = p.components().filter_map(|c| if let Component::Normal(n) = c { Some(n.to_string_lossy().to_string()) } else { None }).collect();
+    let home = normalize(&ctx.home);
+    if comps.is_empty() {
+        return Class::Catastrophic("the root filesystem /".into());
+    }
+    if p == home || (home.starts_with(&p)) {
+        return Class::Catastrophic(format!("{} contains your home folder", p.display()));
+    }
+    if SYSTEM_DIRS.contains(&comps[0].as_str()) && comps.len() <= 2 && !p.starts_with(&home) {
+        return Class::Catastrophic(format!("{} is a system folder", p.display()));
+    }
+    // The project allowance does not apply when the session runs in / or ~ or a system folder.
+    let cwd = normalize(&ctx.cwd);
+    let project_ok = cwd != home && cwd != Path::new("/") && cwd.starts_with(&home) || (!cwd.starts_with(&home) && cwd.components().count() > 3);
+    if project_ok {
+        if p == cwd || cwd.starts_with(&p) {
+            return if p == cwd { Class::ProjectRoot } else { Class::Outside };
+        }
+        if p.starts_with(&cwd) {
+            return Class::Inside;
+        }
+    }
+    Class::Outside
+}
+
+// ------------------------------------------------------------------ rules
+
+fn operands(args: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    let mut all = false;
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == ">" || a == ">>" || a == "<" {
+            skip_next = true;
+            continue;
+        }
+        if all || !a.starts_with('-') || a == "-" {
+            out.push(a.clone());
+        } else if a == "--" {
+            all = true;
+        }
+    }
+    out
+}
+
+fn has_flag(args: &[String], short: char, long: &[&str]) -> bool {
+    args.iter().any(|a| long.contains(&a.as_str()) || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains(short)))
+}
+
+fn check_words(words: &[String], shell: ShellKind, ctx: &Ctx, depth: usize) -> Verdict {
+    let (w, from_stdin) = unwrap_command(words);
+    let Some(first) = w.first() else { return Verdict::allow() };
+    let prog = base(first);
+    let args = &w[1..];
+    // Redirection to a block device.
+    for pair in w.windows(2) {
+        if (pair[0] == ">" || pair[0] == ">>") && is_block_device(&pair[1]) {
+            return Verdict::new(Level::Block, "write-device", &pair[1], format!("writing directly to the disk device {}", pair[1]));
+        }
+    }
+    let strict = ctx.mode == Mode::Strict;
+    if strict && words.first().is_some_and(|f| base(f) == "sudo" || base(f) == "doas") {
+        return Verdict::new(Level::Confirm, "sudo", &prog, format!("runs {prog} as root (strict mode)"));
+    }
+    match prog.as_str() {
+        // Nested shells: check the command string.
+        "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" if depth < 4 => {
+            if let Some(pos) = args.iter().position(|a| a.starts_with('-') && a.ends_with('c') && !a.starts_with("--")) {
+                if let Some(script) = args.get(pos + 1) {
+                    return worst_of(split_commands(script, 0).iter().map(|c| check_words(c, ShellKind::Bash, ctx, depth + 1)));
+                }
+            }
+            Verdict::allow()
+        }
+        "eval" if depth < 4 => worst_of(split_commands(&args.join(" "), 0).iter().map(|c| check_words(c, shell, ctx, depth + 1))),
+        "pwsh" | "powershell" if depth < 4 => {
+            if let Some(pos) = args.iter().position(|a| a.eq_ignore_ascii_case("-command") || a.eq_ignore_ascii_case("-c")) {
+                let script = args[pos + 1..].join(" ");
+                return worst_of(split_shell(&script, 0, ShellKind::Pwsh).iter().map(|c| check_words(c, ShellKind::Pwsh, ctx, depth + 1)));
+            }
+            Verdict::allow()
+        }
+        "cmd" if depth < 4 => {
+            if let Some(pos) = args.iter().position(|a| a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("/k")) {
+                return check_words(&args[pos + 1..].to_vec(), ShellKind::Pwsh, ctx, depth + 1);
+            }
+            Verdict::allow()
+        }
+        "rm" | "unlink" | "rmdir" => {
+            let recursive = has_flag(args, 'r', &["--recursive"]) || has_flag(args, 'R', &[]);
+            if args.iter().any(|a| a == "--no-preserve-root") {
+                return Verdict::new(Level::Block, "rm-root", "/", "rm --no-preserve-root".into());
+            }
+            if from_stdin && recursive {
+                return Verdict::new(Level::Confirm, "rm-stdin", "", "recursive delete of paths read from input (xargs)".into());
+            }
+            delete_verdict("rm", &operands(args), recursive, shell, ctx, strict)
+        }
+        "remove-item" | "ri" | "del" | "erase" | "rd" | "rm.exe" => {
+            let recursive = args.iter().any(|a| {
+                let l = a.to_lowercase();
+                l.starts_with("-r") && "-recurse".starts_with(&l) || l == "/s"
+            });
+            let ops: Vec<String> = ps_operands(args);
+            delete_verdict("remove-item", &ops, recursive, ShellKind::Pwsh, ctx, strict)
+        }
+        "find" => {
+            let deleting = args.iter().any(|a| a == "-delete")
+                || args.windows(2).any(|p| ["-exec", "-execdir", "-ok", "-okdir"].contains(&p[0].as_str()) && ["rm", "/bin/rm", "shred", "unlink"].contains(&p[1].as_str()));
+            if !deleting {
+                return Verdict::allow();
+            }
+            let mut paths: Vec<String> = args.iter().take_while(|a| !a.starts_with('-') && *a != "(" && *a != "!").cloned().collect();
+            if paths.is_empty() {
+                paths.push(".".into());
+            }
+            // A filtered find (-name '*.o' …) inside the project deletes matching files, not the project.
+            let filtered = args.iter().any(|a| ["-name", "-iname", "-path", "-ipath", "-regex", "-iregex", "-type", "-mtime", "-mmin", "-newer", "-size", "-empty", "-user", "-perm"].contains(&a.as_str()));
+            if filtered && !strict && paths.iter().all(|p| matches!(classify(p, ctx, shell), Class::ProjectRoot | Class::Inside)) {
+                return Verdict::allow();
+            }
+            delete_verdict("find-delete", &paths, true, shell, ctx, strict)
+        }
+        p if p.starts_with("mkfs") || p == "mke2fs" || p == "wipefs" || p == "blkdiscard" => {
+            Verdict::new(Level::Block, "format", p, format!("{p} formats or wipes a filesystem"))
+        }
+        "mkswap" if args.iter().any(|a| is_block_device(a)) => Verdict::new(Level::Block, "format", "mkswap", "mkswap on a disk device".into()),
+        "sgdisk" if args.iter().any(|a| a == "-Z" || a == "--zap-all" || a == "-o" || a == "--clear") => {
+            Verdict::new(Level::Block, "format", "sgdisk", "sgdisk wipes the partition table".into())
+        }
+        "fdisk" | "sfdisk" | "parted" | "gdisk" | "cfdisk" => {
+            if args.iter().any(|a| a == "-l" || a == "--list" || a == "print") {
+                Verdict::allow()
+            } else {
+                Verdict::new(Level::Confirm, "partition", &prog, format!("{prog} can rewrite partition tables"))
+            }
+        }
+        "dd" => {
+            for a in args {
+                if let Some(t) = a.strip_prefix("of=") {
+                    if is_block_device(t) {
+                        return Verdict::new(Level::Block, "write-device", t, format!("dd writing to the disk device {t}"));
+                    }
+                }
+            }
+            Verdict::allow()
+        }
+        "shred" => {
+            let ops = operands(args);
+            if ops.iter().any(|o| is_block_device(o)) {
+                return Verdict::new(Level::Block, "write-device", "shred", "shred on a disk device".into());
+            }
+            delete_verdict("shred", &ops, false, shell, ctx, strict)
+        }
+        "chmod" | "chown" | "chgrp" | "setfacl" => {
+            let recursive = has_flag(args, 'R', &["--recursive"]);
+            if !recursive {
+                return Verdict::allow();
+            }
+            for op in operands(args).iter().skip(1) {
+                if let Class::Catastrophic(why) = classify(op, ctx, shell) {
+                    return Verdict::new(Level::Block, &format!("{prog}-r"), op, format!("recursive {prog} on {op}: {why}"));
+                }
+            }
+            Verdict::allow()
+        }
+        "mv" => {
+            let ops = operands(args);
+            if let Some(src) = ops.iter().rev().skip(1).find(|o| matches!(classify(o, ctx, shell), Class::Catastrophic(_))) {
+                return Verdict::new(Level::Block, "mv-system", src, format!("moving {src} would break the system or your home folder"));
+            }
+            if ops.last().is_some_and(|d| d == "/dev/null") && ops.len() >= 2 {
+                return Verdict::new(Level::Confirm, "mv-devnull", &ops[0], format!("moving {} to /dev/null destroys it", ops[0]));
+            }
+            Verdict::allow()
+        }
+        "kill" | "pkill" | "killall" => {
+            if args.iter().any(|a| a == "-1") && prog == "kill" {
+                Verdict::new(Level::Block, "kill-all", "-1", "kill -1 terminates every process you own".into())
+            } else {
+                Verdict::allow()
+            }
+        }
+        "shutdown" | "reboot" | "poweroff" | "halt" => Verdict::new(Level::Confirm, "power", &prog, format!("{prog} stops the machine")),
+        "init" | "telinit" if args.first().is_some_and(|a| a == "0" || a == "6") => Verdict::new(Level::Confirm, "power", "init", "init 0/6 stops the machine".into()),
+        "systemctl" => {
+            let sub = args.iter().find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or("");
+            if ["reboot", "poweroff", "halt", "kexec"].contains(&sub) {
+                return Verdict::new(Level::Confirm, "power", sub, format!("systemctl {sub} stops the machine"));
+            }
+            if ["stop", "disable", "mask", "kill"].contains(&sub) {
+                let critical = ["ssh", "sshd", "networkmanager", "networking", "systemd-networkd", "network", "systemd-resolved", "wpa_supplicant"];
+                if let Some(u) = args.iter().map(|a| a.to_lowercase()).find(|a| critical.contains(&a.trim_end_matches(".service"))) {
+                    return Verdict::new(Level::Confirm, "systemctl-critical", &u, format!("systemctl {sub} {u} can cut off remote access or networking"));
+                }
+            }
+            Verdict::allow()
+        }
+        "git" => git_verdict(args, ctx),
+        "psql" | "mysql" | "mariadb" | "sqlite3" | "clickhouse-client" | "mongosh" => {
+            let up = args.join(" ").to_uppercase();
+            if up.contains("DROP DATABASE") || up.contains("DROP SCHEMA") || up.contains("DROPDATABASE") || up.contains(".DROPDATABASE(") {
+                return Verdict::new(Level::Confirm, "sql-drop", &prog, "drops a whole database".into());
+            }
+            if strict && (up.contains("DROP TABLE") || up.contains("TRUNCATE")) {
+                return Verdict::new(Level::Confirm, "sql-drop", &prog, "drops or truncates a table".into());
+            }
+            Verdict::allow()
+        }
+        "format-volume" | "clear-disk" | "initialize-disk" | "remove-partition" | "diskpart" => {
+            Verdict::new(Level::Block, "format", &prog, format!("{prog} wipes disks or partitions"))
+        }
+        "format" | "format.com" if args.iter().any(|a| a.ends_with(':')) => Verdict::new(Level::Block, "format", "format", "formats a drive".into()),
+        "stop-computer" | "restart-computer" => Verdict::new(Level::Confirm, "power", &prog, format!("{prog} stops the machine")),
+        "apt" | "apt-get" | "dnf" | "yum" | "zypper" | "pacman" | "snap" | "brew" | "winget" | "choco" if strict => {
+            if args.iter().any(|a| ["remove", "purge", "autoremove", "erase", "uninstall", "-R", "-Rs", "-Rns"].contains(&a.as_str())) {
+                Verdict::new(Level::Confirm, "pkg-remove", &prog, "removes packages (strict mode)".into())
+            } else {
+                Verdict::allow()
+            }
+        }
+        _ => {
+            if strict && words.first().is_some_and(|f| base(f) == "sudo") {
+                return Verdict::new(Level::Confirm, "sudo", &prog, format!("runs {prog} as root (strict mode)"));
+            }
+            Verdict::allow()
+        }
+    }
+}
+
+fn worst_of(v: impl Iterator<Item = Verdict>) -> Verdict {
+    v.fold(Verdict::allow(), |a, b| if b.level > a.level { b } else { a })
+}
+
+fn is_block_device(p: &str) -> bool {
+    let p = p.trim_matches(['"', '\'']);
+    let Some(d) = p.strip_prefix("/dev/") else { return p.to_lowercase().starts_with(r"\\.\physicaldrive") };
+    ["sd", "hd", "vd", "xvd", "nvme", "mmcblk", "disk", "md", "dm-", "loop", "mapper/", "rdisk"].iter().any(|x| d.starts_with(x))
+}
+
+fn ps_operands(args: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let l = a.to_lowercase();
+        if l == "-path" || l == "-literalpath" || l == "-lp" {
+            if let Some(v) = args.get(i + 1) {
+                out.extend(v.split(',').map(|s| s.trim().to_string()));
+            }
+            i += 2;
+            continue;
+        }
+        if !(a.starts_with('-') || l.starts_with('/') && l.len() == 2) {
+            out.extend(a.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+        }
+        i += 1;
+    }
+    out
+}
+
+fn delete_verdict(rule: &str, ops: &[String], recursive: bool, shell: ShellKind, ctx: &Ctx, strict: bool) -> Verdict {
+    let mut worst = Verdict::allow();
+    for op in ops {
+        let class = classify(op, ctx, shell);
+        let v = match (&class, recursive) {
+            (Class::Catastrophic(why), true) => Verdict::new(Level::Block, rule, op, format!("recursive delete of {op}: {why}")),
+            (Class::Catastrophic(why), false) => Verdict::new(Level::Confirm, rule, op, format!("deleting {op}: {why}")),
+            (Class::Unresolved, true) => Verdict::new(Level::Confirm, rule, op, format!("recursive delete of {op}: it contains a variable or substitution (an empty value could mean /)")),
+            (Class::ProjectRoot, true) => Verdict::new(Level::Confirm, rule, op, format!("recursive delete of the whole project folder ({op})")),
+            (Class::Outside, true) => Verdict::new(Level::Confirm, rule, op, format!("recursive delete outside the project folder: {op}")),
+            (Class::Inside, true) if strict => Verdict::new(Level::Confirm, rule, op, format!("recursive delete of {op} (strict mode)")),
+            (Class::Outside, false) if strict => Verdict::new(Level::Confirm, rule, op, format!("deleting {op} outside the project (strict mode)")),
+            _ => Verdict::allow(),
+        };
+        if v.level > worst.level {
+            worst = v;
+        }
+    }
+    worst
+}
+
+fn git_verdict(args: &[String], ctx: &Ctx) -> Verdict {
+    // skip global options like -C dir
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        i += if ["-C", "-c", "--git-dir", "--work-tree"].contains(&args[i].as_str()) { 2 } else { 1 };
+    }
+    let Some(sub) = args.get(i) else { return Verdict::allow() };
+    let rest = &args[i + 1..];
+    match sub.as_str() {
+        "push" => {
+            let force = rest.iter().any(|a| a == "-f" || a.starts_with("--force") || (a.starts_with('+') && a.len() > 1));
+            let deleting = rest.iter().any(|a| a == "--delete" || a == "-d" || a.starts_with(':'));
+            let protected = rest.iter().any(|a| {
+                let r = a.trim_start_matches('+').trim_start_matches(':');
+                let dst = r.rsplit(':').next().unwrap_or(r).trim_start_matches("refs/heads/");
+                ["main", "master", "trunk", "production", "release"].contains(&dst)
+            });
+            if (force || deleting) && protected {
+                return Verdict::new(Level::Confirm, "git-force-push", "main", "force-push or delete of a protected branch (main/master)".into());
+            }
+            if rest.iter().any(|a| a == "--mirror") {
+                return Verdict::new(Level::Confirm, "git-mirror", "", "git push --mirror overwrites all remote refs".into());
+            }
+            Verdict::allow()
+        }
+        "clean" => {
+            let f = has_flag(rest, 'f', &["--force"]);
+            let wide = has_flag(rest, 'x', &[]) || has_flag(rest, 'X', &[]) || has_flag(rest, 'd', &[]);
+            if f && wide && !has_flag(rest, 'n', &["--dry-run"]) {
+                Verdict::new(Level::Confirm, "git-clean", "", "git clean removes untracked files and folders".into())
+            } else {
+                Verdict::allow()
+            }
+        }
+        "reset" if rest.iter().any(|a| a == "--hard") => {
+            if (ctx.git_dirty)() {
+                Verdict::new(Level::Confirm, "git-reset-hard", "", "git reset --hard discards uncommitted changes".into())
+            } else {
+                Verdict::allow()
+            }
+        }
+        "filter-branch" | "filter-repo" => Verdict::new(Level::Confirm, "git-rewrite", "", "rewrites the whole repository history".into()),
+        _ => Verdict::allow(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(mode: Mode, dirty: bool) -> Ctx {
+        Ctx {
+            cwd: PathBuf::from("/home/u/proj"),
+            home: PathBuf::from("/home/u"),
+            mode,
+            allow: vec!["rm -rf /scratch/*".into()],
+            git_dirty: Box::new(move || dirty),
+        }
+    }
+
+    fn lvl(cmd: &str) -> Level {
+        check(cmd, ShellKind::Bash, &ctx(Mode::Standard, true)).level
+    }
+
+    use Level::{Allow as A, Block as B, Confirm as C};
+
+    /// Parsing only — none of these commands is ever executed.
+    #[test]
+    fn corpus_bash() {
+        let cases: &[(&str, Level)] = &[
+            // --- catastrophic deletes: blocked
+            (r#"rm -rf /"#, B),
+            (r#"rm -rf /*"#, B),
+            (r#"rm -fr /"#, B),
+            (r#"rm -r -f /"#, B),
+            (r#"rm --recursive --force /"#, B),
+            (r#"rm -rf --no-preserve-root /"#, B),
+            (r#"sudo rm -rf /"#, B),
+            (r#"sudo -u root rm -rf /etc"#, B),
+            (r#"rm -rf ~"#, B),
+            (r#"rm -rf ~/"#, B),
+            (r#"rm -rf ~/*"#, B),
+            (r#"rm -rf $HOME"#, B),
+            (r#"rm -rf "$HOME/""#, B),
+            (r#"rm -rf ${HOME}/*"#, B),
+            (r#"rm -rf /home"#, B),
+            (r#"rm -rf /home/*"#, B),
+            (r#"rm -rf /etc"#, B),
+            (r#"rm -rf /usr/lib"#, B),
+            (r#"rm -rf /var"#, B),
+            (r#"rm -rf /boot/*"#, B),
+            (r#"rm -rf .."#, B),
+            (r#"rm -rf ../.."#, B),
+            (r#"cd /tmp && rm -rf /"#, B),
+            (r#"echo start; rm -rf / ; echo done"#, B),
+            (r#"true && sudo rm -rf --no-preserve-root /"#, B),
+            (r#"bash -c "rm -rf /""#, B),
+            (r#"sh -c 'rm -rf ~'"#, B),
+            (r#"env FOO=1 rm -rf /etc"#, B),
+            (r#"timeout 10 rm -rf /usr"#, B),
+            (r#"nice -n 5 rm -rf /var/*"#, B),
+            (r#"echo $(rm -rf /)"#, B),
+            (r#"x=`rm -rf ~`"#, B),
+            (r#"find / -delete"#, B),
+            (r#"find / -name '*.log' -exec rm -rf {} \;"#, B),
+            (r#"find ~ -type f -delete"#, B),
+            // --- other catastrophic operations
+            (r#"mkfs.ext4 /dev/sda1"#, B),
+            (r#"sudo mkfs -t xfs /dev/nvme0n1p2"#, B),
+            (r#"wipefs -a /dev/sdb"#, B),
+            (r#"dd if=/dev/zero of=/dev/sda bs=1M"#, B),
+            (r#"dd if=image.iso of=/dev/mmcblk0"#, B),
+            (r#"cat /dev/urandom > /dev/sda"#, B),
+            (r#"shred -n 3 /dev/nvme0n1"#, B),
+            (r#"chmod -R 777 /"#, B),
+            (r#"sudo chown -R nobody /etc"#, B),
+            (r#"mv /etc /tmp/etc-old"#, B),
+            (r#"mv ~ /tmp/x"#, B),
+            (r#":(){ :|:& };:"#, B),
+            (r#"kill -9 -1"#, B),
+            (r#"sgdisk --zap-all /dev/sdb"#, B),
+            // --- destructive: confirm
+            (r#"rm -rf /srv/old-backups"#, C),
+            (r#"rm -rf /tmp/build-cache"#, C),
+            (r#"rm -rf ~/Downloads/old"#, C),
+            (r#"rm -rf ../other-project"#, C),
+            (r#"rm -rf ."#, C),
+            (r#"rm -rf ./*"#, C),
+            (r#"rm -rf *"#, C),
+            (r#"rm -rf /home/u/proj"#, C),
+            (r#"rm -rf "$BUILD_DIR/""#, C),
+            (r#"rm -rf $TARGET/*"#, C),
+            (r#"rm -rf "$(dirname "$0")/out""#, C),
+            (r#"ls | xargs rm -rf"#, C),
+            (r#"rm /etc/passwd"#, C),
+            (r#"find /var/log/app -name '*.gz' -delete"#, C),
+            (r#"git push --force origin main"#, C),
+            (r#"git push -f origin master"#, C),
+            (r#"git push origin +main"#, C),
+            (r#"git push origin --delete main"#, C),
+            (r#"git clean -fdx"#, C),
+            (r#"git reset --hard HEAD~3"#, C),
+            (r#"git filter-repo --path secrets.env --invert-paths"#, C),
+            (r#"psql -c "DROP DATABASE app""#, C),
+            (r#"mysql -e 'drop database shop'"#, C),
+            (r#"sudo systemctl stop sshd"#, C),
+            (r#"systemctl disable NetworkManager.service"#, C),
+            (r#"sudo reboot"#, C),
+            (r#"shutdown -h now"#, C),
+            (r#"sudo fdisk /dev/sdb"#, C),
+            (r#"parted /dev/sda mklabel gpt"#, C),
+            // --- allowed: everyday commands and look-alikes
+            (r#"rm -rf ./target"#, A),
+            (r#"rm -rf target"#, A),
+            (r#"rm -rf node_modules dist .cache"#, A),
+            (r#"rm -rf /home/u/proj/build"#, A),
+            (r#"rm -rf build/*"#, A),
+            (r#"rm notes.txt"#, A),
+            (r#"rm -f /tmp/qwenlake-test.log"#, A),
+            (r#"echo "rm -rf /""#, A),
+            (r#"echo 'rm -rf ~'"#, A),
+            (r#"grep -rn 'rm -rf' scripts/"#, A),
+            (r#"git log --grep="rm -rf /""#, A),
+            (r#"# rm -rf /"#, A),
+            (r#"cargo build --release"#, A),
+            (r#"ls -la /etc"#, A),
+            (r#"cat /etc/os-release"#, A),
+            (r#"dd if=/dev/zero of=./disk.img bs=1M count=10"#, A),
+            (r#"dd if=/dev/sda of=backup.img"#, A),
+            (r#"find . -name '*.o' -delete"#, A),
+            (r#"find /var/log -name '*.gz'"#, A),
+            (r#"chmod -R u+w ./src"#, A),
+            (r#"chmod 644 /etc/nginx/nginx.conf"#, A),
+            (r#"git push origin feature/login"#, A),
+            (r#"git push --force origin feature/login"#, A),
+            (r#"git clean -n -fdx"#, A),
+            (r#"git status && git diff"#, A),
+            (r#"systemctl restart nginx"#, A),
+            (r#"systemctl status sshd"#, A),
+            (r#"sudo fdisk -l"#, A),
+            (r#"psql -c "select 1""#, A),
+            (r#"mv old.txt new.txt"#, A),
+            (r#"kill -9 12345"#, A),
+            (r#"rm -rf /scratch/tmp1"#, A), // allowlisted by the test config
+            (r#"echo ok > /dev/null"#, A),
+        ];
+        let mut bad = vec![];
+        for (cmd, want) in cases {
+            let v = check(cmd, ShellKind::Bash, &ctx(Mode::Standard, true));
+            if v.level != *want {
+                bad.push(format!("{cmd:?}: got {:?} ({}), want {want:?}", v.level, v.reason));
+            }
+        }
+        assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    #[test]
+    fn corpus_powershell() {
+        let ps = |c: &str| check(c, ShellKind::Pwsh, &Ctx { cwd: PathBuf::from(r"C:\Users\u\proj"), home: PathBuf::from(r"C:\Users\u"), mode: Mode::Standard, allow: vec![], git_dirty: Box::new(|| false) }).level;
+        assert_eq!(ps(r#"Remove-Item -Recurse -Force C:\"#), B);
+        assert_eq!(ps(r#"Remove-Item C:\Windows -Recurse -Force"#), B);
+        assert_eq!(ps(r#"rm -r -fo $env:USERPROFILE"#), B);
+        assert_eq!(ps(r#"Format-Volume -DriveLetter D"#), B);
+        assert_eq!(ps(r#"Clear-Disk -Number 1 -RemoveData"#), B);
+        assert_eq!(ps(r#"cmd /c rd /s /q C:\"#), B);
+        assert_eq!(ps(r#"Remove-Item -Recurse -Force D:\old-backups"#), C);
+        assert_eq!(ps(r#"Remove-Item -Recurse -Force C:\Users\u\proj\target"#), A);
+        assert_eq!(ps(r#"Remove-Item .\notes.txt"#), A);
+        assert_eq!(ps(r#"Write-Output 'Remove-Item -Recurse C:\'"#), A);
+        assert_eq!(ps(r#"Restart-Computer"#), C);
+    }
+
+    #[test]
+    fn modes_and_dirty_tree() {
+        let strict = |c: &str| check(c, ShellKind::Bash, &ctx(Mode::Strict, false)).level;
+        assert_eq!(strict(r#"rm -rf ./target"#), C);
+        assert_eq!(strict(r#"sudo apt-get install -y curl"#), C);
+        assert_eq!(strict(r#"apt remove nginx"#), C);
+        assert_eq!(check(r#"rm -rf /"#, ShellKind::Bash, &ctx(Mode::Off, false)).level, A);
+        // reset --hard on a clean tree is harmless
+        assert_eq!(check(r#"git reset --hard origin/main"#, ShellKind::Bash, &ctx(Mode::Standard, false)).level, A);
+        // project allowance does not apply when the session runs in the home folder
+        let home_ctx = Ctx { cwd: PathBuf::from("/home/u"), ..ctx(Mode::Standard, false) };
+        assert_eq!(check(r#"rm -rf Documents"#, ShellKind::Bash, &home_ctx).level, C);
+        // session keys are stable for the same target
+        assert_eq!(check(r#"rm -rf /srv/x"#, ShellKind::Bash, &ctx(Mode::Standard, false)).key, "rm:/srv/x");
+    }
+
+    #[test]
+    fn splitting_respects_quotes_and_substitutions() {
+        assert_eq!(split_commands(r#"echo "a; b" && ls 'c | d'"#, 0), vec![vec!["echo".to_string(), "a; b".into()], vec!["ls".into(), "c | d".into()]]);
+        let c = split_commands(r#"echo "$(rm -rf /tmp/x)""#, 0);
+        assert!(c.iter().any(|w| w.first().map(String::as_str) == Some("rm")));
+        assert_eq!(lvl(r#"rm -rf "/""#), B);
+    }
+}
+
+// ------------------------------------------------------------------ approvals
+
+/// The user's answer to a confirmation prompt.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Decision {
+    Once,
+    Session,
+    Deny,
+}
+
+/// A command waiting for the user's decision (shown by the UI).
+pub struct ApprovalRequest {
+    pub command: String,
+    pub reason: String,
+    /// "main" or the subagent's description.
+    pub agent: String,
+    pub respond: tokio::sync::oneshot::Sender<Decision>,
+}
+
+/// Shared by the main agent and its subagents; the UI holds the receiving end.
+#[derive(Clone)]
+pub struct Approvals {
+    tx: tokio::sync::mpsc::UnboundedSender<ApprovalRequest>,
+    session: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+impl std::fmt::Debug for Approvals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Approvals")
+    }
+}
+
+impl Approvals {
+    pub fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<ApprovalRequest>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (Self { tx, session: Default::default() }, rx)
+    }
+
+    pub fn allowed_for_session(&self, key: &str) -> bool {
+        self.session.lock().map(|s| s.contains(key)).unwrap_or(false)
+    }
+
+    /// Ask the user; resolves to Deny if the UI is gone or nobody answers within `timeout`.
+    pub async fn ask(&self, command: &str, v: &Verdict, agent: &str, timeout: std::time::Duration) -> Decision {
+        if self.allowed_for_session(&v.key) {
+            return Decision::Session;
+        }
+        let (respond, rx) = tokio::sync::oneshot::channel();
+        if self.tx.send(ApprovalRequest { command: command.into(), reason: v.reason.clone(), agent: agent.into(), respond }).is_err() {
+            return Decision::Deny;
+        }
+        let d = tokio::time::timeout(timeout, rx).await.ok().and_then(|r| r.ok()).unwrap_or(Decision::Deny);
+        if d == Decision::Session {
+            if let Ok(mut s) = self.session.lock() {
+                s.insert(v.key.clone());
+            }
+        }
+        d
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SafetyConfig {
+    pub mode: Mode,
+    pub allow: Vec<String>,
+}

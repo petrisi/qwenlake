@@ -260,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
             };
             let sessions_dir = if cli.no_save { None } else { s.cfg.sessions_dir.clone().or_else(ql_core::default_sessions_dir) };
             let cwd = std::env::current_dir()?;
+            let (approvals, approvals_rx) = ql_core::safety::Approvals::new();
             let library = ql_skills::Library::load(ql_skills::builtin::BUILTIN, &config::skill_roots(&s.cfg, &cwd));
             let library_errors: Vec<String> = library.errors.iter().map(|(p, e)| format!("{}: {e}", p.display())).collect();
             let resume = match (&cli.resume, cli.r#continue, &sessions_dir) {
@@ -292,6 +293,11 @@ async fn main() -> anyhow::Result<()> {
                 max_steps: None,
                 role_prompt: None,
                 shared_embedder: None,
+                safety: Some(ql_core::safety::SafetyConfig {
+                    mode: ql_core::safety::Mode::parse(s.cfg.safety.as_deref().unwrap_or("standard")),
+                    allow: s.cfg.safety_allow.clone().unwrap_or_default(),
+                }),
+                approvals: Some(approvals.clone()),
                 memory: if cli.no_save {
                     None
                 } else {
@@ -327,7 +333,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             });
             let core = ql_core::spawn(provider, cfg);
-            ql_tui::run(core, model, name, voice_setup).await
+            ql_tui::run(core, model, name, voice_setup, Some(approvals_rx)).await
         }
     }
 }

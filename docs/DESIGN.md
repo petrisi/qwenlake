@@ -291,5 +291,28 @@ Prototypes:
   → `[agent result]` → spoken summary; half-duplex echo guard). Live 2026-12-05 with synthetic
   speech: exact transcript, `delegate` with a well-formed task, correct spoken summary of an injected
   result; dictation PCM→ASR exact. Real microphone/speaker devices open (smoke test).
+- **Safeguard** (done): `safety.rs` command checker (shell-aware splitting incl. substitutions and
+  wrappers; bash and PowerShell rules; path classes catastrophic / unresolved / project root / inside /
+  outside; standard/strict/off; allowlist), approval broker shared with subagents, modal UI prompt
+  (y/a/n, 0.6 s typing-ahead guard, 5 min timeout = deny). Corpus: ~115 bash + 11 PowerShell cases,
+  parsing only. Live: qwen4-max asked → denied → respected and offered alternatives; deepseek declined
+  on its own.
 - Known gaps: Windows untested (cross-check blocked by aws-lc needing mingw; add Windows CI);
   Shift+Enter needs kitty keyboard protocol (fallbacks: Alt+Enter, Ctrl+J, `\`+Enter).
+
+## 11. Backlog
+
+Approved, not yet built (2026-12-05): generic background jobs pane; history-hint eval; scroll performance (cached wrapped lines); session picker
+(`/sessions`); pasting/attaching images in the input; retry of failed streams; better learnings
+capture (proposed learnings from digests); registry refresh (`models refresh` command + published registry + thin skill; sources: `/models`
+endpoint, QwenCloud CDN catalog, `qwencloud models info`, per-model docs pages). Under consideration:
+QwenCloud CLI integration (quota in status bar; skill for account/usage/docs).
+
+Postponed (by the user, 2026-12-05):
+
+| Item | Why postponed / condition |
+|---|---|
+| Windows CI | until a Windows machine is available |
+| Cost / credit estimates | cost not important; revisit only if Token Plan remaining quota can be read programmatically |
+| Voice tuning (turn detection, echo cancellation, hold-to-talk, progress cues, playback speed) | needs real-use evaluation first |
+| Settings UI | the agent can edit config via the `qwenlake-config` skill on request |
