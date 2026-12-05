@@ -108,12 +108,17 @@ pub async fn history(cmd: HistoryCmd, cfg: &Config, provider: impl FnOnce() -> a
     match cmd {
         HistoryCmd::Search { query, here, all, limit } => {
             let q = query.join(" ");
-            let m = open(&p)?;
+            let mut m = open(&p)?;
             let proj = current_project();
+            let qvec = crate::embedcfg::installed(cfg).and_then(|e| {
+                ql_core::embeddings::attach_memory(&mut m, &e).ok()?;
+                ql_core::embeddings::query_vec(&e, &q)
+            });
             let opts = SearchOpts {
                 project: Some(proj.clone()),
                 exclude_session: if all { None } else { std::env::var("QWENLAKE_SESSION_ID").ok() },
                 limit: if here { limit * 4 } else { limit },
+                qvec,
             };
             let (mut s, l) = m.search(&q, &opts);
             if here {
@@ -245,7 +250,12 @@ pub fn learn(cmd: LearnCmd, cfg: &Config) -> anyhow::Result<()> {
         LearnCmd::Search { query } => {
             let q = query.join(" ");
             let m = open(&p)?;
-            let (_, l) = m.search(&q, &SearchOpts { project: Some(current_project()), limit: 8, ..Default::default() });
+            let mut m = m;
+            let qvec = crate::embedcfg::installed(cfg).and_then(|e| {
+                ql_core::embeddings::attach_memory(&mut m, &e).ok()?;
+                ql_core::embeddings::query_vec(&e, &q)
+            });
+            let (_, l) = m.search(&q, &SearchOpts { project: Some(current_project()), limit: 8, qvec, ..Default::default() });
             println!("{}", ql_memory::render_results(&q, &[], &l));
         }
         LearnCmd::List { subject } => {

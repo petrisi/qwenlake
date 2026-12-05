@@ -29,6 +29,7 @@ async fn live_edit_and_read_roundtrip() {
         skills: None,
         skill_hint_min_score: None,
         memory: None,
+        embeddings: None,
         metadata: Default::default(),
     };
     let mut h = ql_core::spawn(p, cfg);
@@ -106,6 +107,7 @@ async fn live_compaction_continuity() {
         skills: None,
         skill_hint_min_score: None,
         memory: None,
+        embeddings: None,
         metadata: Default::default(),
     };
     let mut h = ql_core::spawn(p, cfg);
@@ -182,6 +184,7 @@ async fn live_skill_discovery_and_use() {
         skills: Some(Arc::new(lib)),
         skill_hint_min_score: std::env::var("QL_HINTS").ok().map(|_| 8.0),
         memory: None,
+        embeddings: None,
         metadata: Default::default(),
     };
     let mut h = ql_core::spawn(p, cfg);
@@ -229,6 +232,9 @@ async fn live_cross_session_memory() {
     let key = std::env::var("QWENLAKE_API_KEY").expect("QWENLAKE_API_KEY");
     let model = std::env::var("QL_LIVE_MODEL").unwrap_or_else(|_| "qwen3.8-flash".into());
     let root = std::env::temp_dir().join(format!("ql-xsess-{}", ql_core::log::new_id()));
+    // Keep using the already installed search models while data dirs are isolated below.
+    unsafe { std::env::set_var("QWENLAKE_MODELS_DIR", ql_embed::models::models_dir()) };
+    let use_embeddings = std::env::var("QL_NO_EMBED").is_err();
     // Isolate config/data/cache so the CLI the agent runs uses the same memory as the core.
     for (k, d) in [("XDG_CONFIG_HOME", "cfg"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache")] {
         unsafe { std::env::set_var(k, root.join(d)) };
@@ -270,6 +276,12 @@ async fn live_cross_session_memory() {
         skills: Some(Arc::new(lib.reload())),
         skill_hint_min_score: None,
         memory: Some(ql_core::MemoryConfig { paths: paths.clone(), sync: false, digests: true, idle_minutes: 60, catch_up: 0, hint_min_score: Some(5.0) }),
+        embeddings: use_embeddings.then(|| ql_core::embeddings::EmbedConfig {
+            model: "granite".into(),
+            download: false,
+            skill_hint_similarity: 0.74,
+            history_hint_similarity: 0.75,
+        }),
         metadata: Default::default(),
     };
 
@@ -333,7 +345,7 @@ async fn live_cross_session_memory() {
     // Session B: new session, related task
     tokio::time::sleep(Duration::from_secs(1)).await;
     let mut b = ql_core::spawn(p, cfg(paths.sessions.clone()));
-    tokio::time::sleep(Duration::from_secs(3)).await; // let the history index open
+    tokio::time::sleep(Duration::from_secs(8)).await; // let the history index open and embeddings attach
     let (b_steps, b_tools) = run(&mut b, format!("Set the production invoice retention for the billing app in {} to 45 days.", app.display()), "B").await;
     b.commands.send(Command::Shutdown).unwrap();
     let text = std::fs::read_to_string(app.join("config/env/prod/conf.d/50-policy.ini")).unwrap();

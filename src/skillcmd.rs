@@ -41,6 +41,9 @@ pub enum EvalCmd {
         /// Print every query with its ranking.
         #[arg(long)]
         verbose: bool,
+        /// Compare retrieval modes (bm25, dense, hybrid, ±rerank) with this embedder.
+        #[arg(long)]
+        compare: Option<String>,
     },
 }
 
@@ -64,8 +67,19 @@ pub fn run(cmd: SkillCmd, cfg: &Config) -> anyhow::Result<()> {
             Ok(())
         }
         SkillCmd::Search { query, limit } => {
-            let lib = library(cfg)?;
-            for (h, s) in lib.search(&query.join(" "), limit) {
+            let mut lib = library(cfg)?;
+            let q = query.join(" ");
+            let emb = crate::embedcfg::installed(cfg);
+            let qv = emb.as_ref().and_then(|e| {
+                lib.attach_vectors(ql_core::embeddings::skill_vectors(&lib, e).ok()?);
+                ql_core::embeddings::query_vec(e, &q)
+            });
+            let hits = match &qv {
+                Some(v) => lib.search_with(&q, ql_skills::Mode::Weighted(ql_core::embeddings::KEYWORD_WEIGHT), Some(v), None, limit),
+                None => lib.search(&q, limit),
+            };
+            println!("({} search)", if qv.is_some() { "semantic + keyword" } else { "keyword" });
+            for (h, s) in hits {
                 println!("{:>6.2}  {:<28} {}", h.score, s.name, s.description.chars().take(80).collect::<String>());
                 if !h.snippet.is_empty() {
                     println!("        § {} — {}", h.section, h.snippet.trim());
@@ -148,7 +162,10 @@ struct Case {
 }
 
 pub fn eval(what: EvalCmd) -> anyhow::Result<()> {
-    let EvalCmd::Skills { library, set, verbose } = what;
+    let EvalCmd::Skills { library, set, verbose, compare } = what;
+    if let Some(embedder) = compare {
+        return compare_modes(&library, &set, &embedder);
+    }
     let lib = Library::load(&[], &[(Layer::User, library)]);
     let cases: EvalSet = toml::from_str(&std::fs::read_to_string(&set)?)?;
     let (mut n, mut hit1, mut hit3, mut rr) = (0usize, 0usize, 0usize, 0f64);
@@ -193,4 +210,83 @@ pub fn eval(what: EvalCmd) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn compare_modes(library: &std::path::Path, set: &std::path::Path, embedder: &str) -> anyhow::Result<()> {
+    use ql_skills::Mode;
+    let mut lib = Library::load(&[], &[(Layer::User, library.to_path_buf())]);
+    let cases: EvalSet = toml::from_str(&std::fs::read_to_string(set)?)?;
+    let emb = crate::embedcfg::load_embedder(embedder, true)?;
+    let rr = crate::embedcfg::load_reranker(true)?;
+    let chunks = lib.chunks();
+    let t = std::time::Instant::now();
+    lib.attach_vectors(crate::embedcfg::vectors(&emb, &chunks)?);
+    println!("embedder {embedder}: {} chunks ready in {:.1?} (cached after first run)\n", chunks.len(), t.elapsed());
+    let rerank = |q: &str, docs: &[&str]| rr.score(q, docs).ok();
+    let modes: Vec<(&str, Mode, bool)> = if std::env::var("QL_EVAL_NO_RERANK").is_ok() {
+        vec![("bm25", Mode::Bm25, false), ("dense", Mode::Dense, false), ("hybrid", Mode::Hybrid, false), ("weighted 0.25", Mode::Weighted(0.25), false), ("weighted 0.5", Mode::Weighted(0.5), false)]
+    } else {
+        vec![
+            ("bm25", Mode::Bm25, false),
+            ("dense", Mode::Dense, false),
+            ("hybrid", Mode::Hybrid, false),
+            ("weighted 0.25", Mode::Weighted(0.25), false),
+            ("weighted 0.5", Mode::Weighted(0.5), false),
+            ("bm25+rerank", Mode::Bm25, true),
+            ("hybrid+rerank", Mode::Hybrid, true),
+        ]
+    };
+    println!("{:<15} {:>7} {:>7} {:>6} {:>9} {:>9}   top-1 score: correct (min/median) vs negatives (max)", "mode", "hit@1", "hit@3", "MRR", "avg ms", "p95 ms");
+    for (label, mode, use_rr) in modes {
+        let (mut n, mut h1, mut h3, mut rrk) = (0usize, 0usize, 0usize, 0f64);
+        let mut lat = vec![];
+        let (mut pos, mut neg) = (vec![], vec![]);
+        for c in &cases.case {
+            let t = std::time::Instant::now();
+            let qv = if matches!(mode, Mode::Bm25) { None } else { emb.embed(&[c.query.as_str()]).ok().and_then(|mut v| v.pop()) };
+            let hits = lib.search_with(&c.query, mode, qv.as_deref(), if use_rr { Some(&rerank) } else { None }, 5);
+            lat.push(t.elapsed().as_secs_f64() * 1000.0);
+            let top = hits.first().map(|(h, _)| h.score).unwrap_or(f32::MIN);
+            if c.expect.is_empty() {
+                neg.push(top);
+                continue;
+            }
+            n += 1;
+            let rank = hits.iter().position(|(_, s)| s.name == c.expect);
+            if rank == Some(0) {
+                h1 += 1;
+                pos.push(top);
+            }
+            if rank.is_some_and(|r| r < 3) {
+                h3 += 1;
+            }
+            if let Some(r) = rank {
+                rrk += 1.0 / (r as f64 + 1.0);
+            }
+            if verbose_miss() && rank != Some(0) {
+                let got: Vec<&str> = hits.iter().take(3).map(|(_, s)| s.name.as_str()).collect();
+                println!("    {label} MISS {}  → {:?} (want {})", c.query, got, c.expect);
+            }
+        }
+        lat.sort_by(|a, b| a.total_cmp(b));
+        let avg = lat.iter().sum::<f64>() / lat.len().max(1) as f64;
+        let p95 = lat[((lat.len() as f64 * 0.95) as usize).min(lat.len().saturating_sub(1))];
+        pos.sort_by(|a, b| a.total_cmp(b));
+        let sep = if !pos.is_empty() && !matches!(mode, Mode::Hybrid) {
+            format!("{:.2}/{:.2} vs {:.2}", pos[0], pos[pos.len() / 2], neg.iter().cloned().fold(f32::MIN, f32::max))
+        } else {
+            String::from("-")
+        };
+        println!(
+            "{label:<15} {:>6.1}% {:>6.1}% {:>6.3} {avg:>9.1} {p95:>9.1}   {sep}",
+            100.0 * h1 as f64 / n as f64,
+            100.0 * h3 as f64 / n as f64,
+            rrk / n as f64
+        );
+    }
+    Ok(())
+}
+
+fn verbose_miss() -> bool {
+    std::env::var("QL_EVAL_MISSES").is_ok()
 }

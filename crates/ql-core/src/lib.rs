@@ -3,6 +3,7 @@
 
 pub mod compact;
 pub mod digest;
+pub mod embeddings;
 pub mod fileops;
 pub mod log;
 pub mod sessions;
@@ -35,6 +36,8 @@ pub enum Command {
     UserShell(String),
     /// Internal: a user shell command finished; payload is the context text.
     ShellDone(String),
+    /// Internal: replace the skill library (e.g. once embeddings are attached).
+    SwapLibrary(Arc<ql_skills::Library>),
     Shutdown,
 }
 
@@ -103,6 +106,8 @@ pub struct CoreConfig {
     pub skill_hint_min_score: Option<f32>,
     /// Cross-session memory (digests, learnings, history hints); `None` disables it.
     pub memory: Option<MemoryConfig>,
+    /// Local embeddings for hybrid skill/history search; `None` = keyword search only.
+    pub embeddings: Option<embeddings::EmbedConfig>,
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
@@ -172,6 +177,7 @@ struct Agent {
     digest_running: Arc<std::sync::atomic::AtomicBool>,
     history_hinted: bool,
     project: String,
+    embedder: Arc<std::sync::RwLock<Option<Arc<ql_embed::Embedder>>>>,
 }
 
 enum Busy {
@@ -238,6 +244,7 @@ impl Agent {
             digest_running: Default::default(),
             history_hinted: false,
             project: String::new(),
+            embedder: Default::default(),
         }
     }
 
@@ -285,6 +292,7 @@ impl Agent {
                 }
             }
             self.start_memory();
+            self.start_embeddings();
             for e in &self.log.entries {
                 if let Entry::Usage { usage, .. } = e {
                     self.total.add(usage);
@@ -316,6 +324,7 @@ impl Agent {
             metadata,
         });
         self.start_memory();
+        self.start_embeddings();
         self.emit(Event::SessionStarted { id: self.log.id.clone(), path: self.log.path.clone(), model: self.cfg.model.clone() });
         self.emit(Event::State(AgentState::Idle));
         self.main_loop().await
@@ -438,8 +447,8 @@ impl Agent {
     /// Idle: write or refresh this session's digest in the background.
     fn spawn_session_digest(&mut self) {
         let (Some(mc), Some(path)) = (self.cfg.memory.clone(), self.log.path.clone()) else { return };
-        let (provider, ev, done, running, mem) =
-            (self.provider.clone(), self.ev.clone(), self.digested_turns.clone(), self.digest_running.clone(), self.memory.clone());
+        let (provider, ev, done, running, mem, emb) =
+            (self.provider.clone(), self.ev.clone(), self.digested_turns.clone(), self.digest_running.clone(), self.memory.clone(), self.embedder.clone());
         running.store(true, std::sync::atomic::Ordering::Relaxed);
         tokio::spawn(async move {
             if let Some(info) = ql_memory::read_session(&path) {
@@ -454,6 +463,9 @@ impl Agent {
                             }
                             if let Some(m) = mem.lock().unwrap().as_mut() {
                                 let _ = m.refresh();
+                                if let Some(e) = emb.read().ok().and_then(|g| g.clone()) {
+                                    let _ = embeddings::attach_memory(m, &e);
+                                }
                             }
                         })
                         .await;
@@ -523,11 +535,16 @@ impl Agent {
         self.history_hinted = true;
         let _ = m.refresh();
         let q: String = text.chars().take(600).collect();
-        let opts = ql_memory::SearchOpts { project: Some(self.project.clone()), exclude_session: Some(self.log.id.clone()), limit: 3 };
+        let qvec = self.embedder().filter(|_| m.has_vectors()).and_then(|e| embeddings::query_vec(&e, &q));
+        let sim_min = self.cfg.embeddings.as_ref().map(|e| e.history_hint_similarity).unwrap_or(0.75);
+        let dense = qvec.is_some();
+        let opts = ql_memory::SearchOpts { project: Some(self.project.clone()), exclude_session: Some(self.log.id.clone()), limit: 3, qvec };
         let (s, l) = m.search(&q, &opts);
         drop(guard);
-        let s: Vec<_> = s.into_iter().filter(|h| h.score >= min).collect();
-        let l: Vec<_> = l.into_iter().filter(|h| h.score >= min).take(3).collect();
+        // Dense: threshold on cosine similarity; keyword-only: on the BM25 score.
+        let ok = |score: f32, sim: Option<f32>| if dense { sim.is_some_and(|x| x >= sim_min) } else { score >= min };
+        let s: Vec<_> = s.into_iter().filter(|h| ok(h.score, h.similarity)).collect();
+        let l: Vec<_> = l.into_iter().filter(|h| ok(h.score, h.similarity)).take(3).collect();
         if s.is_empty() && l.is_empty() {
             return;
         }
@@ -584,6 +601,7 @@ impl Agent {
                 }
             }
             Command::UserShell(cmd) => self.spawn_user_shell(cmd),
+            Command::SwapLibrary(lib) => self.library = Some(lib),
             Command::ShellDone(text) => {
                 if self.busy {
                     self.pending_context.push(text);
@@ -930,9 +948,62 @@ impl Agent {
     fn refresh_library(&mut self) {
         if let Some(l) = &self.library {
             if l.is_stale() {
-                self.library = Some(Arc::new(l.reload()));
+                let mut lib = l.reload();
+                if let Some(emb) = self.embedder() {
+                    if let Ok(v) = embeddings::skill_vectors(&lib, &emb) {
+                        lib.attach_vectors(v);
+                    }
+                }
+                self.library = Some(Arc::new(lib));
             }
         }
+    }
+
+    fn embedder(&self) -> Option<Arc<ql_embed::Embedder>> {
+        self.embedder.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Background: load (or download) the embedding model, then attach vectors to the skill
+    /// library and the history index. Search works with keywords until this finishes.
+    fn start_embeddings(&mut self) {
+        let Some(ec) = self.cfg.embeddings.clone() else { return };
+        let (ev, slot, tx, mem, lib) = (self.ev.clone(), self.embedder.clone(), self.cmd_tx.clone(), self.memory.clone(), self.library.clone());
+        tokio::task::spawn_blocking(move || {
+            let emb = match embeddings::load(&ec, |n| {
+                let _ = ev.send(Event::Notice(n));
+            }) {
+                Ok(e) => e,
+                Err(e) => {
+                    let _ = ev.send(Event::Notice(format!("semantic search unavailable: {e}")));
+                    return;
+                }
+            };
+            *slot.write().unwrap() = Some(emb.clone());
+            if let Some(l) = lib {
+                let mut l2 = l.reload();
+                match embeddings::skill_vectors(&l2, &emb) {
+                    Ok(v) => {
+                        l2.attach_vectors(v);
+                        let _ = tx.send(Command::SwapLibrary(Arc::new(l2)));
+                    }
+                    Err(e) => {
+                        let _ = ev.send(Event::Notice(format!("skill embeddings failed: {e}")));
+                    }
+                }
+            }
+            // The history index opens in another background task; wait for it briefly.
+            for _ in 0..240 {
+                if let Ok(mut g) = mem.lock() {
+                    if let Some(m) = g.as_mut() {
+                        if let Err(e) = embeddings::attach_memory(m, &emb) {
+                            let _ = ev.send(Event::Notice(format!("history embeddings failed: {e}")));
+                        }
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
     }
 
     fn run_skill_call(&mut self, call: ToolCall) {
@@ -940,7 +1011,12 @@ impl Agent {
         let Some(lib) = self.library.clone() else { return };
         self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
         let loaded = skills::loaded_from_log(&self.log.entries);
-        let (out, effect) = skills::execute(&lib, &call.arguments, &loaded);
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+        let qvec = match (args["action"].as_str(), args["query"].as_str(), self.embedder()) {
+            (Some("search"), Some(q), Some(emb)) if lib.has_vectors() => embeddings::query_vec(&emb, q),
+            _ => None,
+        };
+        let (out, effect) = skills::execute(&lib, &call.arguments, &loaded, qvec.as_deref());
         self.record(Entry::ToolResult {
             id: new_id(),
             call_id: call.id.clone(),
@@ -977,7 +1053,11 @@ impl Agent {
         }
         let q: String = text.chars().take(600).collect();
         let loaded = skills::loaded_from_log(&self.log.entries);
-        let found = lib.search(&q, 3);
+        let qvec = self.embedder().filter(|_| lib.has_vectors()).and_then(|e| embeddings::query_vec(&e, &q));
+        let (found, min) = match (&qvec, &self.cfg.embeddings) {
+            (Some(v), Some(ec)) => (lib.search_with(&q, ql_skills::Mode::Weighted(embeddings::KEYWORD_WEIGHT), Some(v), None, 3), ec.skill_hint_similarity),
+            _ => (lib.search(&q, 3), min),
+        };
         let top = found.first().map(|(h, _)| h.score).unwrap_or(0.0);
         // A second suggestion must be competitive with the first.
         let hits: Vec<_> = found
@@ -1155,6 +1235,7 @@ mod tests {
             skills: None,
             skill_hint_min_score: None,
             memory: None,
+            embeddings: None,
             metadata: Default::default(),
         }
     }

@@ -3,7 +3,7 @@
 Interactive terminal agent harness for QwenCloud (coding + system maintenance). See
 [docs/DESIGN.md](docs/DESIGN.md) for the design and decisions.
 
-Status: **M2a + history**: skill library, cross-session memory, on top of prototype P3: streaming agent loop with reasoning; tools `shell`, `read`, `edit`, `write`;
+Status: **M2**: skill library, cross-session memory, local semantic search, on top of prototype P3: streaming agent loop with reasoning; tools `shell`, `read`, `edit`, `write`;
 message queue injected at step boundaries; cancel; automatic context compaction; `!cmd` user shell;
 markdown rendering; diffs in the side pane; keyboard browsing of tool calls; TOML config + model
 registry; session resume; `doctor --probe`.
@@ -29,7 +29,8 @@ export QWENLAKE_API_KEY=sk-sp-...          # Token Plan key
 ./target/release/qwenlake doctor --probe   # probe every model: streaming, reasoning, tools, effort
 ./target/release/qwenlake config           # create ~/.config/qwenlake/config.toml (commented sample)
 ./target/release/qwenlake skill paths|list|search <q>|show <name>|validate [dir]|eject <name>
-./target/release/qwenlake eval skills --library eval/skills/library --set eval/skills/queries.toml
+./target/release/qwenlake eval skills --library eval/skills/library --set eval/skills/queries.toml [--compare granite]
+./target/release/qwenlake models install [--reranker] | status   # local search models (verified downloads)
 ./target/release/qwenlake history search <q> [--here] | show <id> [--full] | digest <id>|--missing | reindex | paths
 ./target/release/qwenlake learn add "<fact>" --subject a,b [--host h] [--scope project] [--update id] | search | list | verify | rm
 ```
@@ -87,10 +88,24 @@ size are shown in the status bar; unloading replaces the skill text in the conte
 New or edited skills are picked up automatically. When a turn starts, skills whose search score
 passes `skill_hint_min_score` are suggested to the agent (`skill_hints = false` to disable).
 
-Search: tantivy BM25 with a code-aware tokenizer (keeps `docker-compose.yml`, `--no-cache`,
-`parseHttpRequest` whole and split), English stemming and stop words. Each skill is indexed as a
-header (name, description, tags) plus one document per section; score = header + best section.
-Baseline on `eval/skills` (32 skills, 64 paraphrased queries): hit@1 73%, hit@3 91%, MRR 0.82.
+Search is hybrid: local embeddings (IBM granite-embedding-english-r2, int8 ONNX, CPU) lead, and
+tantivy BM25 (code-aware tokenizer, stemming, stop words) is fused in with weight 0.5 (weighted
+RRF). Without the model installed, search is BM25 only. Results on `eval/skills` (32 skills, 80
+queries incl. 16 exact-token ones; i7-10610U):
+
+| mode | hit@1 | hit@3 | MRR | ms/query |
+|---|---|---|---|---|
+| BM25 | 76.2% | 91.2% | 0.835 | 0.3 |
+| dense (granite) | 97.5% | 98.8% | 0.981 | 15 |
+| **dense + BM25 ×0.5 (default)** | 96.2% | 100% | 0.975 | 16 |
+| equal-weight RRF | 87.5% | 97.5% | 0.926 | 15 |
+| hybrid + Ettin-68m rerank | 92–94% | 97% | ~0.95 | 1800–2600 |
+
+The reranker is optional (`models install --reranker`, `eval --compare`); it was slower and less
+accurate here. Hints use cosine similarity (skills ≥ 0.74, history ≥ 0.75): correct top hits
+scored ≥ 0.74, off-topic queries ≤ 0.71. Embeddings are cached by content hash
+(`~/.cache/qwenlake/embeddings`); models live in `~/.local/share/qwenlake/models`
+(`QWENLAKE_MODELS_DIR` overrides). ONNX Runtime is linked statically.
 
 ## Memory across sessions
 

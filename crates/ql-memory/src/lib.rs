@@ -9,6 +9,7 @@ pub mod redact;
 pub mod sync;
 
 use files::{Digest, read_digest, read_learning};
+use ql_search::hybrid::VectorIndex;
 use ql_search::{Doc, SearchIndex};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -256,6 +257,8 @@ pub struct SearchOpts {
     /// Leave this session out (typically the current one).
     pub exclude_session: Option<String>,
     pub limit: usize,
+    /// Query embedding (enables hybrid search when vectors are attached).
+    pub qvec: Option<Vec<f32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +269,8 @@ pub struct SessionHit {
     pub project: String,
     pub digest: bool,
     pub score: f32,
+    /// Cosine similarity of the best embedded chunk (when vectors are attached).
+    pub similarity: Option<f32>,
     pub section: String,
     pub snippet: String,
 }
@@ -279,6 +284,7 @@ pub struct LearningHit {
     pub host: Option<String>,
     pub verified_at: String,
     pub score: f32,
+    pub similarity: Option<f32>,
     pub stale: bool,
 }
 
@@ -292,6 +298,31 @@ pub struct RefreshStats {
 pub struct Memory {
     pub paths: Paths,
     ix: SearchIndex,
+    dense: Option<Dense>,
+}
+
+struct Dense {
+    sessions: VectorIndex,
+    learnings: VectorIndex,
+    /// parent → meta JSON (for hits found only by dense search)
+    meta: HashMap<String, String>,
+}
+
+/// A piece of memory text to embed.
+#[derive(Debug, Clone)]
+pub struct Chunk {
+    pub kind: &'static str,
+    pub parent: String,
+    pub text: String,
+    pub meta: String,
+}
+
+/// Dense-led weighted RRF of dense and keyword rankings (or keyword only).
+fn fuse(bm25: &[ql_search::Hit], dense: &[ql_search::hybrid::DenseHit]) -> Vec<(String, f32)> {
+    if dense.is_empty() {
+        return bm25.iter().map(|h| (h.parent.clone(), h.score)).collect();
+    }
+    ql_search::hybrid::rrf_weighted(&[dense.iter().map(|h| h.parent.clone()).collect(), bm25.iter().map(|h| h.parent.clone()).collect()], &[1.0, 0.5], 10.0)
 }
 
 fn stamp(p: &Path) -> String {
@@ -306,7 +337,7 @@ impl Memory {
         if fresh {
             let _ = std::fs::remove_file(paths.index.join("manifest.json"));
         }
-        let mut m = Memory { paths, ix };
+        let mut m = Memory { paths, ix, dense: None };
         m.refresh()?;
         Ok(m)
     }
@@ -357,11 +388,61 @@ impl Memory {
         Ok(stats)
     }
 
-    /// Ranked past sessions and learnings for a query.
+    /// Text worth embedding: session titles, digest goal/outcome/learned, learnings.
+    /// Raw transcript turns stay keyword-only (cheap to keep current, rarely needed semantically).
+    pub fn semantic_chunks(&self) -> Vec<Chunk> {
+        let mut out = vec![];
+        let mut digested = std::collections::HashSet::new();
+        for p in files::digest_files(&self.paths.knowledge) {
+            let Some(d) = read_digest(&p) else { continue };
+            let meta = json!({"id": d.meta.session, "started": d.meta.started, "project": d.meta.project, "title": d.meta.title}).to_string();
+            out.push(Chunk { kind: "session", parent: d.meta.session.clone(), text: format!("{} ({})", d.meta.title, d.meta.tags.join(", ")), meta: meta.clone() });
+            for (h, b) in ql_search::sections(&d.body) {
+                if ["goal", "outcome", "learned"].contains(&h.to_lowercase().as_str()) {
+                    out.push(Chunk { kind: "session", parent: d.meta.session.clone(), text: trunc(&format!("{}: {h}\n{b}", d.meta.title), 1500), meta: meta.clone() });
+                }
+            }
+            digested.insert(d.meta.session);
+        }
+        for p in session_files(&self.paths.sessions) {
+            let Some(i) = read_session(&p) else { continue };
+            if digested.contains(&i.id) || i.first_user.trim().is_empty() {
+                continue;
+            }
+            let meta = json!({"id": i.id, "started": i.started, "project": i.project, "title": trunc(&i.first_user.replace('\n', " "), 120)}).to_string();
+            out.push(Chunk { kind: "session", parent: i.id.clone(), text: trunc(&redact::redact(&i.first_user), 1500), meta });
+        }
+        for p in files::learning_files(&self.paths.knowledge) {
+            let Some(l) = read_learning(&p) else { continue };
+            let meta = json!({"id": l.meta.id, "subjects": l.meta.subjects, "scope": l.meta.scope, "host": l.meta.host, "project": l.meta.project,
+                "verified_at": l.meta.verified_at, "fact": trunc(&l.fact, 600)})
+            .to_string();
+            out.push(Chunk { kind: "learning", parent: l.meta.id.clone(), text: format!("{}: {}", l.meta.subjects.join(", "), trunc(&l.fact, 1200)), meta });
+        }
+        out
+    }
+
+    /// Attach embeddings of `semantic_chunks()` (same order) to enable hybrid search.
+    pub fn attach_vectors(&mut self, chunks: &[Chunk], vectors: &[Option<Vec<f32>>], dim: usize) {
+        let mut d = Dense { sessions: VectorIndex::new(dim), learnings: VectorIndex::new(dim), meta: HashMap::new() };
+        for (c, v) in chunks.iter().zip(vectors) {
+            let Some(v) = v else { continue };
+            let ix = if c.kind == "learning" { &mut d.learnings } else { &mut d.sessions };
+            ix.push(&c.parent, &c.text, v);
+            d.meta.entry(c.parent.clone()).or_insert_with(|| c.meta.clone());
+        }
+        self.dense = Some(d);
+    }
+
+    pub fn has_vectors(&self) -> bool {
+        self.dense.is_some()
+    }
+
+    /// Ranked past sessions and learnings. With `o.qvec` and attached vectors: dense-led fusion
+    /// (dense ranking weight 1, keyword ranking weight 0.5); `similarity` carries the cosine.
     pub fn search(&self, query: &str, o: &SearchOpts) -> (Vec<SessionHit>, Vec<LearningHit>) {
         let limit = o.limit.max(1);
         let today = chrono::Utc::now();
-        // Session id → digest file (a session may be indexed from both its log and its digest).
         let digests: HashMap<String, PathBuf> = files::digest_files(&self.paths.knowledge)
             .into_iter()
             .filter_map(|p| {
@@ -369,58 +450,75 @@ impl Memory {
                 stem.get(11..).map(|id| (id.to_string(), p.clone()))
             })
             .collect();
-        let mut sessions: Vec<SessionHit> = self
-            .ix
-            .search(query, Some("session"), limit * 3)
-            .unwrap_or_default()
+        let dense = self.dense.as_ref().zip(o.qvec.as_deref());
+
+        // ---- sessions
+        let bm25 = self.ix.search(query, Some("session"), limit * 3).unwrap_or_default();
+        let dhits = dense.map(|(d, q)| d.sessions.search(q, limit * 3)).unwrap_or_default();
+        let fused = fuse(&bm25, &dhits);
+        let mut sessions: Vec<SessionHit> = fused
             .into_iter()
-            .filter(|h| o.exclude_session.as_deref() != Some(h.parent.as_str()))
-            .map(|h| {
-                let m: Value = serde_json::from_str(&h.meta).unwrap_or(Value::Null);
+            .filter(|(p, _)| o.exclude_session.as_deref() != Some(p.as_str()))
+            .filter_map(|(parent, fscore)| {
+                let bh = bm25.iter().find(|h| h.parent == parent);
+                let dh = dhits.iter().find(|h| h.parent == parent);
+                let meta_s = bh.map(|h| h.meta.clone()).or_else(|| dense.and_then(|(d, _)| d.meta.get(&parent).cloned()))?;
+                let m: Value = serde_json::from_str(&meta_s).unwrap_or(Value::Null);
                 let started = m["started"].as_str().unwrap_or("").to_string();
                 let project = m["project"].as_str().unwrap_or("").to_string();
                 let age_days = chrono::DateTime::parse_from_rfc3339(&started).map(|t| (today - t.with_timezone(&chrono::Utc)).num_hours() as f32 / 24.0).unwrap_or(365.0);
-                let mut score = h.score * (1.0 + 0.3 * (-age_days.max(0.0) / 30.0).exp());
+                let base = if dense.is_some() { fscore } else { bh.map(|h| h.score).unwrap_or(0.0) };
+                let mut score = base * (1.0 + 0.3 * (-age_days.max(0.0) / 30.0).exp());
                 if o.project.as_deref().is_some_and(|p| p == project) {
                     score *= 1.3;
                 }
-                let dg = digests.get(&h.parent).and_then(|p| read_digest(p));
+                let dg = digests.get(&parent).and_then(|p| read_digest(p));
                 if dg.is_some() {
                     score *= 1.15;
                 }
                 let title = dg.as_ref().map(|d| d.meta.title.clone()).unwrap_or_else(|| m["title"].as_str().unwrap_or("").to_string());
-                SessionHit { id: h.parent, title, started, project, digest: dg.is_some(), score, section: h.section, snippet: h.snippet }
+                let (section, snippet) = match (bh, dh) {
+                    (Some(b), _) => (b.section.clone(), b.snippet.clone()),
+                    (None, Some(d)) => ("semantic".into(), trunc(&d.text.replace('\n', " "), 180)),
+                    _ => (String::new(), String::new()),
+                };
+                Some(SessionHit { id: parent, title, started, project, digest: dg.is_some(), score, similarity: dh.map(|d| d.score), section, snippet })
             })
             .collect();
         sessions.sort_by(|a, b| b.score.total_cmp(&a.score));
         sessions.truncate(limit);
 
-        let mut learnings: Vec<LearningHit> = self
-            .ix
-            .search(query, Some("learning"), limit)
-            .unwrap_or_default()
+        // ---- learnings
+        let bm25 = self.ix.search(query, Some("learning"), limit * 2).unwrap_or_default();
+        let dhits = dense.map(|(d, q)| d.learnings.search(q, limit * 2)).unwrap_or_default();
+        let mut learnings: Vec<LearningHit> = fuse(&bm25, &dhits)
             .into_iter()
-            .map(|h| {
-                let m: Value = serde_json::from_str(&h.meta).unwrap_or(Value::Null);
+            .filter_map(|(parent, fscore)| {
+                let bh = bm25.iter().find(|h| h.parent == parent);
+                let dh = dhits.iter().find(|h| h.parent == parent);
+                let meta_s = bh.map(|h| h.meta.clone()).or_else(|| dense.and_then(|(d, _)| d.meta.get(&parent).cloned()))?;
+                let m: Value = serde_json::from_str(&meta_s).unwrap_or(Value::Null);
                 let verified = m["verified_at"].as_str().unwrap_or("").to_string();
                 let stale = chrono::NaiveDate::parse_from_str(&verified, "%Y-%m-%d").map(|d| (today.date_naive() - d).num_days() > 180).unwrap_or(false);
-                let mut score = h.score;
+                let mut score = if dense.is_some() { fscore } else { bh.map(|h| h.score).unwrap_or(0.0) };
                 if o.project.is_some() && m["project"].as_str() == o.project.as_deref() {
                     score *= 1.2;
                 }
-                LearningHit {
-                    id: h.parent,
+                Some(LearningHit {
+                    id: parent,
                     fact: m["fact"].as_str().unwrap_or("").to_string(),
                     subjects: m["subjects"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
                     scope: m["scope"].as_str().unwrap_or("general").to_string(),
                     host: m["host"].as_str().map(String::from),
                     verified_at: verified,
                     score,
+                    similarity: dh.map(|d| d.score),
                     stale,
-                }
+                })
             })
             .collect();
         learnings.sort_by(|a, b| b.score.total_cmp(&a.score));
+        learnings.truncate(limit);
         (sessions, learnings)
     }
 

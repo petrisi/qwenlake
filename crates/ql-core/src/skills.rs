@@ -78,7 +78,7 @@ pub fn loaded_from_log(entries: &[Entry]) -> Vec<Loaded> {
     loaded
 }
 
-pub fn execute(lib: &Library, arguments: &str, loaded: &[Loaded]) -> (ToolOutcome, Option<Effect>) {
+pub fn execute(lib: &Library, arguments: &str, loaded: &[Loaded], qvec: Option<&[f32]>) -> (ToolOutcome, Option<Effect>) {
     let ok = |s: String| ToolOutcome { output: s, is_error: false, diff: None };
     let v: Value = match serde_json::from_str(arguments) {
         Ok(v) => v,
@@ -91,7 +91,10 @@ pub fn execute(lib: &Library, arguments: &str, loaded: &[Loaded]) -> (ToolOutcom
             if q.is_empty() {
                 return (ToolOutcome::error("search needs a `query`".into()), None);
             }
-            let hits = lib.search(q, 5);
+            let hits = match qvec {
+                Some(v) if lib.has_vectors() => lib.search_with(q, ql_skills::Mode::Weighted(crate::embeddings::KEYWORD_WEIGHT), Some(v), None, 5),
+                _ => lib.search(q, 5),
+            };
             if hits.is_empty() {
                 return (ok(format!("No skills match \"{q}\". Try other words, or `list`.")), None);
             }
@@ -174,9 +177,9 @@ mod tests {
     #[test]
     fn search_load_unload_flow() {
         let l = lib();
-        let (o, _) = execute(&l, r#"{"action":"search","query":"write a new skill"}"#, &[]);
+        let (o, _) = execute(&l, r#"{"action":"search","query":"write a new skill"}"#, &[], None);
         assert!(o.output.contains("skill-authoring"), "{}", o.output);
-        let (o, e) = execute(&l, r#"{"action":"load","name":"skill-authoring"}"#, &[]);
+        let (o, e) = execute(&l, r#"{"action":"load","name":"skill-authoring"}"#, &[], None);
         assert!(o.output.starts_with("<skill name=\"skill-authoring\""));
         assert!(matches!(e, Some(Effect::Loaded)));
 
@@ -197,12 +200,12 @@ mod tests {
         let loaded = loaded_from_log(&entries);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].entry_id, "res1");
-        let (o, e) = execute(&l, r#"{"action":"unload","name":"skill-authoring","note":"names must match folders"}"#, &loaded);
+        let (o, e) = execute(&l, r#"{"action":"unload","name":"skill-authoring","note":"names must match folders"}"#, &loaded, None);
         assert!(o.output.contains("tokens freed"));
         assert!(matches!(e, Some(Effect::Unload { .. })));
         entries.push(Entry::ContextEdit { id: new_id(), kind: EditKind::Unload, targets: vec!["res1".into()], replacement: "[unloaded]".into() });
         assert!(loaded_from_log(&entries).is_empty());
-        let (o, _) = execute(&l, r#"{"action":"load","name":"nope"}"#, &[]);
+        let (o, _) = execute(&l, r#"{"action":"load","name":"nope"}"#, &[], None);
         assert!(o.is_error);
     }
 }

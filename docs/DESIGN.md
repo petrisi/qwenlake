@@ -192,8 +192,8 @@ Token Plan keys).
 - Search engine `ql-search`: tantivy BM25 (code-aware tokenizer) + dense vectors (flat int8,
   brute-force scan) + RRF + cross-encoder rerank.
   - **M2a**: BM25 engine, hybrid-ready schema, eval set (~50 queries), session-start hint.
-  - **M2b**: ONNX Runtime (`ort`), embedder **granite-embedding-english-r2** (challenger
-    gte-modernbert-base), reranker **ettin-reranker-68m**. Ships in v1 if eval shows clear gain.
+  - **M2b** [done]: ONNX Runtime (`ort`), embedder **granite-embedding-english-r2** (gte-modernbert
+    evaluated, slower and less accurate), reranker **ettin-reranker-68m** optional (eval: no gain).
   - Reusable retrieval eval harness (`qwenlake eval search`) to measure models over time.
 
 ## 8. UI [partly decided]
@@ -257,5 +257,14 @@ Prototypes:
   the right file on qwen4-max (4→1 exploration steps), qwen3.8-flash (6→3), deepseek-v4.1-flash-1017
   (4→4, extra verification). First hint version (title + pointer only) did not change behaviour;
   inlining digest facts did.
+- **M2b** (done): `ql-embed` (pinned HF revisions + SHA-256 verified downloads, ONNX Runtime via
+  `ort` statically linked, CLS-pooled normalized embeddings, Ettin cross-encoder with its
+  Dense/GELU/LayerNorm/Dense head implemented in Rust, content-hash embedding cache). Measured on
+  i7-10610U: granite 89 ms / 123-token text, ettin-68m 52 ms / pair, gte-modernbert 2× granite.
+  Eval decided defaults: granite dense-led weighted RRF (BM25 weight 0.5); reranker off by default;
+  gte not used. Skills embed all chunks; history embeds session titles, digest goal/outcome/learned
+  and learnings (raw turns stay BM25). Background model load + vector attach at session start;
+  keyword search until ready. Live cross-session test with embeddings: qwen4-max 14→1,
+  deepseek 3→2 exploration steps; first action hits the remembered file.
 - Known gaps: Windows untested (cross-check blocked by aws-lc needing mingw; add Windows CI);
   Shift+Enter needs kitty keyboard protocol (fallbacks: Alt+Enter, Ctrl+J, `\`+Enter).

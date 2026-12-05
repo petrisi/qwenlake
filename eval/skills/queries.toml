@@ -304,3 +304,69 @@ expect = ""
 [[case]]
 query = "give me tips for a job interview"
 expect = ""
+
+# Exact-token queries: commands, flags, error identifiers (where keyword search matters)
+
+[[case]]
+query = "ImagePullBackOff"
+expect = "kubernetes-debugging"
+
+[[case]]
+query = "exportfs -ra did nothing"
+expect = "nfs-debug"
+
+[[case]]
+query = "--no-cache rebuild"
+expect = "docker-compose"
+
+[[case]]
+query = "PRAGMA journal_mode=WAL"
+expect = "sqlite-migrations"
+
+[[case]]
+query = "Current_Pending_Sector 8"
+expect = "smart-disk-health"
+
+[[case]]
+query = "mdadm --fail /dev/sdb1"
+expect = "software-raid-mdadm"
+
+[[case]]
+query = "OnCalendar=daily"
+expect = "scheduled-jobs"
+
+[[case]]
+query = "restic forget --prune"
+expect = "restic-backups"
+
+[[case]]
+query = "Get-WinEvent"
+expect = "windows-services-powershell"
+
+[[case]]
+query = "pg_basebackup"
+expect = "postgres-backup"
+
+[[case]]
+query = "git filter-repo"
+expect = "git-history-rewrite"
+
+[[case]]
+query = "proxy_set_header Upgrade"
+expect = "nginx-reverse-proxy"
+
+[[case]]
+query = "wg-quick up wg0"
+expect = "wireguard-vpn"
+
+[[case]]
+query = "lsof +L1"
+expect = "disk-space-cleanup"
+
+[[case]]
+query = "x86_64-unknown-linux-musl"
+expect = "rust-release-build"
+
+[[case]]
+query = "zpool replace"
+expect = "zfs-pools"

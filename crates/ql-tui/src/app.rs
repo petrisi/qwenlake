@@ -1039,6 +1039,7 @@ mod tests {
             skills: None,
             skill_hint_min_score: None,
             memory: None,
+            embeddings: None,
             metadata: Default::default(),
         };
         let mut core = ql_core::spawn(Arc::new(MockProvider { delay: Duration::from_millis(2) }), cfg);

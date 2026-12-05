@@ -1,0 +1,19 @@
+[package]
+name = "ql-embed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs = "7.0.0"
+hex = "0.4.3"
+ort = "2.0.0-rc.15"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "blocking"] }
+safetensors = "0.8.0"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+
+[dev-dependencies]
+anyhow = "1.0.105"
+dirs = "7.0.0"

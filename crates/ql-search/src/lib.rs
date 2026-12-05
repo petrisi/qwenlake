@@ -2,6 +2,7 @@
 //! Stage 1 (M2a): BM25 via tantivy with a code-aware, stemmed tokenizer.
 //! Dense vectors and reranking plug in at `search` (M2b) without changing callers.
 
+pub mod hybrid;
 pub mod tokenizer;
 
 use std::collections::HashMap;
