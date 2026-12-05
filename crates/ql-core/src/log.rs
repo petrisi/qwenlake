@@ -33,7 +33,14 @@ pub enum Entry {
         #[serde(default)]
         metadata: BTreeMap<String, serde_json::Value>,
     },
-    User { id: String, text: String, source: UserSource },
+    User {
+        id: String,
+        text: String,
+        source: UserSource,
+        /// Image files attached by the user.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<String>,
+    },
     Assistant {
         id: String,
         model: String,
@@ -162,9 +169,11 @@ pub fn project(entries: &[Entry], system_prompt: &str) -> Vec<Message> {
         }
         let repl = replaced.get(id).copied();
         match e {
-            Entry::User { text, .. } => {
+            Entry::User { text, images, .. } => {
                 flush_pending(&mut out, &mut pending);
-                out.push(Message::user(repl.unwrap_or(text)));
+                let mut m = Message::user(repl.unwrap_or(text));
+                m.images = images.clone();
+                out.push(m);
             }
             Entry::Assistant { reasoning, text, tool_calls, .. } => {
                 flush_pending(&mut out, &mut pending);
@@ -225,10 +234,10 @@ mod tests {
     #[test]
     fn missing_tool_results_become_cancelled() {
         let entries = vec![
-            Entry::User { id: "u1".into(), text: "hi".into(), source: UserSource::Typed },
+            Entry::User { id: "u1".into(), text: "hi".into(), source: UserSource::Typed, images: vec![] },
             asst("a1", &["c1", "c2"]),
             Entry::ToolResult { id: "t1".into(), call_id: "c1".into(), name: "shell".into(), output: "ok".into(), is_error: false, diff: None , images: vec![]},
-            Entry::User { id: "u2".into(), text: "next".into(), source: UserSource::Queued },
+            Entry::User { id: "u2".into(), text: "next".into(), source: UserSource::Queued, images: vec![] },
         ];
         let m = project(&entries, "sys");
         let roles: Vec<Role> = m.iter().map(|m| m.role).collect();
@@ -240,7 +249,7 @@ mod tests {
     #[test]
     fn context_edit_replaces_tool_output() {
         let entries = vec![
-            Entry::User { id: "u1".into(), text: "load skill".into(), source: UserSource::Typed },
+            Entry::User { id: "u1".into(), text: "load skill".into(), source: UserSource::Typed, images: vec![] },
             asst("a1", &["c1"]),
             Entry::ToolResult { id: "t1".into(), call_id: "c1".into(), name: "skill".into(), output: "HUGE SKILL".into(), is_error: false, diff: None , images: vec![]},
             Entry::ContextEdit { id: "e1".into(), kind: EditKind::Unload, targets: vec!["t1".into()], replacement: "[skill unloaded]".into() },
@@ -251,7 +260,7 @@ mod tests {
 
     #[test]
     fn entries_roundtrip_json() {
-        let e = Entry::User { id: "u".into(), text: "x".into(), source: UserSource::Queued };
+        let e = Entry::User { id: "u".into(), text: "x".into(), source: UserSource::Queued, images: vec![] };
         let s = serde_json::to_string(&e).unwrap();
         assert!(s.contains("\"type\":\"user\""));
         assert_eq!(serde_json::from_str::<Entry>(&s).unwrap(), e);

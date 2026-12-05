@@ -25,7 +25,7 @@ const ERR: Color = Color::Rgb(224, 108, 117);
 const WARN: Color = Color::Rgb(209, 154, 102);
 
 enum Item {
-    User { text: String, queued: bool },
+    User { text: String, queued: bool, images: Vec<String> },
     Reasoning(String),
     Assistant(String),
     Tool(String),
@@ -128,6 +128,8 @@ pub struct App {
     /// Ask the UI loop to re-read the quota (e.g. after a quota error).
     pub quota_refresh: bool,
     jobs: std::collections::BTreeMap<u32, ql_core::jobs::JobInfo>,
+    /// Images to send with the next message.
+    attachments: Vec<String>,
     /// Side pane shows background jobs instead of a tool call.
     side_jobs: bool,
     /// Text of the current assistant message and the last finished answer of this turn.
@@ -190,6 +192,7 @@ impl App {
             quota: String::new(),
             quota_refresh: false,
             jobs: Default::default(),
+            attachments: vec![],
             side_jobs: false,
             cur_msg: String::new(),
             last_answer: String::new(),
@@ -270,11 +273,11 @@ impl App {
                 }
                 self.state = s;
             }
-            Event::UserMessage { text, source: UserSource::Job } => {
+            Event::UserMessage { text, source: UserSource::Job, .. } => {
                 self.items.push(Item::Notice(format!("⚙ {}", text.lines().next().unwrap_or(""))));
             }
-            Event::UserMessage { text, source } => {
-                self.items.push(Item::User { text, queued: source == UserSource::Queued });
+            Event::UserMessage { text, source, images } => {
+                self.items.push(Item::User { text, queued: source == UserSource::Queued, images });
                 self.conv_scroll = 0;
             }
             Event::ReasoningDelta(d) => match self.items.last_mut() {
@@ -425,9 +428,9 @@ impl App {
                 Entry::User { text, source, .. } if source == UserSource::Shell => self.add_user_shell_from_log(&text),
                 Entry::User { source: UserSource::Hint, .. } => {}
                 Entry::User { text, source: UserSource::Job, .. } => self.items.push(Item::Notice(format!("⚙ {}", text.lines().next().unwrap_or("")))),
-                Entry::User { text, source, .. } => {
+                Entry::User { text, source, images, .. } => {
                     n += 1;
-                    self.items.push(Item::User { text, queued: source == UserSource::Queued });
+                    self.items.push(Item::User { text, queued: source == UserSource::Queued, images });
                 }
                 Entry::ContextEdit { id, kind: ql_core::log::EditKind::Compact, replacement, .. } => {
                     self.add_compaction(format!("compact-{id}"), replacement, 0, 0);
@@ -471,7 +474,17 @@ impl App {
     pub fn on_term(&mut self, ev: TermEvent) {
         match ev {
             TermEvent::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
-            TermEvent::Paste(s) => self.editor.insert_str(&s),
+            TermEvent::Paste(s) => {
+                // A dragged-in or pasted image path becomes an attachment instead of text.
+                let found = image_paths(&s);
+                if !found.is_empty() && found.len() == s.split_whitespace().count() {
+                    for p in found {
+                        self.attach(p);
+                    }
+                } else {
+                    self.editor.insert_str(&s)
+                }
+            }
             TermEvent::Mouse(m) => {
                 let p = Position::new(m.column, m.row);
                 let in_side = self.rects.side.is_some_and(|r| r.contains(p));
@@ -573,6 +586,7 @@ impl App {
                     self.side_user_closed = false;
                 }
             }
+            KeyCode::Char('v') if alt => self.paste_clipboard_image(),
             KeyCode::F(4) => self.voice_action = Some(crate::voice::Action::ToggleDictation),
             KeyCode::F(6) => self.voice_action = Some(crate::voice::Action::ToggleRealtime),
             KeyCode::Esc => {
@@ -695,8 +709,45 @@ impl App {
             return;
         }
         let t = self.editor.take();
-        self.send(Command::Submit(t));
+        // `@path` (or a bare path) to an existing image in the message attaches it.
+        for p in image_paths(&t) {
+            if !self.attachments.contains(&p) {
+                self.attachments.push(p);
+            }
+        }
+        if self.attachments.is_empty() {
+            self.send(Command::Submit(t));
+        } else {
+            let images = std::mem::take(&mut self.attachments);
+            self.send(Command::SubmitWithImages(t, images));
+        }
         self.conv_scroll = 0;
+    }
+
+    pub fn attach(&mut self, path: String) {
+        if !self.attachments.contains(&path) {
+            self.items.push(Item::Notice(format!("📎 attached {path}")));
+            self.attachments.push(path);
+        }
+    }
+
+    /// Alt+V / `/paste`: save an image from the clipboard into the session folder and attach it.
+    fn paste_clipboard_image(&mut self) {
+        let img = arboard::Clipboard::new().and_then(|mut c| c.get_image());
+        match img {
+            Ok(img) => {
+                let dir = dirs::data_local_dir().unwrap_or_else(|| ".".into()).join("qwenlake").join("artifacts").join(if self.session.is_empty() { "cli" } else { &self.session });
+                let path = dir.join(format!("paste-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+                let saved = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| {
+                    image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned()).ok_or("bad clipboard image".to_string())?.save(&path).map_err(|e| e.to_string())
+                });
+                match saved {
+                    Ok(()) => self.attach(path.display().to_string()),
+                    Err(e) => self.items.push(Item::Error(format!("clipboard image: {e}"))),
+                }
+            }
+            Err(_) => self.items.push(Item::Notice("no image on the clipboard (copy a screenshot first, or attach a file with @path)".into())),
+        }
     }
 
     fn slash(&mut self, cmd: &str) {
@@ -722,6 +773,11 @@ impl App {
                     }
                 }
             },
+            "paste" => self.paste_clipboard_image(),
+            "detach" => {
+                self.attachments.clear();
+                self.items.push(Item::Notice("attachments removed".into()));
+            }
             "voice" => self.voice_action = Some(crate::voice::Action::ToggleRealtime),
             "speak" => self.voice_action = Some(crate::voice::Action::ToggleSpeak),
             "dictate" => self.voice_action = Some(crate::voice::Action::ToggleDictation),
@@ -735,7 +791,8 @@ impl App {
                  Shift+←/→ switch tool in side pane · click a tool line to inspect it · Ctrl+R toggle reasoning · \
                  Alt+↑/↓ browse tool calls (Esc stops browsing) · Ctrl+O expand/collapse the selected call · \
                  Ctrl+C clear/cancel/quit (twice). Input: !cmd runs a shell command in the project directory; its output \
-                 is added to the agent's context. Jobs: F3 view · /jobs · /jobs cancel N. Voice: F4 dictate (press again to stop) · /speak read replies aloud · \
+                 is added to the agent's context. Images: @path in a message, drag a file in, or Alt+V / /paste from the clipboard (/detach clears). \
+                 Jobs: F3 view · /jobs · /jobs cancel N. Voice: F4 dictate (press again to stop) · /speak read replies aloud · \
                  /voice or F6 talk with the agent (realtime). Commands: /model [id] · /compact [focus] · /clear · /quit"
                     .into(),
             )),
@@ -749,7 +806,7 @@ impl App {
         let area = f.area();
         let input_w = area.width.saturating_sub(4) as usize;
         let (ed_lines, cursor) = self.editor.layout(input_w.max(1));
-        let queue_h = if self.queue.is_empty() { 0 } else { 1 };
+        let queue_h = if self.queue.is_empty() && self.attachments.is_empty() { 0 } else { 1 };
         let approval_h: u16 = if self.approvals.is_empty() { 0 } else { 6 };
         let input_h = (ed_lines.len().clamp(1, 8) + 2) as u16;
 
@@ -799,7 +856,7 @@ impl App {
 
         for item in &self.items {
             match item {
-                Item::User { text, queued } => {
+                Item::User { text, queued, images } => {
                     push(&mut lines, &mut owner, Line::raw(""), None);
                     let (mark, st) = if *queued {
                         ("⏵ ", Style::default().fg(WARN).add_modifier(Modifier::BOLD))
@@ -809,6 +866,15 @@ impl App {
                     for (i, l) in wrap(text, w.saturating_sub(2)).into_iter().enumerate() {
                         let prefix = if i == 0 { mark } else { "  " };
                         push(&mut lines, &mut owner, Line::from(vec![Span::styled(prefix, st), Span::styled(l, Style::default().add_modifier(Modifier::BOLD))]), None);
+                    }
+                    for img in images.iter().take(3) {
+                        push(&mut lines, &mut owner, Line::styled(format!("  📎 {img}"), Style::default().fg(DIM)), None);
+                        if self.picker.is_some() {
+                            slots.push((lines.len(), img.clone()));
+                            for _ in 0..IMG_ROWS {
+                                push(&mut lines, &mut owner, Line::raw(""), None);
+                            }
+                        }
                     }
                 }
                 Item::Reasoning(r) => {
@@ -1144,6 +1210,17 @@ impl App {
     }
 
     fn draw_queue(&self, f: &mut Frame, area: Rect) {
+        if !self.attachments.is_empty() && self.queue.is_empty() {
+            let mut spans = vec![Span::styled(" attachments: ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))];
+            for a in &self.attachments {
+                let name = a.rsplit(['/', '\\']).next().unwrap_or(a);
+                spans.push(Span::styled(format!(" 📎 {name} "), Style::default().fg(Color::Black).bg(ACCENT)));
+                spans.push(Span::raw(" "));
+            }
+            spans.push(Span::styled(" sent with your next message · /detach to remove", Style::default().fg(DIM)));
+            f.render_widget(Paragraph::new(Line::from(spans)), area);
+            return;
+        }
         let mut spans = vec![Span::styled(
             if self.queue_paused { " ⏸ queued (paused — Enter to send): " } else { " ⏳ queued: " },
             Style::default().fg(WARN).add_modifier(Modifier::BOLD),
@@ -1263,6 +1340,26 @@ fn skill_result_summary(out: &str) -> String {
     } else {
         out.lines().next().unwrap_or("").to_string()
     }
+}
+
+/// Existing image files referenced in text: `@path`, bare or quoted paths, `file://` URIs.
+fn image_paths(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    for raw in text.split_whitespace() {
+        let t = raw.trim_matches(['\'', '"', ',', ';', ')', '(']);
+        let t = t.strip_prefix('@').unwrap_or(t);
+        let t = t.strip_prefix("file://").unwrap_or(t);
+        let t = t.replace("%20", " ");
+        let lower = t.to_ascii_lowercase();
+        if [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"].iter().any(|e| lower.ends_with(e)) {
+            let p = if t.starts_with("~/") { dirs::home_dir().map(|h| h.join(&t[2..]).display().to_string()).unwrap_or(t.clone()) } else { t.clone() };
+            let abs = std::fs::canonicalize(&p).ok().filter(|p| p.is_file());
+            if let Some(a) = abs {
+                out.push(a.display().to_string());
+            }
+        }
+    }
+    out
 }
 
 fn summarize_args(args: &str) -> String {
@@ -1391,7 +1488,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
         let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
-        app.on_core(Event::UserMessage { text: "rename the greeting".into(), source: UserSource::Typed });
+        app.on_core(Event::UserMessage { text: "rename the greeting".into(), source: UserSource::Typed, images: vec![] });
         app.on_core(Event::ToolStarted { call_id: "c1".into(), name: "edit".into(), arguments: r#"{"path":"src/hello.rs"}"#.into() });
         let (diff, _) = ql_core::fileops::unified_diff("src/hello.rs", "fn main() {\n    println!(\"hello world\");\n}\n", "fn main() {\n    println!(\"hello qwenlake\");\n}\n");
         app.on_core(Event::ToolFinished { call_id: "c1".into(), is_error: false, output: "Edited src/hello.rs: 1 replacement (+1 −1)".into(), diff: Some(diff) });
@@ -1489,7 +1586,7 @@ mod tests {
     fn voice_plumbing_turn_answer_keys_and_dictation() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
-        app.on_core(Event::UserMessage { text: "check disk".into(), source: UserSource::Typed });
+        app.on_core(Event::UserMessage { text: "check disk".into(), source: UserSource::Typed, images: vec![] });
         app.on_core(Event::State(AgentState::Responding));
         app.on_core(Event::TextDelta("Running df.".into()));
         app.on_core(Event::AssistantDone { interrupted: false });
@@ -1558,5 +1655,34 @@ mod tests {
         let sc = screen(&term);
         assert!(sc.contains("background jobs") && sc.contains("#1 running") && sc.contains("#2 done"), "{sc}");
         assert!(sc.contains("⚙ 1 job"), "status bar shows running jobs");
+    }
+
+    #[test]
+    fn attachments_from_at_path_and_paste() {
+        let img = std::env::temp_dir().join(format!("ql-attach-{}.png", std::process::id()));
+        image::RgbImage::from_pixel(8, 8, image::Rgb([0, 200, 0])).save(&img).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
+        // dragged-in path (quoted) becomes an attachment, not text
+        app.on_term(TermEvent::Paste(format!("'{}' ", img.display())));
+        assert!(app.editor.is_empty());
+        type_str(&mut app, "what is in this picture?");
+        app.on_term(key(KeyCode::Enter));
+        match rx.try_recv().unwrap() {
+            Command::SubmitWithImages(t, imgs) => {
+                assert_eq!(t, "what is in this picture?");
+                assert_eq!(imgs, vec![std::fs::canonicalize(&img).unwrap().display().to_string()]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // @path inside a message
+        type_str(&mut app, &format!("compare with @{}", img.display()));
+        app.on_term(key(KeyCode::Enter));
+        assert!(matches!(rx.try_recv().unwrap(), Command::SubmitWithImages(_, i) if i.len() == 1));
+        // plain text with a non-existent path stays text
+        type_str(&mut app, "see @/nonexistent/x.png");
+        app.on_term(key(KeyCode::Enter));
+        assert!(matches!(rx.try_recv().unwrap(), Command::Submit(_)));
+        let _ = std::fs::remove_file(img);
     }
 }

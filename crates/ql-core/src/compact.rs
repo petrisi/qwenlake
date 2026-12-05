@@ -217,7 +217,7 @@ mod tests {
     use ql_provider::{Role, ToolCall};
 
     fn user(t: &str) -> Entry {
-        Entry::User { id: new_id(), text: t.into(), source: UserSource::Typed }
+        Entry::User { id: new_id(), text: t.into(), source: UserSource::Typed, images: vec![] }
     }
     fn call(text: &str, args: &str) -> (Entry, Entry) {
         let cid = new_id();

@@ -185,7 +185,7 @@ mod tests {
 
         let cid = new_id();
         let mut entries = vec![
-            Entry::User { id: new_id(), text: "x".into(), source: UserSource::Typed },
+            Entry::User { id: new_id(), text: "x".into(), source: UserSource::Typed, images: vec![] },
             Entry::Assistant {
                 id: new_id(),
                 model: "m".into(),

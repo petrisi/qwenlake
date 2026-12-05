@@ -6,8 +6,10 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 chrono = "0.4.45"
 crossterm = { version = "0.29.0", features = ["event-stream"] }
+dirs = "7.0.0"
 futures = "0.3.34"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }

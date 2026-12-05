@@ -26,6 +26,8 @@ use tools::ShellKind;
 #[derive(Debug, Clone)]
 pub enum Command {
     Submit(String),
+    /// A user message with attached image files.
+    SubmitWithImages(String, Vec<String>),
     Cancel,
     /// Remove a queued message by index.
     RemoveQueued(usize),
@@ -67,7 +69,7 @@ pub enum Event {
     /// Entries of a resumed session, for rebuilding the transcript.
     History(Vec<Entry>),
     State(AgentState),
-    UserMessage { text: String, source: UserSource },
+    UserMessage { text: String, source: UserSource, images: Vec<String> },
     ReasoningDelta(String),
     TextDelta(String),
     AssistantDone { interrupted: bool },
@@ -172,7 +174,8 @@ struct Agent {
     provider: Arc<dyn Provider>,
     cfg: CoreConfig,
     log: SessionLog,
-    queue: VecDeque<String>,
+    /// Queued user messages with their image attachments.
+    queue: VecDeque<(String, Vec<String>)>,
     queue_paused: bool,
     total: Usage,
     cmd_rx: mpsc::UnboundedReceiver<Command>,
@@ -302,7 +305,8 @@ impl Agent {
     }
 
     fn emit_queue(&self) {
-        self.emit(Event::QueueChanged { items: self.queue.iter().cloned().collect(), paused: self.queue_paused });
+        let items = self.queue.iter().map(|(t, im)| if im.is_empty() { t.clone() } else { format!("{t} 📎{}", im.len()) }).collect();
+        self.emit(Event::QueueChanged { items, paused: self.queue_paused });
     }
 
     async fn run(&mut self) {
@@ -598,6 +602,7 @@ impl Agent {
                  rediscovery: go straight to the files and facts it names, and verify only what you change.\n{body}"
             ),
             source: UserSource::Hint,
+            images: vec![],
         });
         self.emit(Event::HistoryHint { sessions: s.len(), learnings: l.len() });
     }
@@ -608,7 +613,14 @@ impl Agent {
         match cmd {
             Command::Submit(text) => {
                 if !text.trim().is_empty() {
-                    self.queue.push_back(text);
+                    self.queue.push_back((text, vec![]));
+                }
+                self.queue_paused = false;
+                self.emit_queue();
+            }
+            Command::SubmitWithImages(text, images) => {
+                if !text.trim().is_empty() || !images.is_empty() {
+                    self.queue.push_back((text, images));
                 }
                 self.queue_paused = false;
                 self.emit_queue();
@@ -622,7 +634,7 @@ impl Agent {
                 self.emit_queue();
             }
             Command::PopQueued => {
-                if let Some(t) = self.queue.pop_back() {
+                if let Some((t, _)) = self.queue.pop_back() {
                     self.emit(Event::QueuePopped(t));
                     self.emit_queue();
                 }
@@ -652,7 +664,7 @@ impl Agent {
                 if self.busy {
                     self.pending_context.push(text);
                 } else {
-                    self.record(Entry::User { id: new_id(), text, source: UserSource::Shell });
+                    self.record(Entry::User { id: new_id(), text, source: UserSource::Shell, images: vec![] });
                     self.emit_context();
                 }
             }
@@ -668,18 +680,18 @@ impl Agent {
     /// Step boundary: move queued messages into the log. Returns true if anything was added.
     fn drain_queue(&mut self, source: UserSource) -> bool {
         for text in std::mem::take(&mut self.pending_context) {
-            self.record(Entry::User { id: new_id(), text, source: UserSource::Shell });
+            self.record(Entry::User { id: new_id(), text, source: UserSource::Shell, images: vec![] });
         }
         for text in std::mem::take(&mut self.job_queue) {
-            self.emit(Event::UserMessage { text: text.clone(), source: UserSource::Job });
-            self.record(Entry::User { id: new_id(), text, source: UserSource::Job });
+            self.emit(Event::UserMessage { text: text.clone(), source: UserSource::Job, images: vec![] });
+            self.record(Entry::User { id: new_id(), text, source: UserSource::Job, images: vec![] });
         }
         if self.queue.is_empty() {
             return false;
         }
-        while let Some(text) = self.queue.pop_front() {
-            self.emit(Event::UserMessage { text: text.clone(), source: source.clone() });
-            self.record(Entry::User { id: new_id(), text, source: source.clone() });
+        while let Some((text, images)) = self.queue.pop_front() {
+            self.emit(Event::UserMessage { text: text.clone(), source: source.clone(), images: images.clone() });
+            self.record(Entry::User { id: new_id(), text, source: source.clone(), images });
         }
         self.emit_queue();
         true
@@ -687,7 +699,7 @@ impl Agent {
 
     async fn run_turn(&mut self) {
         // The first queued message starts the turn; any others that piled up go with it.
-        let texts: Vec<String> = self.queue.iter().cloned().collect();
+        let texts: Vec<String> = self.queue.iter().map(|(t, _)| t.clone()).collect();
         self.drain_queue(UserSource::Typed);
         self.history_hints(&texts.join("\n"));
         self.skill_hints(&texts.join("\n"));
@@ -701,6 +713,7 @@ impl Agent {
                         id: new_id(),
                         text: format!("[qwenlake] Step budget reached ({max} model calls). Stop using tools and write your final report now."),
                         source: UserSource::Hint,
+                        images: vec![],
                     });
                 } else if steps > max + 3 {
                     self.emit(Event::Error(format!("step budget exceeded ({max})")));
@@ -1176,6 +1189,7 @@ impl Agent {
             id: new_id(),
             text: format!("[qwenlake hint, not from the user] Skills that may help with this request (load with the skill tool if useful):\n{}", lines.join("\n")),
             source: UserSource::Hint,
+            images: vec![],
         });
         self.emit(Event::SkillHint(names));
     }
@@ -1561,7 +1575,7 @@ mod tests {
         }
         h.commands.send(Command::Submit("also this".into())).unwrap();
         let evs = collect_until_idle(&mut h, 0).await;
-        let queued = evs.iter().any(|e| matches!(e, Event::UserMessage { source: UserSource::Queued, text } if text == "also this"));
+        let queued = evs.iter().any(|e| matches!(e, Event::UserMessage { source: UserSource::Queued, text, .. } if text == "also this"));
         assert!(queued, "queued message should be injected at the step boundary");
     }
 
@@ -1773,7 +1787,7 @@ mod tests {
         let mut got_reply = false;
         while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(15), h.events.recv()).await {
             match e {
-                Event::UserMessage { text, source: UserSource::Job } => {
+                Event::UserMessage { text, source: UserSource::Job, .. } => {
                     assert!(text.contains("finished successfully") && text.contains("built"));
                     got_msg = true;
                 }

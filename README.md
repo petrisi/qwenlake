@@ -66,6 +66,7 @@ Session logs (JSONL) go to `~/.local/share/qwenlake/sessions/` (`--no-save` to d
 | Ctrl+R | show / hide reasoning |
 | Ctrl+C | clear input → cancel → quit (press twice) |
 | F3 | background jobs view |
+| Alt+V / `/paste` | attach an image from the clipboard; `@path` in a message attaches a file |
 | F4 | dictate (press again to stop) |
 | F6 / `/voice` | realtime voice mode |
 | `/speak` | read replies aloud |
@@ -134,6 +135,10 @@ immediately into a per-session artifacts folder (`~/.local/share/qwenlake/artifa
 the CLI prints `[artifact] <path>`. The agent uses them through built-in skills (`image-generation`,
 `video-generation`, `speech-audio`). Media model defaults are registry roles `image`, `video`, `tts`,
 `asr`.
+
+Attaching images to your message: write `@path/to/image.png`, drag an image file into the terminal,
+or press Alt+V (`/paste`) to attach an image from the clipboard (saved into the session folder).
+Attachments appear as 📎 chips above the input and inline in the conversation; `/detach` clears them.
 
 Vision: `read` on an image file shows it to the model (downscaled to ≤1280 px, JPEG). Models
 without vision get a note instead. Generated and viewed images are drawn inline in the conversation
