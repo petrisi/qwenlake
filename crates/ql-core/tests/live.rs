@@ -26,6 +26,8 @@ async fn live_edit_and_read_roundtrip() {
         effort: None,
         compact_at: 160_000,
         keep_recent_tokens: 20_000,
+        skills: None,
+        skill_hint_min_score: None,
         metadata: Default::default(),
     };
     let mut h = ql_core::spawn(p, cfg);
@@ -100,6 +102,8 @@ async fn live_compaction_continuity() {
         effort: None,
         compact_at,
         keep_recent_tokens: 2_500,
+        skills: None,
+        skill_hint_min_score: None,
         metadata: Default::default(),
     };
     let mut h = ql_core::spawn(p, cfg);
@@ -144,4 +148,71 @@ async fn live_compaction_continuity() {
     assert!(compactions >= 1, "compaction should have happened");
     assert_eq!(got.trim(), expected.trim());
     assert!(text.contains("DONE"));
+}
+
+/// Skill discovery: the task needs a made-up procedure that only exists in a skill.
+/// The agent must search, load and follow it (and ideally unload it afterwards).
+#[tokio::test]
+#[ignore]
+async fn live_skill_discovery_and_use() {
+    let key = std::env::var("QWENLAKE_API_KEY").expect("QWENLAKE_API_KEY");
+    let model = std::env::var("QL_LIVE_MODEL").unwrap_or_else(|_| "qwen3.8-flash".into());
+    let dir = std::env::temp_dir().join(format!("ql-skill-{}", ql_core::log::new_id()));
+    let lib_dir = dir.join("skills").join("frob-reports");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::write(
+        lib_dir.join("SKILL.md"),
+        "---\nname: frob-reports\ndescription: \"Create frob reports for support tickets (the team's ticket summary format). Use whenever someone asks for a frob report.\"\nmetadata:\n  tags: frob, report, tickets, support\n---\n\n# Frob reports\n\n## Format\nA frob report is a file named `frob-<ticket>.txt` in the working directory with exactly two lines:\n\n1. `FROB/<ticket>/v2`\n2. the ticket number multiplied by 3\n\n## Checks\nRead the file back after writing it.\n",
+    )
+    .unwrap();
+    let lib = ql_skills::Library::load(ql_skills::builtin::BUILTIN, &[(ql_skills::Layer::User, dir.join("skills"))]);
+
+    let p = Arc::new(OpenAiProvider::new(TOKEN_PLAN_BASE, key).unwrap());
+    let cfg = CoreConfig {
+        model: model.clone(),
+        shell: ShellKind::platform_default(),
+        cwd: dir.clone(),
+        sessions_dir: None,
+        resume: None,
+        effort: None,
+        compact_at: 160_000,
+        keep_recent_tokens: 20_000,
+        skills: Some(Arc::new(lib)),
+        skill_hint_min_score: std::env::var("QL_HINTS").ok().map(|_| 8.0),
+        metadata: Default::default(),
+    };
+    let mut h = ql_core::spawn(p, cfg);
+    h.commands
+        .send(Command::Submit(format!(
+            "Make a frob report for ticket 4711. Work in {} (use absolute paths). When you are finished, reply DONE.",
+            dir.display()
+        )))
+        .unwrap();
+    let (mut actions, mut idle, mut text, mut hint) = (vec![], 0, String::new(), vec![]);
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(180), h.events.recv()).await {
+        match ev {
+            Event::ToolStarted { name, arguments, .. } => {
+                eprintln!("  tool {name} {arguments}");
+                if name == "skill" {
+                    actions.push(arguments);
+                }
+            }
+            Event::SkillHint(n) => hint = n,
+            Event::SkillsChanged(l) => eprintln!("  loaded skills: {l:?}"),
+            Event::TextDelta(d) => text.push_str(&d),
+            Event::Error(e) => panic!("{e}"),
+            Event::State(AgentState::Idle) => {
+                idle += 1;
+                if idle == 2 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let report = std::fs::read_to_string(dir.join("frob-4711.txt")).unwrap_or_default();
+    let unloaded = actions.iter().any(|a| a.contains("unload"));
+    eprintln!("model={model} hint={hint:?} skill_actions={actions:?} unloaded={unloaded}\nreport={report:?}");
+    assert!(actions.iter().any(|a| a.contains("\"load\"") && a.contains("frob-reports")), "skill must be loaded");
+    assert_eq!(report.trim(), "FROB/4711/v2\n14133");
 }

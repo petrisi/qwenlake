@@ -1,0 +1,306 @@
+# Skill retrieval eval: realistic, paraphrased queries against eval/skills/library.
+# expect = "" means no skill should be suggested (used to tune the hint threshold).
+
+[[case]]
+query = "my network share says stale file handle"
+expect = "nfs-debug"
+
+[[case]]
+query = "mounting the shared folder from the NAS hangs forever"
+expect = "nfs-debug"
+
+[[case]]
+query = "restart only the web container after changing the code"
+expect = "docker-compose"
+
+[[case]]
+query = "bring up the app stack defined in compose.yaml in the background"
+expect = "docker-compose"
+
+[[case]]
+query = "make my script start automatically at boot and restart if it crashes"
+expect = "systemd-services"
+
+[[case]]
+query = "service failed to start, how do I see why"
+expect = "systemd-services"
+
+[[case]]
+query = "combine my last five commits into one"
+expect = "git-history-rewrite"
+
+[[case]]
+query = "I accidentally committed an API key, remove it from history"
+expect = "git-history-rewrite"
+
+[[case]]
+query = "dump the production postgres database before the migration"
+expect = "postgres-backup"
+
+[[case]]
+query = "restore a pg dump into a new database"
+expect = "postgres-backup"
+
+[[case]]
+query = "put my node app on port 3000 behind a web server with a domain"
+expect = "nginx-reverse-proxy"
+
+[[case]]
+query = "getting 502 bad gateway from the proxy"
+expect = "nginx-reverse-proxy"
+
+[[case]]
+query = "browser says the certificate has expired on my site"
+expect = "tls-certificates"
+
+[[case]]
+query = "set up https for my domain for free"
+expect = "tls-certificates"
+
+[[case]]
+query = "Permission denied (publickey) when connecting to the server"
+expect = "ssh-keys-and-config"
+
+[[case]]
+query = "connect to an internal host through a bastion"
+expect = "ssh-keys-and-config"
+
+[[case]]
+query = "No space left on device"
+expect = "disk-space-cleanup"
+
+[[case]]
+query = "root filesystem is 100% full, what is using it"
+expect = "disk-space-cleanup"
+
+[[case]]
+query = "pool shows DEGRADED, one drive died"
+expect = "zfs-pools"
+
+[[case]]
+query = "take a snapshot of the dataset before upgrading"
+expect = "zfs-pools"
+
+[[case]]
+query = "produce a windows exe from my rust project on linux"
+expect = "rust-release-build"
+
+[[case]]
+query = "make the cargo binary smaller and fully static"
+expect = "rust-release-build"
+
+[[case]]
+query = "ModuleNotFoundError even though I installed the package"
+expect = "python-venv-packaging"
+
+[[case]]
+query = "set up an isolated environment for this python project"
+expect = "python-venv-packaging"
+
+[[case]]
+query = "pod keeps restarting in CrashLoopBackOff"
+expect = "kubernetes-debugging"
+
+[[case]]
+query = "my deployment is stuck pending in the cluster"
+expect = "kubernetes-debugging"
+
+[[case]]
+query = "allow incoming https traffic on the server"
+expect = "firewall-rules"
+
+[[case]]
+query = "nobody outside can reach port 8443, is something blocking it"
+expect = "firewall-rules"
+
+[[case]]
+query = "show me only errors from nginx in the last hour"
+expect = "journal-log-analysis"
+
+[[case]]
+query = "what happened before the machine rebooted unexpectedly"
+expect = "journal-log-analysis"
+
+[[case]]
+query = "run the backup script every night at 3am"
+expect = "scheduled-jobs"
+
+[[case]]
+query = "my crontab entry never runs"
+expect = "scheduled-jobs"
+
+[[case]]
+query = "restart IIS on the windows server"
+expect = "windows-services-powershell"
+
+[[case]]
+query = "find recent errors in the windows system event log"
+expect = "windows-services-powershell"
+
+[[case]]
+query = "website resolves to the wrong address"
+expect = "network-diagnostics"
+
+[[case]]
+query = "intermittent packet loss to the office router"
+expect = "network-diagnostics"
+
+[[case]]
+query = "encrypted off-site backups of my home directory to the NAS"
+expect = "restic-backups"
+
+[[case]]
+query = "keep 7 daily and 4 weekly backup snapshots and prune the rest"
+expect = "restic-backups"
+
+[[case]]
+query = "run tests on windows and ubuntu for every pull request"
+expect = "github-actions-ci"
+
+[[case]]
+query = "the CI job fails only on the build server, how do I see the log"
+expect = "github-actions-ci"
+
+[[case]]
+query = "draw a picture of a lighthouse at dusk"
+expect = "image-generation"
+
+[[case]]
+query = "create an illustration for the blog post header"
+expect = "image-generation"
+
+[[case]]
+query = "read this text out loud"
+expect = "text-to-speech"
+
+[[case]]
+query = "make an mp3 narration of my notes"
+expect = "text-to-speech"
+
+[[case]]
+query = "the server is slow and the CPU is pegged, find the hot code path"
+expect = "linux-performance-profiling"
+
+[[case]]
+query = "make a flame graph of the process"
+expect = "linux-performance-profiling"
+
+[[case]]
+query = "the service uses more and more RAM until it gets killed"
+expect = "memory-leak-investigation"
+
+[[case]]
+query = "process killed by OOM killer"
+expect = "memory-leak-investigation"
+
+[[case]]
+query = "add a new admin user who can use sudo"
+expect = "user-account-management"
+
+[[case]]
+query = "lock the account of an employee who left"
+expect = "user-account-management"
+
+[[case]]
+query = "upgrade all packages on the ubuntu box"
+expect = "package-updates"
+
+[[case]]
+query = "dpkg was interrupted and apt is broken"
+expect = "package-updates"
+
+[[case]]
+query = "one disk in my md array failed"
+expect = "software-raid-mdadm"
+
+[[case]]
+query = "rebuild the mirror after replacing the drive in /dev/md0"
+expect = "software-raid-mdadm"
+
+[[case]]
+query = "is my hard drive about to die"
+expect = "smart-disk-health"
+
+[[case]]
+query = "check reallocated sectors on the ssd"
+expect = "smart-disk-health"
+
+[[case]]
+query = "connect my laptop to the home network through a tunnel"
+expect = "wireguard-vpn"
+
+[[case]]
+query = "vpn peer shows no handshake"
+expect = "wireguard-vpn"
+
+[[case]]
+query = "database is locked error from my app"
+expect = "sqlite-migrations"
+
+[[case]]
+query = "version the schema changes of the embedded database"
+expect = "sqlite-migrations"
+
+[[case]]
+query = "extract the name field from every object in this json file"
+expect = "text-processing-cli"
+
+[[case]]
+query = "replace a string in all config files at once"
+expect = "text-processing-cli"
+
+[[case]]
+query = "send a POST with a bearer token to the REST endpoint"
+expect = "http-api-testing"
+
+[[case]]
+query = "the API returns 429, what does that mean"
+expect = "http-api-testing"
+
+[[case]]
+query = "what is the capital of Australia"
+expect = ""
+
+[[case]]
+query = "write a haiku about autumn leaves"
+expect = ""
+
+[[case]]
+query = "explain quantum entanglement simply"
+expect = ""
+
+[[case]]
+query = "translate this sentence to Finnish"
+expect = ""
+
+[[case]]
+query = "recommend a good science fiction novel"
+expect = ""
+
+[[case]]
+query = "how tall is mount everest"
+expect = ""
+
+[[case]]
+query = "tell me a joke"
+expect = ""
+
+[[case]]
+query = "convert 5 miles to kilometers"
+expect = ""
+
+[[case]]
+query = "summarize the plot of hamlet"
+expect = ""
+
+[[case]]
+query = "what should I cook for dinner tonight"
+expect = ""
+
+[[case]]
+query = "who won the world cup in 2018"
+expect = ""
+
+[[case]]
+query = "give me tips for a job interview"
+expect = ""

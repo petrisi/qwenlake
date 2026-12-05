@@ -127,7 +127,11 @@ pub fn transcript(entries: &[Entry], split: usize) -> String {
         }
         match e {
             Entry::User { text, source, .. } => {
-                let who = if *source == UserSource::Shell { "user ran shell" } else { "user" };
+                let who = match source {
+                    UserSource::Shell => "user ran shell",
+                    UserSource::Hint => "harness hint",
+                    _ => "user",
+                };
                 out.push_str(&format!("[{who}]\n{}\n\n", truncate_middle(text, 8000)));
             }
             Entry::Assistant { reasoning, text, tool_calls, .. } => {
@@ -159,6 +163,7 @@ pub fn user_messages(entries: &[Entry], split: usize, budget: usize) -> String {
     let msgs: Vec<(String, &UserSource)> = entries[..split]
         .iter()
         .filter_map(|e| match e {
+            Entry::User { source: UserSource::Hint, .. } => None,
             Entry::User { text, source, .. } => Some((text.clone(), source)),
             _ => None,
         })

@@ -1,0 +1,208 @@
+//! The `skill` tool: search / load / unload / list over the skill library.
+//! Loaded-skill state is derived from the session log, so it survives resume and compaction.
+
+use crate::log::{EditKind, Entry};
+use crate::tools::ToolOutcome;
+use ql_provider::ToolDef;
+use ql_skills::Library;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+pub fn definition(lib: &Library) -> ToolDef {
+    ToolDef {
+        name: "skill".into(),
+        description: format!(
+            "Access the skill library ({} skills): reusable instructions for procedures, tools and domains. \
+             Before a specialized task, `search` with a short description of the need; `load` the best match and follow it; \
+             `unload` it when that part of the work is done to free context (pass a one-line `note` of anything worth \
+             remembering). `list` shows all skills. Paths inside a skill are relative to its dir; read bundled files with \
+             `read` and run scripts with `shell`.",
+            lib.skills.len()
+        ),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["search", "load", "unload", "list"]},
+                "query": {"type": "string", "description": "search: what you need, in plain words"},
+                "name": {"type": "string", "description": "load/unload: skill name"},
+                "note": {"type": "string", "description": "unload: optional one-line takeaway to keep in context"}
+            },
+            "required": ["action"]
+        }),
+    }
+}
+
+pub enum Effect {
+    Loaded,
+    Unload { name: String, note: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Loaded {
+    pub name: String,
+    /// Id of the ToolResult entry holding the skill text.
+    pub entry_id: String,
+    pub tokens: usize,
+}
+
+/// Skills currently loaded in the context, oldest first.
+pub fn loaded_from_log(entries: &[Entry]) -> Vec<Loaded> {
+    let mut call_names: HashMap<&str, String> = HashMap::new();
+    let mut loaded: Vec<Loaded> = vec![];
+    for e in entries {
+        match e {
+            Entry::Assistant { tool_calls, .. } => {
+                for c in tool_calls.iter().filter(|c| c.name == "skill") {
+                    let v: Value = serde_json::from_str(&c.arguments).unwrap_or(Value::Null);
+                    if v["action"] == "load" {
+                        if let Some(n) = v["name"].as_str() {
+                            call_names.insert(c.id.as_str(), n.to_string());
+                        }
+                    }
+                }
+            }
+            Entry::ToolResult { id, call_id, output, is_error: false, .. } => {
+                if let Some(name) = call_names.get(call_id.as_str()) {
+                    if output.starts_with("<skill ") {
+                        loaded.retain(|l| &l.name != name);
+                        loaded.push(Loaded { name: name.clone(), entry_id: id.clone(), tokens: (output.len() as f64 / 3.5) as usize });
+                    }
+                }
+            }
+            Entry::ContextEdit { kind: EditKind::Unload | EditKind::Compact, targets, .. } => {
+                loaded.retain(|l| !targets.contains(&l.entry_id));
+            }
+            _ => {}
+        }
+    }
+    loaded
+}
+
+pub fn execute(lib: &Library, arguments: &str, loaded: &[Loaded]) -> (ToolOutcome, Option<Effect>) {
+    let ok = |s: String| ToolOutcome { output: s, is_error: false, diff: None };
+    let v: Value = match serde_json::from_str(arguments) {
+        Ok(v) => v,
+        Err(e) => return (ToolOutcome::error(format!("invalid JSON arguments: {e}")), None),
+    };
+    let is_loaded = |n: &str| loaded.iter().any(|l| l.name == n);
+    match v["action"].as_str().unwrap_or("") {
+        "search" => {
+            let q = v["query"].as_str().unwrap_or("").trim();
+            if q.is_empty() {
+                return (ToolOutcome::error("search needs a `query`".into()), None);
+            }
+            let hits = lib.search(q, 5);
+            if hits.is_empty() {
+                return (ok(format!("No skills match \"{q}\". Try other words, or `list`.")), None);
+            }
+            let mut out = format!("Skills matching \"{q}\" (best first):\n");
+            for (h, s) in hits {
+                let mark = if is_loaded(&s.name) { " [loaded]" } else { "" };
+                out.push_str(&format!("\n- {}{mark} ({}, ~{} tokens): {}\n", s.name, s.layer.label(), s.tokens(), s.description));
+                if !h.snippet.trim().is_empty() {
+                    let sec = if h.section.is_empty() { String::new() } else { format!("§ {} — ", h.section) };
+                    out.push_str(&format!("  match: {sec}{}\n", h.snippet.trim()));
+                }
+            }
+            (ok(out), None)
+        }
+        "list" => {
+            let mut out = format!("{} skills:\n", lib.skills.len());
+            for s in lib.skills.iter().take(200) {
+                let d: String = s.description.chars().take(110).collect();
+                let mark = if is_loaded(&s.name) { " [loaded]" } else { "" };
+                out.push_str(&format!("- {}{mark}: {d}\n", s.name));
+            }
+            if lib.skills.len() > 200 {
+                out.push_str("… (use search for the rest)\n");
+            }
+            (ok(out), None)
+        }
+        "load" => {
+            let name = v["name"].as_str().unwrap_or("");
+            match lib.get(name) {
+                None => {
+                    let near: Vec<String> = lib.search(name, 3).into_iter().map(|(_, s)| s.name.clone()).collect();
+                    (ToolOutcome::error(format!("No skill named \"{name}\". Similar: {}", if near.is_empty() { "none".into() } else { near.join(", ") })), None)
+                }
+                Some(_) if is_loaded(name) => (ok(format!("Skill \"{name}\" is already loaded; its instructions are earlier in the context.")), None),
+                Some(s) => (ok(s.render_for_model()), Some(Effect::Loaded)),
+            }
+        }
+        "unload" => {
+            let name = v["name"].as_str().unwrap_or("");
+            if !is_loaded(name) {
+                let names: Vec<&str> = loaded.iter().map(|l| l.name.as_str()).collect();
+                return (ToolOutcome::error(format!("\"{name}\" is not loaded. Loaded: {}", if names.is_empty() { "none".into() } else { names.join(", ") })), None);
+            }
+            let note = v["note"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let tokens = loaded.iter().find(|l| l.name == name).map(|l| l.tokens).unwrap_or(0);
+            (ok(format!("Unloaded \"{name}\" (~{tokens} tokens freed).")), Some(Effect::Unload { name: name.into(), note }))
+        }
+        other => (ToolOutcome::error(format!("unknown action \"{other}\" (use search, load, unload or list)")), None),
+    }
+}
+
+/// Short listing of always-available skills for the system prompt (built-in, project, pinned).
+pub fn prompt_section(lib: &Library) -> String {
+    let featured: Vec<_> = lib.skills.iter().filter(|s| s.pinned() || s.layer != ql_skills::Layer::User).take(25).collect();
+    let mut s = format!(
+        "\n\nSkills: the `skill` tool searches a library of {} skills (procedures, CLI usage, domain knowledge). \
+         For anything specialized, search before improvising. Load what you need, unload it when done.",
+        lib.skills.len()
+    );
+    if !featured.is_empty() {
+        s.push_str(" Always available:");
+        for k in featured {
+            let d: String = k.description.chars().take(140).collect();
+            s.push_str(&format!("\n- {}: {d}", k.name));
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::log::{UserSource, new_id};
+    use ql_provider::ToolCall;
+
+    fn lib() -> Library {
+        Library::load(ql_skills::builtin::BUILTIN, &[])
+    }
+
+    #[test]
+    fn search_load_unload_flow() {
+        let l = lib();
+        let (o, _) = execute(&l, r#"{"action":"search","query":"write a new skill"}"#, &[]);
+        assert!(o.output.contains("skill-authoring"), "{}", o.output);
+        let (o, e) = execute(&l, r#"{"action":"load","name":"skill-authoring"}"#, &[]);
+        assert!(o.output.starts_with("<skill name=\"skill-authoring\""));
+        assert!(matches!(e, Some(Effect::Loaded)));
+
+        let cid = new_id();
+        let mut entries = vec![
+            Entry::User { id: new_id(), text: "x".into(), source: UserSource::Typed },
+            Entry::Assistant {
+                id: new_id(),
+                model: "m".into(),
+                reasoning: None,
+                text: String::new(),
+                tool_calls: vec![ToolCall { id: cid.clone(), name: "skill".into(), arguments: r#"{"action":"load","name":"skill-authoring"}"#.into() }],
+                finish_reason: None,
+                interrupted: false,
+            },
+            Entry::ToolResult { id: "res1".into(), call_id: cid, name: "skill".into(), output: o.output, is_error: false, diff: None },
+        ];
+        let loaded = loaded_from_log(&entries);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].entry_id, "res1");
+        let (o, e) = execute(&l, r#"{"action":"unload","name":"skill-authoring","note":"names must match folders"}"#, &loaded);
+        assert!(o.output.contains("tokens freed"));
+        assert!(matches!(e, Some(Effect::Unload { .. })));
+        entries.push(Entry::ContextEdit { id: new_id(), kind: EditKind::Unload, targets: vec!["res1".into()], replacement: "[unloaded]".into() });
+        assert!(loaded_from_log(&entries).is_empty());
+        let (o, _) = execute(&l, r#"{"action":"load","name":"nope"}"#, &[]);
+        assert!(o.is_error);
+    }
+}

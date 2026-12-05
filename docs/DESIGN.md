@@ -238,5 +238,14 @@ Prototypes:
   Ctrl+O); parallel `read` calls; system prompt without time-of-day (prompt-cache stability).
   Live eval 2026-12-05 (10 files, forced mid-task compaction ×2): qwen3.8-flash, qwen4-max,
   deepseek-v4.1-flash-1017 all finished correctly with no re-reads and no questions to the user.
+- **M2a** (done): `ql-search` (tantivy BM25, code-aware tokenizer, stemming, stop words,
+  header + section docs), `ql-skills` (Agent Skills parsing/validation per spec, layers,
+  change detection), `skill` tool (search/load/unload/list; loaded state derived from the log;
+  unload = ContextEdit; compaction lists skills it removed), turn-start skill hints, built-in
+  skills `skill-authoring` and `qwenlake-config`, CLI `qwenlake skill …`, retrieval eval
+  (`eval/skills`: 32 skills, 64 positive + 12 negative queries; baseline hit@1 73.4%,
+  hit@3 90.6%, MRR 0.817; hint threshold 8.0 keeps 46/47 correct, hints 2/12 negatives).
+  Live: qwen3.8-flash, qwen4-max, deepseek-v4.1-flash-1017 discover/load/follow an unknown
+  skill; both Qwen models unload it with a note unprompted.
 - Known gaps: Windows untested (cross-check blocked by aws-lc needing mingw; add Windows CI);
   Shift+Enter needs kitty keyboard protocol (fallbacks: Alt+Enter, Ctrl+J, `\`+Enter).

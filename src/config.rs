@@ -13,6 +13,9 @@ pub const SAMPLE: &str = r#"# qwenlake configuration
 # max_concurrency = 3            # in-flight model requests (Token Plan Standard: 3-4)
 # compact_at = 160000            # auto-compact at this many context tokens (capped at 75% of the model window)
 # keep_recent_tokens = 20000     # recent context kept verbatim after compaction
+# skill_dirs = ["~/src/qwenlake-skills"]   # user skill libraries (default: <config dir>/skills)
+# skill_hints = true             # suggest matching skills to the agent when a turn starts
+# skill_hint_min_score = 8.0    # search score needed for a hint
 "#;
 
 #[derive(Debug, Default, Deserialize)]
@@ -27,6 +30,30 @@ pub struct Config {
     pub max_concurrency: Option<usize>,
     pub compact_at: Option<u64>,
     pub keep_recent_tokens: Option<u64>,
+    pub skill_dirs: Option<Vec<String>>,
+    pub skill_hints: Option<bool>,
+    pub skill_hint_min_score: Option<f32>,
+}
+
+pub fn expand_home(p: &str) -> PathBuf {
+    match p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+        Some(rest) => dirs::home_dir().map(|h| h.join(rest)).unwrap_or_else(|| PathBuf::from(p)),
+        None => PathBuf::from(p),
+    }
+}
+
+/// Skill library roots: user libraries, then the project's `.qwenlake/skills`.
+pub fn skill_roots(cfg: &Config, cwd: &std::path::Path) -> Vec<(ql_skills::Layer, PathBuf)> {
+    let mut roots = vec![];
+    let user: Vec<PathBuf> = match &cfg.skill_dirs {
+        Some(v) => v.iter().map(|d| expand_home(d)).collect(),
+        None => config_dir().map(|d| d.join("skills")).into_iter().collect(),
+    };
+    for u in user {
+        roots.push((ql_skills::Layer::User, u));
+    }
+    roots.push((ql_skills::Layer::Project, cwd.join(".qwenlake").join("skills")));
+    roots
 }
 
 pub fn config_dir() -> Option<PathBuf> {

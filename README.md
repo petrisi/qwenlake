@@ -3,7 +3,7 @@
 Interactive terminal agent harness for QwenCloud (coding + system maintenance). See
 [docs/DESIGN.md](docs/DESIGN.md) for the design and decisions.
 
-Status: **prototype P3**: streaming agent loop with reasoning; tools `shell`, `read`, `edit`, `write`;
+Status: **M2a**: skill library + search, on top of prototype P3: streaming agent loop with reasoning; tools `shell`, `read`, `edit`, `write`;
 message queue injected at step boundaries; cancel; automatic context compaction; `!cmd` user shell;
 markdown rendering; diffs in the side pane; keyboard browsing of tool calls; TOML config + model
 registry; session resume; `doctor --probe`.
@@ -28,6 +28,8 @@ export QWENLAKE_API_KEY=sk-sp-...          # Token Plan key
 ./target/release/qwenlake models           # effective registry and roles
 ./target/release/qwenlake doctor --probe   # probe every model: streaming, reasoning, tools, effort
 ./target/release/qwenlake config           # create ~/.config/qwenlake/config.toml (commented sample)
+./target/release/qwenlake skill paths|list|search <q>|show <name>|validate [dir]|eject <name>
+./target/release/qwenlake eval skills --library eval/skills/library --set eval/skills/queries.toml
 ```
 
 Configuration: `~/.config/qwenlake/config.toml` (model, effort, base_url, api_key_env, shell,
@@ -62,9 +64,29 @@ Session logs (JSONL) go to `~/.local/share/qwenlake/sessions/` (`--no-save` to d
 cargo test --workspace
 # live API tests (uses a few plan credits)
 QL_LIVE_MODEL=qwen4-max cargo test -p ql-core --test live -- --ignored --nocapture
+# skill discovery: search → load → follow → unload (QL_HINTS=1 enables turn-start hints)
+QL_LIVE_MODEL=qwen3.8-flash cargo test -p ql-core --test live live_skill -- --ignored --nocapture
 # compaction continuity eval (QL_FILES, QL_COMPACT_AT adjustable)
 QL_LIVE_MODEL=qwen3.8-flash cargo test -p ql-core --test live live_compaction -- --ignored --nocapture
 ```
+
+## Skills
+
+Skills use the [Agent Skills](https://agentskills.io/specification) format: a folder named after
+the skill with a `SKILL.md` (YAML frontmatter `name`, `description`, optional `metadata` with
+`tags` and `pinned`) plus optional `scripts/`, `references/`, `assets/`.
+
+Library layers, later wins on name clash: built-in (in the binary) → user (`skill_dirs`, default
+`<config dir>/skills`) → project (`.qwenlake/skills`). The agent uses one `skill` tool:
+`search`, `load`, `unload` (with an optional note kept in context), `list`. Loaded skills and their
+size are shown in the status bar; unloading replaces the skill text in the context with a stub.
+New or edited skills are picked up automatically. When a turn starts, skills whose search score
+passes `skill_hint_min_score` are suggested to the agent (`skill_hints = false` to disable).
+
+Search: tantivy BM25 with a code-aware tokenizer (keeps `docker-compose.yml`, `--no-cache`,
+`parseHttpRequest` whole and split), English stemming and stop words. Each skill is indexed as a
+header (name, description, tags) plus one document per section; score = header + best section.
+Baseline on `eval/skills` (32 skills, 64 paraphrased queries): hit@1 73%, hit@3 91%, MRR 0.82.
 
 ## Compaction
 

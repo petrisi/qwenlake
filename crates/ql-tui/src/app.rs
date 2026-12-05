@@ -80,6 +80,7 @@ pub struct App {
     expanded: std::collections::HashSet<String>,
     ctx_used: u64,
     ctx_limit: u64,
+    skills_loaded: Vec<(String, usize)>,
     side_tool: Option<String>,
     side_scroll: usize,
     conv_scroll: usize,
@@ -120,6 +121,7 @@ impl App {
             expanded: Default::default(),
             ctx_used: 0,
             ctx_limit: 0,
+            skills_loaded: vec![],
             side_tool: None,
             side_scroll: 0,
             conv_scroll: 0,
@@ -230,6 +232,8 @@ impl App {
                 self.ctx_used = used;
                 self.ctx_limit = limit;
             }
+            Event::SkillsChanged(l) => self.skills_loaded = l,
+            Event::SkillHint(names) => self.items.push(Item::Notice(format!("💡 suggested to the agent: {}", names.join(", ")))),
             Event::Compacted { call_id, summary, before, after } => {
                 self.add_compaction(call_id, summary, before, after);
             }
@@ -283,6 +287,7 @@ impl App {
         for e in entries {
             match e {
                 Entry::User { text, source, .. } if source == UserSource::Shell => self.add_user_shell_from_log(&text),
+                Entry::User { source: UserSource::Hint, .. } => {}
                 Entry::User { text, source, .. } => {
                     n += 1;
                     self.items.push(Item::User { text, queued: source == UserSource::Queued });
@@ -683,10 +688,12 @@ impl App {
                         );
                         continue;
                     }
-                    if t.diff.is_some() || matches!(t.name.as_str(), "edit" | "write" | "read") {
+                    if t.diff.is_some() || matches!(t.name.as_str(), "edit" | "write" | "read" | "skill") {
                         if t.status != ToolStatus::Running {
                             let first = if t.name == "read" && t.status == ToolStatus::Ok {
                                 format!("{} lines", t.output.lines().filter(|l| !l.starts_with("[…")).count())
+                            } else if t.name == "skill" && t.status == ToolStatus::Ok {
+                                skill_result_summary(&t.output)
                             } else {
                                 t.output.lines().next().unwrap_or("").to_string()
                             };
@@ -896,6 +903,17 @@ impl App {
             Span::styled(format!(" {state} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
             Span::styled(night_tag, Style::default().fg(REASON)),
             ctx,
+            Span::styled(
+                if self.skills_loaded.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " skills: {} ",
+                        self.skills_loaded.iter().map(|(n, t)| format!("{n} {}", fmt_k(*t as u64))).collect::<Vec<_>>().join(", ")
+                    )
+                },
+                Style::default().fg(OK),
+            ),
         ];
         let quit_hint = if self.quit_armed.is_some() { " press Ctrl+C again to quit " } else { "" };
         let right = format!(
@@ -918,8 +936,24 @@ impl App {
     }
 }
 
+fn skill_result_summary(out: &str) -> String {
+    if out.starts_with("<skill ") {
+        format!("loaded (~{} tokens)", fmt_k((out.len() as f64 / 3.5) as u64))
+    } else if out.starts_with("Skills matching") {
+        let names: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("- ")).map(|l| l.split([' ', ':']).next().unwrap_or("")).collect();
+        format!("{} found: {}", names.len(), names.join(", "))
+    } else {
+        out.lines().next().unwrap_or("").to_string()
+    }
+}
+
 fn summarize_args(args: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(args) {
+        Ok(v) if v.get("action").is_some() => {
+            let a = v["action"].as_str().unwrap_or("");
+            let arg = v.get("name").or_else(|| v.get("query")).and_then(|x| x.as_str()).unwrap_or("");
+            format!("{a} {arg}")
+        }
         Ok(v) => v
             .get("command")
             .or_else(|| v.get("path"))
@@ -978,6 +1012,8 @@ mod tests {
             effort: None,
             compact_at: 160_000,
             keep_recent_tokens: 20_000,
+            skills: None,
+            skill_hint_min_score: None,
             metadata: Default::default(),
         };
         let mut core = ql_core::spawn(Arc::new(MockProvider { delay: Duration::from_millis(2) }), cfg);
@@ -1079,5 +1115,25 @@ mod tests {
             if let Command::UserShell(c) = c { got = Some(c); }
         }
         assert_eq!(got.as_deref(), Some("echo hi"));
+    }
+
+    #[test]
+    fn renders_skill_calls_and_loaded_skills() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
+        let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        app.on_core(Event::ToolStarted { call_id: "s1".into(), name: "skill".into(), arguments: r#"{"action":"search","query":"nfs stale handle"}"#.into() });
+        app.on_core(Event::ToolFinished { call_id: "s1".into(), is_error: false, output: "Skills matching \"x\" (best first):\n\n- nfs-debug (user, ~300 tokens): Debug NFS.\n- zfs-pools (user, ~200 tokens): ZFS.\n".into(), diff: None });
+        app.on_core(Event::ToolStarted { call_id: "s2".into(), name: "skill".into(), arguments: r#"{"action":"load","name":"nfs-debug"}"#.into() });
+        app.on_core(Event::ToolFinished { call_id: "s2".into(), is_error: false, output: format!("<skill name=\"nfs-debug\">{}</skill>", "x".repeat(3500)), diff: None });
+        app.on_core(Event::SkillsChanged(vec![("nfs-debug".into(), 1000)]));
+        app.on_core(Event::SkillHint(vec!["nfs-debug".into()]));
+        term.draw(|f| app.draw(f)).unwrap();
+        let sc = screen(&term);
+        assert!(sc.contains("skill  search nfs stale handle"), "{sc}");
+        assert!(sc.contains("2 found: nfs-debug, zfs-pools"));
+        assert!(sc.contains("loaded (~1.0k tokens)"));
+        assert!(sc.contains("skills: nfs-debug 1.0k"));
+        assert!(sc.contains("suggested to the agent: nfs-debug"));
     }
 }

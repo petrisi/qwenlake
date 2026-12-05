@@ -1,5 +1,6 @@
 mod config;
 mod doctor;
+mod skillcmd;
 
 use clap::{Parser, Subcommand};
 use ql_core::{CoreConfig, tools::ShellKind};
@@ -55,6 +56,16 @@ enum Cmd {
         here: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+    },
+    /// Skill library: list, search, show, validate, paths, eject.
+    Skill {
+        #[command(subcommand)]
+        action: skillcmd::SkillCmd,
+    },
+    /// Retrieval evaluation: measure skill search quality on a query set.
+    Eval {
+        #[command(subcommand)]
+        what: skillcmd::EvalCmd,
     },
     /// Print the effective model registry and roles.
     Models,
@@ -135,6 +146,8 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Some(Cmd::Skill { action }) => skillcmd::run(action, &s.cfg),
+        Some(Cmd::Eval { what }) => skillcmd::eval(what),
         Some(Cmd::Config) => {
             match config::ensure_sample() {
                 Some(p) => println!("created {}", p.display()),
@@ -155,6 +168,8 @@ async fn main() -> anyhow::Result<()> {
             };
             let sessions_dir = if cli.no_save { None } else { s.cfg.sessions_dir.clone().or_else(ql_core::default_sessions_dir) };
             let cwd = std::env::current_dir()?;
+            let library = ql_skills::Library::load(ql_skills::builtin::BUILTIN, &config::skill_roots(&s.cfg, &cwd));
+            let library_errors: Vec<String> = library.errors.iter().map(|(p, e)| format!("{}: {e}", p.display())).collect();
             let resume = match (&cli.resume, cli.r#continue, &sessions_dir) {
                 (Some(id), _, Some(dir)) => Some(ql_core::sessions::find(dir, id).map_err(|e| anyhow::anyhow!(e))?.path),
                 (None, true, Some(dir)) => Some(
@@ -174,9 +189,14 @@ async fn main() -> anyhow::Result<()> {
                 effort,
                 compact_at: s.cfg.compact_at.unwrap_or(160_000),
                 keep_recent_tokens: s.cfg.keep_recent_tokens.unwrap_or(20_000),
+                skills: Some(Arc::new(library)),
+                skill_hint_min_score: if s.cfg.skill_hints.unwrap_or(true) { Some(s.cfg.skill_hint_min_score.unwrap_or(skillcmd::DEFAULT_HINT_SCORE)) } else { None },
                 metadata,
             };
             let name = provider.name().to_string();
+            for e in library_errors {
+                eprintln!("skill library: {e}");
+            }
             let core = ql_core::spawn(provider, cfg);
             ql_tui::run(core, model, name).await
         }

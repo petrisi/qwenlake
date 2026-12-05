@@ -16,6 +16,8 @@ pub enum UserSource {
     Job,
     /// A shell command the user ran with `!cmd`; text holds command and output.
     Shell,
+    /// A harness-generated hint (e.g. relevant skills); not typed by the user.
+    Hint,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

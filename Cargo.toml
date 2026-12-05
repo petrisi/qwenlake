@@ -21,6 +21,7 @@ dirs = "7.0.0"
 futures = "0.3.34"
 ql-core = { version = "0.1.0", path = "crates/ql-core" }
 ql-provider = { version = "0.1.0", path = "crates/ql-provider" }
+ql-skills = { version = "0.1.0", path = "crates/ql-skills" }
 ql-tui = { version = "0.1.0", path = "crates/ql-tui" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

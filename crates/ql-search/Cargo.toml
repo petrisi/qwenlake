@@ -1,0 +1,9 @@
+[package]
+name = "ql-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+tantivy = "0.27.0"

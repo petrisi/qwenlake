@@ -5,6 +5,7 @@ pub mod compact;
 pub mod fileops;
 pub mod log;
 pub mod sessions;
+pub mod skills;
 pub mod tools;
 
 use log::{Entry, SessionLog, UserSource, new_id, project};
@@ -65,6 +66,10 @@ pub enum Event {
     /// Estimated context size vs. the auto-compaction threshold.
     Context { used: u64, limit: u64 },
     Compacted { call_id: String, summary: String, before: u64, after: u64 },
+    /// Currently loaded skills and their approximate token cost.
+    SkillsChanged(Vec<(String, usize)>),
+    /// Skills suggested to the model at the start of a turn.
+    SkillHint(Vec<String>),
     ModelChanged(String),
     Notice(String),
     Error(String),
@@ -85,6 +90,10 @@ pub struct CoreConfig {
     pub compact_at: u64,
     /// Recent context kept verbatim after compaction (tokens, approximate).
     pub keep_recent_tokens: u64,
+    /// Skill library; `None` disables the `skill` tool.
+    pub skills: Option<Arc<ql_skills::Library>>,
+    /// Suggest matching skills when a turn starts (BM25 score threshold).
+    pub skill_hint_min_score: Option<f32>,
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
@@ -134,6 +143,7 @@ struct Agent {
     /// Results of user `!` commands waiting for the next step boundary.
     pending_context: Vec<String>,
     user_shell_cancel: CancellationToken,
+    library: Option<Arc<ql_skills::Library>>,
 }
 
 enum Busy {
@@ -173,6 +183,7 @@ impl Agent {
             None => SessionLog::in_memory(id.clone()),
             },
         };
+        let library = cfg.skills.clone();
         Self {
             provider,
             cfg,
@@ -193,6 +204,7 @@ impl Agent {
             pending_compact: None,
             pending_context: vec![],
             user_shell_cancel: CancellationToken::new(),
+            library,
         }
     }
 
@@ -237,6 +249,7 @@ impl Agent {
             self.last_ctx_tokens = self.overhead_tokens;
             self.chars_since_usage = message_chars(&project(&self.log.entries, &self.system_prompt()));
             self.emit_context();
+            self.emit_skills();
             self.emit(Event::State(AgentState::Idle));
             return self.main_loop().await;
         }
@@ -358,7 +371,9 @@ impl Agent {
 
     async fn run_turn(&mut self) {
         // The first queued message starts the turn; any others that piled up go with it.
+        let texts: Vec<String> = self.queue.iter().cloned().collect();
         self.drain_queue(UserSource::Typed);
+        self.skill_hints(&texts.join("\n"));
         loop {
             if !self.maybe_compact().await {
                 return;
@@ -390,11 +405,12 @@ impl Agent {
              Take them into account immediately. Messages marked as shell commands the user ran are context, \
              not instructions to repeat them.\n\
              Long sessions are compacted automatically: older steps may be replaced by a summary. When that \
-             happens, continue from its \"Next steps\" without asking the user to restate anything.",
+             happens, continue from its \"Next steps\" without asking the user to restate anything.{skills}",
             os = std::env::consts::OS,
             shell = self.cfg.shell.label(),
             cwd = self.cfg.cwd.display(),
             date = chrono::Local::now().format("%Y-%m-%d (%A)"),
+            skills = self.library.as_ref().map(|l| skills::prompt_section(l)).unwrap_or_default(),
         )
     }
 
@@ -405,7 +421,7 @@ impl Agent {
         let req = ChatRequest {
             model: self.cfg.model.clone(),
             messages,
-            tools: tools::definitions(self.cfg.shell),
+            tools: self.tool_definitions(),
             extra: models::registry().thinking_extra(&self.cfg.model, self.cfg.effort.as_deref()),
             replay_reasoning: info.map(|i| i.replay_reasoning).unwrap_or(true),
         };
@@ -617,6 +633,15 @@ impl Agent {
             return true;
         }
         let n = 1 + self.log.entries.iter().filter(|e| matches!(e, Entry::ContextEdit { kind: log::EditKind::Compact, .. })).count();
+        let lost: Vec<String> = skills::loaded_from_log(&self.log.entries)
+            .into_iter()
+            .filter(|l| plan.targets.contains(&l.entry_id))
+            .map(|l| l.name)
+            .collect();
+        let mut summary = summary;
+        if !lost.is_empty() {
+            summary.push_str(&format!("\n\n## Skills\nLoaded before compaction (load again if still needed): {}", lost.join(", ")));
+        }
         let replacement = compact::replacement(&summary, &users, n);
         let edit_id = new_id();
         let edit = Entry::ContextEdit { id: edit_id.clone(), kind: log::EditKind::Compact, targets: plan.targets, replacement: replacement.clone() };
@@ -636,7 +661,95 @@ impl Agent {
         self.min_next_compact = after + after / 4;
         self.emit(Event::Compacted { call_id: format!("compact-{edit_id}"), summary: replacement, before, after });
         self.emit_context();
+        self.emit_skills();
         true
+    }
+
+    fn tool_definitions(&self) -> Vec<ql_provider::ToolDef> {
+        let mut defs = tools::definitions(self.cfg.shell);
+        if let Some(l) = &self.library {
+            defs.push(skills::definition(l));
+        }
+        defs
+    }
+
+    fn emit_skills(&self) {
+        let l = skills::loaded_from_log(&self.log.entries).into_iter().map(|l| (l.name, l.tokens)).collect();
+        self.emit(Event::SkillsChanged(l));
+    }
+
+    fn refresh_library(&mut self) {
+        if let Some(l) = &self.library {
+            if l.is_stale() {
+                self.library = Some(Arc::new(l.reload()));
+            }
+        }
+    }
+
+    fn run_skill_call(&mut self, call: ToolCall) {
+        self.refresh_library();
+        let Some(lib) = self.library.clone() else { return };
+        self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
+        let loaded = skills::loaded_from_log(&self.log.entries);
+        let (out, effect) = skills::execute(&lib, &call.arguments, &loaded);
+        self.record(Entry::ToolResult {
+            id: new_id(),
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: out.output.clone(),
+            is_error: out.is_error,
+            diff: None,
+        });
+        self.emit(Event::ToolFinished { call_id: call.id, is_error: out.is_error, output: out.output, diff: None });
+        if let Some(skills::Effect::Unload { name, note }) = &effect {
+            if let Some(l) = loaded.iter().find(|l| &l.name == name) {
+                let note = note.as_ref().map(|n| format!(" Note: {n}")).unwrap_or_default();
+                self.record(Entry::ContextEdit {
+                    id: new_id(),
+                    kind: log::EditKind::Unload,
+                    targets: vec![l.entry_id.clone()],
+                    replacement: format!("[skill \"{name}\" was loaded here and later unloaded to free context.{note} Load it again if needed.]"),
+                });
+                self.chars_since_usage = self.chars_since_usage.saturating_sub(l.tokens * 3);
+                self.last_ctx_tokens = self.last_ctx_tokens.saturating_sub(l.tokens as u64);
+            }
+        }
+        if effect.is_some() {
+            self.emit_skills();
+            self.emit_context();
+        }
+    }
+
+    /// Turn start: suggest skills matching the user's request (if confident enough).
+    fn skill_hints(&mut self, text: &str) {
+        let (Some(min), Some(lib)) = (self.cfg.skill_hint_min_score, self.library.clone()) else { return };
+        if text.trim().is_empty() {
+            return;
+        }
+        let q: String = text.chars().take(600).collect();
+        let loaded = skills::loaded_from_log(&self.log.entries);
+        let found = lib.search(&q, 3);
+        let top = found.first().map(|(h, _)| h.score).unwrap_or(0.0);
+        // A second suggestion must be competitive with the first.
+        let hits: Vec<_> = found
+            .into_iter()
+            .filter(|(h, s)| h.score >= min && h.score >= top * 0.6 && !loaded.iter().any(|l| l.name == s.name))
+            .take(2)
+            .collect();
+        if hits.is_empty() {
+            return;
+        }
+        let lines: Vec<String> = hits
+            .iter()
+            .map(|(_, s)| format!("- {}: {}", s.name, s.description.chars().take(160).collect::<String>()))
+            .collect();
+        let names: Vec<String> = hits.iter().map(|(_, s)| s.name.clone()).collect();
+        self.record(Entry::User {
+            id: new_id(),
+            text: format!("[qwenlake hint, not from the user] Skills that may help with this request (load with the skill tool if useful):\n{}", lines.join("\n")),
+            source: UserSource::Hint,
+        });
+        self.emit(Event::SkillHint(names));
     }
 
     fn spawn_user_shell(&mut self, cmd: String) {
@@ -672,6 +785,10 @@ impl Agent {
             return true;
         }
         for call in calls {
+            if call.name == "skill" && self.library.is_some() {
+                self.run_skill_call(call);
+                continue;
+            }
             self.emit(Event::State(AgentState::RunningTool(call.name.clone())));
             self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
             let cancel = CancellationToken::new();
@@ -786,6 +903,8 @@ mod tests {
             effort: None,
             compact_at: 160_000,
             keep_recent_tokens: 20_000,
+            skills: None,
+            skill_hint_min_score: None,
             metadata: Default::default(),
         }
     }

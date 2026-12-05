@@ -1,0 +1,11 @@
+[package]
+name = "ql-skills"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ql-search = { version = "0.1.0", path = "../ql-search" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_yaml_ng = "0.10.0"
+thiserror = "2.0.21"
