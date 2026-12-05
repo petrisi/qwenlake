@@ -16,6 +16,13 @@ pub const SAMPLE: &str = r#"# qwenlake configuration
 # skill_dirs = ["~/src/qwenlake-skills"]   # user skill libraries (default: <config dir>/skills)
 # skill_hints = true             # suggest matching skills to the agent when a turn starts
 # skill_hint_min_score = 8.0    # search score needed for a hint
+# knowledge_dir = "~/src/qwenlake-knowledge"   # digests + learnings (git repo recommended)
+# knowledge_sync = true          # git pull at start, commit + push digests/learnings (default: on if it is a repo)
+# digests = true                 # write a digest of each session (idle, exit, catch-up)
+# digest_idle_minutes = 10
+# digest_catch_up = 3            # earlier sessions to digest at start
+# history_hints = true           # suggest relevant past sessions/learnings on the first message
+# history_hint_min_score = 10.0
 "#;
 
 #[derive(Debug, Default, Deserialize)]
@@ -33,6 +40,13 @@ pub struct Config {
     pub skill_dirs: Option<Vec<String>>,
     pub skill_hints: Option<bool>,
     pub skill_hint_min_score: Option<f32>,
+    pub knowledge_dir: Option<String>,
+    pub knowledge_sync: Option<bool>,
+    pub digests: Option<bool>,
+    pub digest_idle_minutes: Option<u64>,
+    pub digest_catch_up: Option<usize>,
+    pub history_hints: Option<bool>,
+    pub history_hint_min_score: Option<f32>,
 }
 
 pub fn expand_home(p: &str) -> PathBuf {

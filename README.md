@@ -3,7 +3,7 @@
 Interactive terminal agent harness for QwenCloud (coding + system maintenance). See
 [docs/DESIGN.md](docs/DESIGN.md) for the design and decisions.
 
-Status: **M2a**: skill library + search, on top of prototype P3: streaming agent loop with reasoning; tools `shell`, `read`, `edit`, `write`;
+Status: **M2a + history**: skill library, cross-session memory, on top of prototype P3: streaming agent loop with reasoning; tools `shell`, `read`, `edit`, `write`;
 message queue injected at step boundaries; cancel; automatic context compaction; `!cmd` user shell;
 markdown rendering; diffs in the side pane; keyboard browsing of tool calls; TOML config + model
 registry; session resume; `doctor --probe`.
@@ -30,6 +30,8 @@ export QWENLAKE_API_KEY=sk-sp-...          # Token Plan key
 ./target/release/qwenlake config           # create ~/.config/qwenlake/config.toml (commented sample)
 ./target/release/qwenlake skill paths|list|search <q>|show <name>|validate [dir]|eject <name>
 ./target/release/qwenlake eval skills --library eval/skills/library --set eval/skills/queries.toml
+./target/release/qwenlake history search <q> [--here] | show <id> [--full] | digest <id>|--missing | reindex | paths
+./target/release/qwenlake learn add "<fact>" --subject a,b [--host h] [--scope project] [--update id] | search | list | verify | rm
 ```
 
 Configuration: `~/.config/qwenlake/config.toml` (model, effort, base_url, api_key_env, shell,
@@ -66,6 +68,8 @@ cargo test --workspace
 QL_LIVE_MODEL=qwen4-max cargo test -p ql-core --test live -- --ignored --nocapture
 # skill discovery: search → load → follow → unload (QL_HINTS=1 enables turn-start hints)
 QL_LIVE_MODEL=qwen3.8-flash cargo test -p ql-core --test live live_skill -- --ignored --nocapture
+# cross-session memory: session A explores, session B must go straight to the remembered file
+cargo build && QL_LIVE_MODEL=qwen4-max cargo test -p ql-core --test live live_cross -- --ignored --nocapture
 # compaction continuity eval (QL_FILES, QL_COMPACT_AT adjustable)
 QL_LIVE_MODEL=qwen3.8-flash cargo test -p ql-core --test live live_compaction -- --ignored --nocapture
 ```
@@ -87,6 +91,24 @@ Search: tantivy BM25 with a code-aware tokenizer (keeps `docker-compose.yml`, `-
 `parseHttpRequest` whole and split), English stemming and stop words. Each skill is indexed as a
 header (name, description, tags) plus one document per section; score = header + best section.
 Baseline on `eval/skills` (32 skills, 64 paraphrased queries): hit@1 73%, hit@3 91%, MRR 0.82.
+
+## Memory across sessions
+
+| Kind | Where | Written |
+|---|---|---|
+| Session logs | `sessions_dir` (local JSONL) | always |
+| Digests | `knowledge_dir/digests/YYYY/MM/` (markdown) | idle 10 min, on exit, catch-up of earlier sessions at start |
+| Learnings | `knowledge_dir/learnings/` (one fact per file) | by the agent via `qwenlake learn add` |
+
+`knowledge_dir` defaults to `~/.local/share/qwenlake/knowledge`; point it at a git clone of your
+`qwenlake-knowledge` repo to share memory between machines (pull at start, commit, push on exit).
+The search index is a local cache (`~/.cache/qwenlake/history-index`), updated incrementally.
+Secrets are masked before anything is digested, indexed or committed.
+
+On the first message of a session, matching learnings and the Outcome/Learned sections of the best
+matching digests are put into the agent's context (`history_hints`). The built-in
+`session-memory` skill teaches the agent to search history and record learnings. Exiting writes the
+session digest (Ctrl+C skips it).
 
 ## Compaction
 

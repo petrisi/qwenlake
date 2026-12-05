@@ -3,6 +3,7 @@
 pub const BUILTIN: &[(&str, &str)] = &[
     ("skill-authoring", include_str!("../builtin/skill-authoring/SKILL.md")),
     ("qwenlake-config", include_str!("../builtin/qwenlake-config/SKILL.md")),
+    ("session-memory", include_str!("../builtin/session-memory/SKILL.md")),
 ];
 
 #[cfg(test)]

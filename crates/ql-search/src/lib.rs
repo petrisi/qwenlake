@@ -7,10 +7,11 @@ pub mod tokenizer;
 use std::collections::HashMap;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
+use tantivy::directory::MmapDirectory;
 use tantivy::schema::{Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value};
 use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::{Language, LowerCaser, Stemmer, StopWordFilter, TextAnalyzer};
-use tantivy::{Index, IndexWriter, TantivyDocument, doc};
+use tantivy::{Index, IndexWriter, TantivyDocument, Term, doc};
 
 /// One searchable unit. Per parent: one *header* doc (title, desc, tags) and any number of
 /// section docs (section heading + body). A parent's score = header score + best section score.
@@ -24,6 +25,10 @@ pub struct Doc {
     pub tags: String,
     pub section: String,
     pub body: String,
+    /// Origin (e.g. file path); all docs of a source can be deleted together.
+    pub source: String,
+    /// Opaque stored metadata (JSON), returned with hits.
+    pub meta: String,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +40,8 @@ pub struct Hit {
     pub section: String,
     /// Short excerpt around matches; matched terms wrapped in «».
     pub snippet: String,
+    /// Stored metadata of the parent (from its header doc when present).
+    pub meta: String,
 }
 
 struct Fields {
@@ -46,13 +53,20 @@ struct Fields {
     tags: Field,
     section: Field,
     body: Field,
+    source: Field,
+    meta: Field,
 }
 
 pub struct SearchIndex {
     index: Index,
     f: Fields,
-    writer: IndexWriter,
+    /// Acquired lazily and released on commit, so several processes can share an on-disk index.
+    writer: Option<IndexWriter>,
+    persistent: bool,
 }
+
+/// Bump when the schema or analysis changes; on-disk indexes with another version are rebuilt.
+pub const SCHEMA_VERSION: &str = "2";
 
 const ANALYZER: &str = "ql_code";
 
@@ -65,7 +79,7 @@ fn analyzer() -> TextAnalyzer {
 }
 
 impl SearchIndex {
-    pub fn in_memory() -> tantivy::Result<Self> {
+    fn schema() -> (Schema, Fields) {
         let mut sb = Schema::builder();
         let text = TextOptions::default()
             .set_indexing_options(TextFieldIndexing::default().set_tokenizer(ANALYZER).set_index_option(IndexRecordOption::WithFreqsAndPositions))
@@ -79,16 +93,70 @@ impl SearchIndex {
             tags: sb.add_text_field("tags", text.clone()),
             section: sb.add_text_field("section", text.clone()),
             body: sb.add_text_field("body", text),
+            source: sb.add_text_field("source", STRING | STORED),
+            meta: sb.add_text_field("meta", STORED),
         };
-        let index = Index::create_in_ram(sb.build());
+        (sb.build(), f)
+    }
+
+    pub fn in_memory() -> tantivy::Result<Self> {
+        let (schema, f) = Self::schema();
+        let index = Index::create_in_ram(schema);
         index.tokenizers().register(ANALYZER, analyzer());
-        let writer = index.writer(30_000_000)?;
-        Ok(Self { index, f, writer })
+        let writer = Some(index.writer(30_000_000)?);
+        Ok(Self { index, f, writer, persistent: false })
+    }
+
+    /// Open (or create) an on-disk index. Rebuilds from scratch if the schema version changed.
+    /// Returns `fresh = true` when the index is new/empty and callers must (re)add everything.
+    pub fn open(dir: &std::path::Path) -> tantivy::Result<(Self, bool)> {
+        let ver = dir.join("SCHEMA_VERSION");
+        let mut fresh = std::fs::read_to_string(&ver).map(|v| v.trim() != SCHEMA_VERSION).unwrap_or(true);
+        if fresh && dir.exists() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        std::fs::create_dir_all(dir)?;
+        let (schema, f) = Self::schema();
+        let index = match Index::open_or_create(MmapDirectory::open(dir).map_err(|e| tantivy::TantivyError::SystemError(e.to_string()))?, schema.clone()) {
+            Ok(i) => i,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(dir);
+                std::fs::create_dir_all(dir)?;
+                fresh = true;
+                Index::open_or_create(MmapDirectory::open(dir).map_err(|e| tantivy::TantivyError::SystemError(e.to_string()))?, schema)?
+            }
+        };
+        let _ = std::fs::write(&ver, SCHEMA_VERSION);
+        index.tokenizers().register(ANALYZER, analyzer());
+        Ok((Self { index, f, writer: None, persistent: true }, fresh))
+    }
+
+    /// Try to take the writer lock (false if another process is writing right now).
+    pub fn try_lock(&mut self) -> bool {
+        if self.writer.is_none() {
+            self.writer = self.index.writer(30_000_000).ok();
+        }
+        self.writer.is_some()
+    }
+
+    fn w(&mut self) -> tantivy::Result<&mut IndexWriter> {
+        if self.writer.is_none() {
+            self.writer = Some(self.index.writer(30_000_000)?);
+        }
+        Ok(self.writer.as_mut().unwrap())
+    }
+
+    /// Remove all documents that came from `source`.
+    pub fn delete_source(&mut self, source: &str) -> tantivy::Result<()> {
+        let t = Term::from_field_text(self.f.source, source);
+        self.w()?.delete_term(t);
+        Ok(())
     }
 
     pub fn add(&mut self, d: &Doc) -> tantivy::Result<()> {
-        let f = &self.f;
-        self.writer.add_document(doc!(
+        let doc = {
+            let f = &self.f;
+            doc!(
             f.part => if d.header { "head" } else { "body" },
             f.kind => d.kind.clone(),
             f.parent => d.parent.clone(),
@@ -97,18 +165,33 @@ impl SearchIndex {
             f.tags => d.tags.clone(),
             f.section => d.section.clone(),
             f.body => d.body.clone(),
-        ))?;
+            f.source => d.source.clone(),
+            f.meta => d.meta.clone(),
+            )
+        };
+        self.w()?.add_document(doc)?;
         Ok(())
     }
 
     pub fn clear(&mut self) -> tantivy::Result<()> {
-        self.writer.delete_all_documents()?;
+        self.w()?.delete_all_documents()?;
         Ok(())
     }
 
+    /// Commit pending changes; on-disk indexes release the writer lock afterwards.
     pub fn commit(&mut self) -> tantivy::Result<()> {
-        self.writer.commit()?;
+        self.w()?.commit()?;
+        if self.persistent {
+            if let Some(w) = self.writer.take() {
+                let _ = w.wait_merging_threads();
+            }
+        }
         Ok(())
+    }
+
+    /// Release the writer lock without committing (pending changes are discarded).
+    pub fn unlock(&mut self) {
+        self.writer = None;
     }
 
     /// BM25 over title (×4), tags (×3), desc (×2.5), section heading (×1.5) and body (×1).
@@ -129,7 +212,7 @@ impl SearchIndex {
             return Ok(vec![]);
         }
         let (q, _errors) = qp.parse_query_lenient(&cleaned);
-        let top = searcher.search(&q, &TopDocs::with_limit(limit.max(1) * 8).order_by_score())?;
+        let top = searcher.search(&q, &TopDocs::with_limit(limit.max(1) * 25).order_by_score())?;
         let mut snip = SnippetGenerator::create(&searcher, &*q, f.body)?;
         snip.set_max_num_chars(180);
 
@@ -141,6 +224,7 @@ impl SearchIndex {
             second: f32,
             section: String,
             snippet: String,
+            meta: String,
         }
         let mut by_parent: HashMap<String, Agg> = HashMap::new();
         for (score, addr) in top {
@@ -151,6 +235,12 @@ impl SearchIndex {
                 continue;
             }
             let a = by_parent.entry(get(f.parent)).or_insert_with(|| Agg { kind: k, ..Default::default() });
+            if a.meta.is_empty() || get(f.part) == "head" {
+                let m = get(f.meta);
+                if !m.is_empty() {
+                    a.meta = m;
+                }
+            }
             if get(f.part) == "head" {
                 a.head = a.head.max(score);
             } else if score > a.best {
@@ -172,7 +262,7 @@ impl SearchIndex {
         }
         let mut hits: Vec<Hit> = by_parent
             .into_iter()
-            .map(|(parent, a)| Hit { parent, kind: a.kind, score: a.head + a.best + 0.1 * a.second, section: a.section, snippet: a.snippet })
+            .map(|(parent, a)| Hit { parent, kind: a.kind, score: a.head + a.best + 0.1 * a.second, section: a.section, snippet: a.snippet, meta: a.meta })
             .collect();
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         hits.truncate(limit);
@@ -226,6 +316,30 @@ mod tests {
         assert!(h[0].snippet.contains("«exports»"));
         // query syntax is neutralized
         assert!(ix.search("title:(foo AND \"bar", None, 3).is_ok());
+    }
+
+    #[test]
+    fn persistent_index_and_source_deletion() {
+        let dir = std::env::temp_dir().join(format!("ql-ix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let (mut ix, fresh) = SearchIndex::open(&dir).unwrap();
+            assert!(fresh);
+            for (src, word) in [("a.jsonl", "alpha"), ("b.jsonl", "bravo")] {
+                ix.add(&Doc { header: true, kind: "session".into(), parent: src.into(), title: word.into(), source: src.into(), meta: format!("{{\"w\":\"{word}\"}}"), ..Default::default() }).unwrap();
+            }
+            ix.commit().unwrap();
+        }
+        let (mut ix, fresh) = SearchIndex::open(&dir).unwrap();
+        assert!(!fresh);
+        let h = ix.search("alpha", None, 5).unwrap();
+        assert_eq!(h[0].meta, "{\"w\":\"alpha\"}");
+        ix.delete_source("a.jsonl").unwrap();
+        ix.commit().unwrap();
+        assert!(ix.search("alpha", None, 5).unwrap().is_empty());
+        assert_eq!(ix.search("bravo", None, 5).unwrap().len(), 1);
+        drop(ix);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

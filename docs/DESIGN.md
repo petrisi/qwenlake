@@ -247,5 +247,15 @@ Prototypes:
   hit@3 90.6%, MRR 0.817; hint threshold 8.0 keeps 46/47 correct, hints 2/12 negatives).
   Live: qwen3.8-flash, qwen4-max, deepseek-v4.1-flash-1017 discover/load/follow an unknown
   skill; both Qwen models unload it with a note unprompted.
+- **History** (done): `ql-memory` (session log parsing, digest + learning files, secret redaction,
+  project identity from normalised git remote, persistent incremental tantivy index shared between
+  processes, project/recency/digest ranking, git sync), digests by the `digest` role (idle, exit,
+  catch-up), session-start memory hint with digest Outcome/Learned inline, `qwenlake history` and
+  `qwenlake learn` CLI, built-in `session-memory` skill, child processes get
+  `QWENLAKE_SESSION_ID/PROJECT/MODEL`. Live cross-session eval 2026-12-05 (setting hidden under a
+  non-obvious key, decoys match the obvious grep): with memory, session B's first action targets
+  the right file on qwen4-max (4→1 exploration steps), qwen3.8-flash (6→3), deepseek-v4.1-flash-1017
+  (4→4, extra verification). First hint version (title + pointer only) did not change behaviour;
+  inlining digest facts did.
 - Known gaps: Windows untested (cross-check blocked by aws-lc needing mingw; add Windows CI);
   Shift+Enter needs kitty keyboard protocol (fallbacks: Alt+Enter, Ctrl+J, `\`+Enter).

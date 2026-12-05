@@ -69,6 +69,7 @@ pub async fn run(mut core: CoreHandle, model: String, provider: String) -> anyho
     }
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(90));
+    let mut exiting_since: Option<std::time::Instant> = None;
 
     loop {
         terminal.draw(|f| app.draw(f))?;
@@ -87,12 +88,20 @@ pub async fn run(mut core: CoreHandle, model: String, provider: String) -> anyho
             },
             _ = tick.tick() => app.on_tick(),
         }
-        if app.quit {
+        if app.exited {
+            break;
+        }
+        if app.quit && exiting_since.is_none() {
+            // Let the core write the session digest; Ctrl+C while exiting skips it.
+            let _ = core.commands.send(Command::Shutdown);
+            exiting_since = Some(std::time::Instant::now());
+            app.exiting = true;
+        }
+        if exiting_since.is_some_and(|t| t.elapsed() > Duration::from_secs(180)) {
             break;
         }
     }
-    let _ = core.commands.send(Command::Shutdown);
-    let _ = tokio::time::timeout(Duration::from_secs(2), &mut core.task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), &mut core.task).await;
     drop(guard);
     Ok(())
 }

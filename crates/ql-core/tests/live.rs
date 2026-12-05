@@ -28,6 +28,7 @@ async fn live_edit_and_read_roundtrip() {
         keep_recent_tokens: 20_000,
         skills: None,
         skill_hint_min_score: None,
+        memory: None,
         metadata: Default::default(),
     };
     let mut h = ql_core::spawn(p, cfg);
@@ -104,6 +105,7 @@ async fn live_compaction_continuity() {
         keep_recent_tokens: 2_500,
         skills: None,
         skill_hint_min_score: None,
+        memory: None,
         metadata: Default::default(),
     };
     let mut h = ql_core::spawn(p, cfg);
@@ -179,6 +181,7 @@ async fn live_skill_discovery_and_use() {
         keep_recent_tokens: 20_000,
         skills: Some(Arc::new(lib)),
         skill_hint_min_score: std::env::var("QL_HINTS").ok().map(|_| 8.0),
+        memory: None,
         metadata: Default::default(),
     };
     let mut h = ql_core::spawn(p, cfg);
@@ -215,4 +218,127 @@ async fn live_skill_discovery_and_use() {
     eprintln!("model={model} hint={hint:?} skill_actions={actions:?} unloaded={unloaded}\nreport={report:?}");
     assert!(actions.iter().any(|a| a.contains("\"load\"") && a.contains("frob-reports")), "skill must be loaded");
     assert_eq!(report.trim(), "FROB/4711/v2\n14133");
+}
+
+/// Cross-session memory: session A explores a messy config tree to find a setting; its digest
+/// (and any learning it records) must let session B go straight to the right file.
+/// Needs the `qwenlake` binary built (cargo build) — the agent calls `qwenlake learn/history`.
+#[tokio::test]
+#[ignore]
+async fn live_cross_session_memory() {
+    let key = std::env::var("QWENLAKE_API_KEY").expect("QWENLAKE_API_KEY");
+    let model = std::env::var("QL_LIVE_MODEL").unwrap_or_else(|_| "qwen3.8-flash".into());
+    let root = std::env::temp_dir().join(format!("ql-xsess-{}", ql_core::log::new_id()));
+    // Isolate config/data/cache so the CLI the agent runs uses the same memory as the core.
+    for (k, d) in [("XDG_CONFIG_HOME", "cfg"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache")] {
+        unsafe { std::env::set_var(k, root.join(d)) };
+    }
+    let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug");
+    unsafe { std::env::set_var("PATH", format!("{}:{}", bin.canonicalize().unwrap().display(), std::env::var("PATH").unwrap_or_default())) };
+
+    // A deliberately confusing config tree; the real setting is deep in an override file.
+    let app = root.join("srv/billing-app");
+    for (rel, text) in [
+        // The real knob is `max_age_days` in prod's 50-policy.ini; "retention" only matches decoys.
+        ("config/app.ini", "[app]\nname = billing\n"),
+        ("config/defaults/storage.ini", "[storage]\nbackend = s3\nretention_days = 365  ; overridden per environment\n"),
+        ("config/env/staging.ini", "[storage]\nbucket = staging-bills\nretention_days = 14\n"),
+        ("config/env/prod/conf.d/10-base.ini", "[storage]\nbucket = prod-bills\n"),
+        ("config/env/prod/conf.d/50-policy.ini", "[invoices]\n# effective lifetime of stored invoices in production\nmax_age_days = 7\n"),
+        ("config/env/prod/conf.d/60-archive.ini", "[archive]\nenabled = false\n"),
+        ("config/env/prod/conf.d/90-logging.ini", "[log]\nlevel = info\nretention_days = 30  ; log files only\n"),
+        ("legacy/old-retention.ini.bak", "retention_days = 90\n"),
+        ("docs/retention.md", "Invoice retention was moved to a policy drop-in in 2025. See ops runbook.\n"),
+        ("README.md", "Billing app. Config lives under config/.\n"),
+    ] {
+        let p = app.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let paths = ql_memory::Paths::new(None, None);
+    let lib = ql_skills::Library::load(ql_skills::builtin::BUILTIN, &[]);
+    let p: Arc<dyn ql_provider::Provider> = Arc::new(OpenAiProvider::new(TOKEN_PLAN_BASE, key).unwrap());
+    let cfg = |sessions: std::path::PathBuf| CoreConfig {
+        model: model.clone(),
+        shell: ShellKind::platform_default(),
+        cwd: root.clone(),
+        sessions_dir: Some(sessions),
+        resume: None,
+        effort: None,
+        compact_at: 160_000,
+        keep_recent_tokens: 20_000,
+        skills: Some(Arc::new(lib.reload())),
+        skill_hint_min_score: None,
+        memory: Some(ql_core::MemoryConfig { paths: paths.clone(), sync: false, digests: true, idle_minutes: 60, catch_up: 0, hint_min_score: Some(5.0) }),
+        metadata: Default::default(),
+    };
+
+    async fn run(h: &mut ql_core::CoreHandle, task: String, label: &str) -> (usize, Vec<String>) {
+        // returns (exploration steps before the first edit, all tool calls)
+        h.commands.send(Command::Submit(task)).unwrap();
+        let (mut before_edit, mut edited, mut tools, mut idle) = (0usize, false, vec![], 0);
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(240), h.events.recv()).await {
+            match ev {
+                Event::ToolStarted { name, arguments, .. } => {
+                    eprintln!("  [{label}] {name} {}", arguments.chars().take(140).collect::<String>());
+                    if name == "edit" || name == "write" {
+                        edited = true;
+                    } else if !edited {
+                        before_edit += 1;
+                    }
+                    tools.push(format!("{name} {arguments}"));
+                }
+                Event::HistoryHint { sessions, learnings } => eprintln!("  [{label}] memory hint: {sessions} sessions, {learnings} learnings"),
+                Event::Notice(n) => eprintln!("  [{label}] notice: {n}"),
+                Event::Error(e) => panic!("{e}"),
+                Event::State(AgentState::Idle) => {
+                    idle += 1;
+                    if idle == 2 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (before_edit, tools)
+    }
+
+    // Session A
+    let mut a = ql_core::spawn(p.clone(), cfg(paths.sessions.clone()));
+    let (a_steps, _) = run(
+        &mut a,
+        format!("In {} the production invoice retention is too short (invoices disappear after a week). Change it to 30 days. Keep the change minimal.", app.display()),
+        "A",
+    )
+    .await;
+    a.commands.send(Command::Shutdown).unwrap();
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(120), a.events.recv()).await {
+        if let Event::Notice(n) = &ev {
+            eprintln!("  [A] notice: {n}");
+        }
+        if matches!(ev, Event::Exited) {
+            break;
+        }
+    }
+    let digests = ql_memory::files::digest_files(&paths.knowledge);
+    let learnings = ql_memory::files::learning_files(&paths.knowledge);
+    eprintln!("after A: {} digest(s), {} learning(s)", digests.len(), learnings.len());
+    for l in &learnings {
+        eprintln!("  learning: {}", std::fs::read_to_string(l).unwrap_or_default().lines().last().unwrap_or(""));
+    }
+    assert_eq!(digests.len(), 1, "exit digest must be written");
+    eprintln!("--- digest ---\n{}\n--------------", std::fs::read_to_string(&digests[0]).unwrap());
+    assert!(std::fs::read_to_string(app.join("config/env/prod/conf.d/50-policy.ini")).unwrap().contains("max_age_days = 30"));
+
+    // Session B: new session, related task
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut b = ql_core::spawn(p, cfg(paths.sessions.clone()));
+    tokio::time::sleep(Duration::from_secs(3)).await; // let the history index open
+    let (b_steps, b_tools) = run(&mut b, format!("Set the production invoice retention for the billing app in {} to 45 days.", app.display()), "B").await;
+    b.commands.send(Command::Shutdown).unwrap();
+    let text = std::fs::read_to_string(app.join("config/env/prod/conf.d/50-policy.ini")).unwrap();
+    let direct = b_tools.first().is_some_and(|t| t.contains("50-policy.ini"));
+    eprintln!("model={model} exploration steps before first edit: A={a_steps} B={b_steps}; B went straight to the file: {direct}\nfinal file: {text:?}");
+    assert!(text.contains("max_age_days = 45"));
+    assert!(direct || b_steps < a_steps, "memory should take B straight to the setting (A={a_steps}, B={b_steps})");
 }

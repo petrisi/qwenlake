@@ -90,6 +90,9 @@ pub struct App {
     tick: usize,
     quit_armed: Option<Instant>,
     pub quit: bool,
+    /// Shutdown requested; waiting for the core (exit digest).
+    pub exiting: bool,
+    pub exited: bool,
 }
 
 impl App {
@@ -131,6 +134,8 @@ impl App {
             tick: 0,
             quit_armed: None,
             quit: false,
+            exiting: false,
+            exited: false,
         }
     }
 
@@ -247,6 +252,17 @@ impl App {
                 }
             }
             Event::Error(e) => self.items.push(Item::Error(e)),
+            Event::Exited => self.exited = true,
+            Event::HistoryHint { sessions, learnings } => {
+                let mut parts = vec![];
+                if learnings > 0 {
+                    parts.push(format!("{learnings} learning(s)"));
+                }
+                if sessions > 0 {
+                    parts.push(format!("{sessions} past session(s)"));
+                }
+                self.items.push(Item::Notice(format!("🧠 memory: {} suggested to the agent", parts.join(" and "))));
+            }
         }
     }
 
@@ -373,6 +389,13 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyEvent) {
+        if self.exiting {
+            // Any of Ctrl+C / Esc / q while exiting skips the digest.
+            if matches!(k.code, KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('q')) {
+                self.send(Command::Cancel);
+            }
+            return;
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
@@ -877,6 +900,7 @@ impl App {
             AgentState::Responding => (format!("{spin} responding"), ACCENT),
             AgentState::RunningTool(n) => (format!("{spin} running {n}"), WARN),
             AgentState::Compacting => (format!("{spin} compacting context"), REASON),
+            AgentState::Digesting => (format!("{spin} writing session digest… (Ctrl+C to skip)"), REASON),
         };
         let hour = chrono::Utc::now().format("%H").to_string().parse::<u32>().unwrap_or(0);
         let night = models::is_night_utc(hour);
@@ -1014,6 +1038,7 @@ mod tests {
             keep_recent_tokens: 20_000,
             skills: None,
             skill_hint_min_score: None,
+            memory: None,
             metadata: Default::default(),
         };
         let mut core = ql_core::spawn(Arc::new(MockProvider { delay: Duration::from_millis(2) }), cfg);

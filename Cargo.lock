@@ -1968,6 +1968,7 @@ dependencies = [
  "chrono",
  "dirs",
  "futures",
+ "ql-memory",
  "ql-provider",
  "ql-skills",
  "serde",
@@ -1977,6 +1978,19 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "ql-memory"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dirs",
+ "ql-search",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
 ]
 
 [[package]]
@@ -2105,6 +2119,7 @@ dependencies = [
  "dirs",
  "futures",
  "ql-core",
+ "ql-memory",
  "ql-provider",
  "ql-skills",
  "ql-tui",

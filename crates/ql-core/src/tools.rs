@@ -10,6 +10,16 @@ use tokio_util::sync::CancellationToken;
 
 pub const MAX_OUTPUT_CHARS: usize = 30_000;
 
+/// Extra environment for child processes (session id, project, model), so `qwenlake` CLI calls
+/// made by the agent know which session they belong to.
+static CHILD_ENV: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
+
+pub fn set_child_env(vars: Vec<(String, String)>) {
+    if let Ok(mut g) = CHILD_ENV.write() {
+        *g = vars;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ShellKind {
     Bash,
@@ -185,6 +195,9 @@ async fn run_shell(
         }
     };
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    if let Ok(env) = CHILD_ENV.read() {
+        c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
     #[cfg(unix)]
     c.process_group(0);
 

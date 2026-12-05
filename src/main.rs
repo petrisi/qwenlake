@@ -1,5 +1,6 @@
 mod config;
 mod doctor;
+mod historycmd;
 mod skillcmd;
 
 use clap::{Parser, Subcommand};
@@ -61,6 +62,16 @@ enum Cmd {
     Skill {
         #[command(subcommand)]
         action: skillcmd::SkillCmd,
+    },
+    /// Past sessions: search, show, digest, reindex.
+    History {
+        #[command(subcommand)]
+        action: historycmd::HistoryCmd,
+    },
+    /// Learnings (durable facts): add, search, list, verify, rm.
+    Learn {
+        #[command(subcommand)]
+        action: historycmd::LearnCmd,
     },
     /// Retrieval evaluation: measure skill search quality on a query set.
     Eval {
@@ -147,6 +158,10 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Some(Cmd::Skill { action }) => skillcmd::run(action, &s.cfg),
+        Some(Cmd::History { action }) => {
+            historycmd::history(action, &s.cfg, || Ok(Arc::new(s.provider()?) as Arc<dyn Provider>)).await
+        }
+        Some(Cmd::Learn { action }) => historycmd::learn(action, &s.cfg),
         Some(Cmd::Eval { what }) => skillcmd::eval(what),
         Some(Cmd::Config) => {
             match config::ensure_sample() {
@@ -191,6 +206,19 @@ async fn main() -> anyhow::Result<()> {
                 keep_recent_tokens: s.cfg.keep_recent_tokens.unwrap_or(20_000),
                 skills: Some(Arc::new(library)),
                 skill_hint_min_score: if s.cfg.skill_hints.unwrap_or(true) { Some(s.cfg.skill_hint_min_score.unwrap_or(skillcmd::DEFAULT_HINT_SCORE)) } else { None },
+                memory: if cli.no_save {
+                    None
+                } else {
+                    let paths = historycmd::paths(&s.cfg);
+                    Some(ql_core::MemoryConfig {
+                        sync: historycmd::sync_enabled(&s.cfg, &paths),
+                        paths,
+                        digests: s.cfg.digests.unwrap_or(true) && !cli.mock,
+                        idle_minutes: s.cfg.digest_idle_minutes.unwrap_or(10),
+                        catch_up: s.cfg.digest_catch_up.unwrap_or(3),
+                        hint_min_score: if s.cfg.history_hints.unwrap_or(true) { Some(s.cfg.history_hint_min_score.unwrap_or(10.0)) } else { None },
+                    })
+                },
                 metadata,
             };
             let name = provider.name().to_string();

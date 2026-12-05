@@ -2,6 +2,7 @@
 //! The core never depends on the UI: it takes `Command`s and emits `Event`s.
 
 pub mod compact;
+pub mod digest;
 pub mod fileops;
 pub mod log;
 pub mod sessions;
@@ -45,6 +46,8 @@ pub enum AgentState {
     Responding,
     RunningTool(String),
     Compacting,
+    /// Writing the session digest before exit.
+    Digesting,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +73,10 @@ pub enum Event {
     SkillsChanged(Vec<(String, usize)>),
     /// Skills suggested to the model at the start of a turn.
     SkillHint(Vec<String>),
+    /// Past sessions / learnings suggested at the start of a session.
+    HistoryHint { sessions: usize, learnings: usize },
+    /// The core finished (after any exit digest); the UI can quit.
+    Exited,
     ModelChanged(String),
     Notice(String),
     Error(String),
@@ -94,7 +101,23 @@ pub struct CoreConfig {
     pub skills: Option<Arc<ql_skills::Library>>,
     /// Suggest matching skills when a turn starts (BM25 score threshold).
     pub skill_hint_min_score: Option<f32>,
+    /// Cross-session memory (digests, learnings, history hints); `None` disables it.
+    pub memory: Option<MemoryConfig>,
     pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryConfig {
+    pub paths: ql_memory::Paths,
+    /// Knowledge folder is a git repo: pull at start, commit + push after writing.
+    pub sync: bool,
+    pub digests: bool,
+    /// Write the current session's digest after this many idle minutes.
+    pub idle_minutes: u64,
+    /// At start, digest up to this many earlier sessions that lack an up-to-date digest.
+    pub catch_up: usize,
+    /// Minimum score for the session-start history hint; `None` disables hints.
+    pub hint_min_score: Option<f32>,
 }
 
 pub fn default_sessions_dir() -> Option<PathBuf> {
@@ -144,6 +167,11 @@ struct Agent {
     pending_context: Vec<String>,
     user_shell_cancel: CancellationToken,
     library: Option<Arc<ql_skills::Library>>,
+    memory: Arc<std::sync::Mutex<Option<ql_memory::Memory>>>,
+    digested_turns: Arc<std::sync::atomic::AtomicUsize>,
+    digest_running: Arc<std::sync::atomic::AtomicBool>,
+    history_hinted: bool,
+    project: String,
 }
 
 enum Busy {
@@ -205,6 +233,11 @@ impl Agent {
             pending_context: vec![],
             user_shell_cancel: CancellationToken::new(),
             library,
+            memory: Default::default(),
+            digested_turns: Default::default(),
+            digest_running: Default::default(),
+            history_hinted: false,
+            project: String::new(),
         }
     }
 
@@ -236,7 +269,22 @@ impl Agent {
     }
 
     async fn run(&mut self) {
+        self.run_inner().await;
+        self.exit_digest().await;
+        self.emit(Event::Exited);
+    }
+
+    async fn run_inner(&mut self) {
         if !self.log.entries.is_empty() {
+            if let Some(Entry::SessionStart { metadata, cwd, .. }) = self.log.entries.first() {
+                self.project = metadata.get("project").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| cwd.clone());
+            }
+            if let Some(mc) = &self.cfg.memory {
+                if let Some(d) = ql_memory::files::find_digest(&mc.paths.knowledge, &self.log.id) {
+                    self.digested_turns.store(d.meta.covered, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            self.start_memory();
             for e in &self.log.entries {
                 if let Entry::Usage { usage, .. } = e {
                     self.total.add(usage);
@@ -254,6 +302,10 @@ impl Agent {
             return self.main_loop().await;
         }
         let host = hostname();
+        let cwd = self.cfg.cwd.clone();
+        self.project = tokio::task::spawn_blocking(move || ql_memory::project::project_id(&cwd)).await.unwrap_or_default();
+        let mut metadata = self.cfg.metadata.clone();
+        metadata.insert("project".into(), serde_json::json!(self.project));
         self.record(Entry::SessionStart {
             id: self.log.id.clone(),
             created_at: chrono::Utc::now(),
@@ -261,14 +313,16 @@ impl Agent {
             host,
             os: std::env::consts::OS.into(),
             model: self.cfg.model.clone(),
-            metadata: self.cfg.metadata.clone(),
+            metadata,
         });
+        self.start_memory();
         self.emit(Event::SessionStarted { id: self.log.id.clone(), path: self.log.path.clone(), model: self.cfg.model.clone() });
         self.emit(Event::State(AgentState::Idle));
         self.main_loop().await
     }
 
     async fn main_loop(&mut self) {
+        let idle = self.cfg.memory.as_ref().filter(|m| m.digests).map(|m| std::time::Duration::from_secs(m.idle_minutes.max(1) * 60));
         while !self.shutdown {
             if !self.queue.is_empty() && !self.queue_paused {
                 self.busy = true;
@@ -284,7 +338,18 @@ impl Agent {
                 self.emit(Event::State(AgentState::Idle));
                 continue;
             }
-            match self.cmd_rx.recv().await {
+            let wait_digest = idle.filter(|_| self.needs_digest());
+            let cmd = match wait_digest {
+                Some(d) => match tokio::time::timeout(d, self.cmd_rx.recv()).await {
+                    Ok(c) => c,
+                    Err(_) => {
+                        self.spawn_session_digest();
+                        continue;
+                    }
+                },
+                None => self.cmd_rx.recv().await,
+            };
+            match cmd {
                 None => break,
                 Some(cmd) => {
                     if let Busy::Cancel = self.handle(cmd) {
@@ -296,6 +361,189 @@ impl Agent {
             }
         }
     }
+
+    fn turns(&self) -> usize {
+        self.log
+            .entries
+            .iter()
+            .filter(|e| matches!(e, Entry::Assistant { .. }) || matches!(e, Entry::User { source, .. } if !matches!(source, UserSource::Shell | UserSource::Hint)))
+            .count()
+    }
+
+    fn needs_digest(&self) -> bool {
+        let t = self.turns();
+        self.cfg.memory.as_ref().is_some_and(|m| m.digests)
+            && self.log.path.is_some()
+            && t >= 2
+            && t > self.digested_turns.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.digest_running.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Background: pull the knowledge repo, digest earlier sessions, open the history index.
+    fn start_memory(&mut self) {
+        tools::set_child_env(vec![
+            ("QWENLAKE_SESSION_ID".into(), self.log.id.clone()),
+            ("QWENLAKE_PROJECT".into(), self.project.clone()),
+            ("QWENLAKE_MODEL".into(), self.cfg.model.clone()),
+        ]);
+        let Some(mc) = self.cfg.memory.clone() else { return };
+        let (provider, ev, mem, current) = (self.provider.clone(), self.ev.clone(), self.memory.clone(), self.log.id.clone());
+        tokio::spawn(async move {
+            if mc.sync {
+                let k = mc.paths.knowledge.clone();
+                if let Ok(Err(e)) = tokio::task::spawn_blocking(move || ql_memory::sync::pull(&k)).await {
+                    let _ = ev.send(Event::Notice(format!("knowledge repo pull failed: {e}")));
+                }
+            }
+            if mc.digests && mc.catch_up > 0 {
+                let (paths, cur) = (mc.paths.clone(), current.clone());
+                let need = tokio::task::spawn_blocking(move || {
+                    ql_memory::sessions_needing_digest(&paths, Some(&cur), std::time::Duration::from_secs(600), 2)
+                })
+                .await
+                .unwrap_or_default();
+                let mut written = vec![];
+                for info in need.into_iter().take(mc.catch_up) {
+                    match digest::write(&*provider, &info, &mc.paths.knowledge).await {
+                        Ok(r) => written.push(r.path),
+                        Err(e) => {
+                            let _ = ev.send(Event::Notice(format!("digest of earlier session {} failed: {e}", info.id)));
+                            break;
+                        }
+                    }
+                }
+                if !written.is_empty() {
+                    let _ = ev.send(Event::Notice(format!("wrote digests for {} earlier session(s)", written.len())));
+                    if mc.sync {
+                        let (k, n) = (mc.paths.knowledge.clone(), written.len());
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let refs: Vec<&std::path::Path> = written.iter().map(|p| p.as_path()).collect();
+                            ql_memory::sync::commit_push(&k, &refs, &format!("Add {n} session digest(s)"), true)
+                        })
+                        .await;
+                    }
+                }
+            }
+            let paths = mc.paths.clone();
+            match tokio::task::spawn_blocking(move || ql_memory::Memory::open(paths)).await {
+                Ok(Ok(m)) => *mem.lock().unwrap() = Some(m),
+                Ok(Err(e)) => {
+                    let _ = ev.send(Event::Notice(format!("history index unavailable: {e}")));
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// Idle: write or refresh this session's digest in the background.
+    fn spawn_session_digest(&mut self) {
+        let (Some(mc), Some(path)) = (self.cfg.memory.clone(), self.log.path.clone()) else { return };
+        let (provider, ev, done, running, mem) =
+            (self.provider.clone(), self.ev.clone(), self.digested_turns.clone(), self.digest_running.clone(), self.memory.clone());
+        running.store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::spawn(async move {
+            if let Some(info) = ql_memory::read_session(&path) {
+                match digest::write(&*provider, &info, &mc.paths.knowledge).await {
+                    Ok(r) => {
+                        done.store(info.turns, std::sync::atomic::Ordering::Relaxed);
+                        let _ = ev.send(Event::Notice(format!("session digest saved: {}", r.title)));
+                        let k = mc.paths.knowledge.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if mc.sync {
+                                let _ = ql_memory::sync::commit_push(&k, &[r.path.as_path()], &format!("Add digest {}", info.id), false);
+                            }
+                            if let Some(m) = mem.lock().unwrap().as_mut() {
+                                let _ = m.refresh();
+                            }
+                        })
+                        .await;
+                    }
+                    Err(e) => {
+                        let _ = ev.send(Event::Notice(format!("session digest failed: {e}")));
+                    }
+                }
+            }
+            running.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    /// On exit: write the digest if the session changed since the last one. Ctrl+C / Esc skips it.
+    async fn exit_digest(&mut self) {
+        for _ in 0..100 {
+            if !self.digest_running.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if !self.needs_digest() {
+            return self.final_sync().await;
+        }
+        let (Some(mc), Some(path)) = (self.cfg.memory.clone(), self.log.path.clone()) else { return };
+        let Some(info) = ql_memory::read_session(&path) else { return };
+        self.emit(Event::State(AgentState::Digesting));
+        let provider = self.provider.clone();
+        let knowledge = mc.paths.knowledge.clone();
+        let work = digest::write(&*provider, &info, &knowledge);
+        tokio::pin!(work);
+        let result = loop {
+            tokio::select! {
+                r = &mut work => break Some(r),
+                c = self.cmd_rx.recv() => match c {
+                    Some(Command::Cancel) | Some(Command::Shutdown) | None => break None,
+                    _ => {}
+                },
+            }
+        };
+        match result {
+            Some(Ok(r)) => self.emit(Event::Notice(format!("session digest saved: {}", r.title))),
+            Some(Err(e)) => self.emit(Event::Notice(format!("session digest failed: {e}"))),
+            None => self.emit(Event::Notice("session digest skipped".into())),
+        }
+        self.final_sync().await;
+    }
+
+    async fn final_sync(&self) {
+        let Some(mc) = self.cfg.memory.clone().filter(|m| m.sync) else { return };
+        let (k, id) = (mc.paths.knowledge.clone(), self.log.id.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            ql_memory::sync::commit_push(&k, &[std::path::Path::new("digests"), std::path::Path::new("learnings")], &format!("Update knowledge ({id})"), true)
+        })
+        .await;
+    }
+
+    /// First message of a session: suggest relevant past sessions and learnings.
+    fn history_hints(&mut self, text: &str) {
+        if self.history_hinted || text.trim().is_empty() {
+            return;
+        }
+        let Some(min) = self.cfg.memory.as_ref().and_then(|m| m.hint_min_score) else { return };
+        let mem = self.memory.clone();
+        let Ok(mut guard) = mem.try_lock() else { return };
+        let Some(m) = guard.as_mut() else { return }; // index not ready yet
+        self.history_hinted = true;
+        let _ = m.refresh();
+        let q: String = text.chars().take(600).collect();
+        let opts = ql_memory::SearchOpts { project: Some(self.project.clone()), exclude_session: Some(self.log.id.clone()), limit: 3 };
+        let (s, l) = m.search(&q, &opts);
+        drop(guard);
+        let s: Vec<_> = s.into_iter().filter(|h| h.score >= min).collect();
+        let l: Vec<_> = l.into_iter().filter(|h| h.score >= min).take(3).collect();
+        if s.is_empty() && l.is_empty() {
+            return;
+        }
+        let knowledge = self.cfg.memory.as_ref().map(|m| m.paths.knowledge.clone()).unwrap_or_default();
+        let body = ql_memory::render_hint(&knowledge, &s, &l);
+        self.record(Entry::User {
+            id: new_id(),
+            text: format!(
+                "[qwenlake hint, not from the user] Relevant memory from earlier sessions. Use it to skip \
+                 rediscovery: go straight to the files and facts it names, and verify only what you change.\n{body}"
+            ),
+            source: UserSource::Hint,
+        });
+        self.emit(Event::HistoryHint { sessions: s.len(), learnings: l.len() });
+    }
+
 
     /// Handle a command in any state. Returns Cancel if the current work should stop.
     fn handle(&mut self, cmd: Command) -> Busy {
@@ -373,6 +621,7 @@ impl Agent {
         // The first queued message starts the turn; any others that piled up go with it.
         let texts: Vec<String> = self.queue.iter().cloned().collect();
         self.drain_queue(UserSource::Typed);
+        self.history_hints(&texts.join("\n"));
         self.skill_hints(&texts.join("\n"));
         loop {
             if !self.maybe_compact().await {
@@ -905,6 +1154,7 @@ mod tests {
             keep_recent_tokens: 20_000,
             skills: None,
             skill_hint_min_score: None,
+            memory: None,
             metadata: Default::default(),
         }
     }
