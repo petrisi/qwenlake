@@ -43,6 +43,8 @@ struct ToolView {
     status: ToolStatus,
 }
 
+type RenderedItem = (Option<u64>, Vec<Line<'static>>, Vec<Option<String>>, Vec<(usize, String)>);
+
 /// Rows reserved for an inline image in the conversation.
 const IMG_ROWS: usize = 14;
 
@@ -130,6 +132,8 @@ pub struct App {
     jobs: std::collections::BTreeMap<u32, ql_core::jobs::JobInfo>,
     /// Images to send with the next message.
     attachments: Vec<String>,
+    /// Rendered lines per conversation item: (cache key, lines, line owners, image slots).
+    render_cache: Vec<Option<RenderedItem>>,
     /// Session picker overlay (`/sessions`).
     sessions_ui: Option<crate::picker::Picker>,
     /// (sessions dir, knowledge dir) for the picker.
@@ -199,6 +203,7 @@ impl App {
             quota_refresh: false,
             jobs: Default::default(),
             attachments: vec![],
+            render_cache: vec![],
             sessions_ui: None,
             paths: None,
             resume_request: None,
@@ -517,7 +522,7 @@ impl App {
                             self.side_visible = false;
                             self.side_user_closed = true;
                         } else if self.rects.conv.contains(p) {
-                            let line = self.conv_top + (m.row.saturating_sub(self.rects.conv.y)) as usize;
+                            let line = (m.row.saturating_sub(self.rects.conv.y)) as usize;
                             if let Some(Some(id)) = self.line_owner.get(line) {
                                 self.side_jobs = false;
                                 self.side_tool = Some(id.clone());
@@ -946,15 +951,23 @@ impl App {
         let inner = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
         self.rects.conv = inner;
         let w = inner.width as usize;
-        let mut lines: Vec<Line> = vec![];
-        let mut owner: Vec<Option<String>> = vec![];
-        let mut slots: Vec<(usize, String)> = vec![];
         let push = |lines: &mut Vec<Line<'static>>, owner: &mut Vec<Option<String>>, l: Line<'static>, o: Option<String>| {
             lines.push(l);
             owner.push(o);
         };
 
-        for item in &self.items {
+        // Pass 1: (re)render items whose cache key changed; finished items are reused as-is.
+        let mut cache = std::mem::take(&mut self.render_cache);
+        cache.resize_with(self.items.len(), || None);
+        for (idx, item) in self.items.iter().enumerate() {
+            let key = self.item_key(item, w);
+            if key.is_some() && cache[idx].as_ref().is_some_and(|c| c.0 == key) {
+                continue;
+            }
+            let mut lines: Vec<Line<'static>> = vec![];
+            let mut owner: Vec<Option<String>> = vec![];
+            let mut slots: Vec<(usize, String)> = vec![];
+            'item: {
             match item {
                 Item::User { text, queued, images } => {
                     push(&mut lines, &mut owner, Line::raw(""), None);
@@ -997,7 +1010,7 @@ impl App {
                     }
                 }
                 Item::Tool(id) => {
-                    let Some(t) = self.tools.get(id) else { continue };
+                    let Some(t) = self.tools.get(id) else { break 'item };
                     let (icon, st) = match t.status {
                         ToolStatus::Running => (SPINNER[self.tick % SPINNER.len()], Style::default().fg(ACCENT)),
                         ToolStatus::Ok => ("✓", Style::default().fg(OK)),
@@ -1044,7 +1057,7 @@ impl App {
                         if all.len() > 400 {
                             push(&mut lines, &mut owner, Line::styled(format!("  … {} more lines in the side pane", all.len() - 400), Style::default().fg(DIM)), Some(id.clone()));
                         }
-                        continue;
+                        break 'item;
                     }
                     if t.name == "agent" && t.status != ToolStatus::Running {
                         let report = t.output.split("── report ──").nth(1).unwrap_or("").trim();
@@ -1052,7 +1065,7 @@ impl App {
                             let s: String = l.chars().take(w.saturating_sub(2)).collect();
                             push(&mut lines, &mut owner, Line::from(vec![Span::raw("  "), Span::styled(s, Style::default().fg(DIM))]), Some(id.clone()));
                         }
-                        continue;
+                        break 'item;
                     }
                     if t.name == "compact" {
                         let words = t.output.split_whitespace().count();
@@ -1062,7 +1075,7 @@ impl App {
                             Line::styled(format!("  summary: {words} words (Ctrl+O or click to read)"), Style::default().fg(DIM).add_modifier(Modifier::ITALIC)),
                             Some(id.clone()),
                         );
-                        continue;
+                        break 'item;
                     }
                     if t.diff.is_some() || matches!(t.name.as_str(), "edit" | "write" | "read" | "skill") {
                         if t.status != ToolStatus::Running {
@@ -1077,7 +1090,7 @@ impl App {
                             let st = if t.status == ToolStatus::Failed { ERR } else { DIM };
                             push(&mut lines, &mut owner, Line::from(vec![Span::raw("  "), Span::styled(s, Style::default().fg(st))]), Some(id.clone()));
                         }
-                        continue;
+                        break 'item;
                     }
                     let out_lines: Vec<&str> = t.output.trim_end().lines().collect();
                     let tail = &out_lines[out_lines.len().saturating_sub(3)..];
@@ -1105,25 +1118,57 @@ impl App {
                     }
                 }
             }
+                    }
+            cache[idx] = Some((key, lines, owner, slots));
         }
-
+        let counts: Vec<usize> = cache.iter().map(|c| c.as_ref().map_or(0, |c| c.1.len())).collect();
+        let total: usize = counts.iter().sum();
         let h = inner.height as usize;
-        let max_scroll = lines.len().saturating_sub(h);
+        let max_scroll = total.saturating_sub(h);
         if self.scroll_to_selected {
             self.scroll_to_selected = false;
-            if let Some(idx) = self.side_tool.as_ref().and_then(|id| owner.iter().position(|o| o.as_deref() == Some(id.as_str()))) {
-                let top = self.conv_top;
-                if idx < top || idx >= top + h {
-                    let want_top = idx.saturating_sub(h / 3).min(max_scroll);
-                    self.conv_scroll = max_scroll - want_top;
+            if let Some(sel) = self.side_tool.clone() {
+                let mut base = 0;
+                for (i, c) in cache.iter().enumerate() {
+                    if let Some(pos) = c.as_ref().and_then(|c| c.2.iter().position(|o| o.as_deref() == Some(sel.as_str()))) {
+                        let idx = base + pos;
+                        if idx < self.conv_top || idx >= self.conv_top + h {
+                            let want_top = idx.saturating_sub(h / 3).min(max_scroll);
+                            self.conv_scroll = max_scroll - want_top;
+                        }
+                        break;
+                    }
+                    base += counts[i];
                 }
             }
         }
         self.conv_scroll = self.conv_scroll.min(max_scroll);
         let top = max_scroll - self.conv_scroll;
         self.conv_top = top;
-        self.line_owner = owner;
-        let visible: Vec<Line> = lines.into_iter().skip(top).take(h).collect();
+        // Pass 2: materialize only the visible lines.
+        let mut visible: Vec<Line<'static>> = Vec::with_capacity(h);
+        let mut vis_owner: Vec<Option<String>> = Vec::with_capacity(h);
+        let mut slots: Vec<(usize, String)> = vec![];
+        let mut base = 0;
+        for (i, c) in cache.iter().enumerate() {
+            let n = counts[i];
+            if let Some(c) = c {
+                if base + n > top && base < top + h {
+                    let (from, to) = (top.saturating_sub(base), (top + h - base).min(n));
+                    visible.extend(c.1[from..to].iter().cloned());
+                    vis_owner.extend(c.2[from..to].iter().cloned());
+                }
+                for (r, path) in &c.3 {
+                    let at = base + r;
+                    if at >= top && at < top + h {
+                        slots.push((at, path.clone()));
+                    }
+                }
+            }
+            base += n;
+        }
+        self.render_cache = cache;
+        self.line_owner = vis_owner; // indexed from the first visible row
         f.render_widget(Paragraph::new(visible), inner);
         // Inline images: draw those whose reserved rows are fully on screen.
         for (start, path) in &slots {
@@ -1138,6 +1183,34 @@ impl App {
             let r = Rect { x: inner.right().saturating_sub(tag.len() as u16 + 1), y: inner.bottom().saturating_sub(1), width: tag.len() as u16, height: 1 };
             f.render_widget(Paragraph::new(Span::styled(tag, Style::default().fg(Color::Black).bg(WARN))), r);
         }
+    }
+
+    /// Cache key of an item's rendering; None = always re-render (running tools: spinner).
+    fn item_key(&self, item: &Item, w: usize) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (w, self.picker.is_some()).hash(&mut h);
+        match item {
+            Item::User { text, queued, images } => (0u8, text, queued, images).hash(&mut h),
+            Item::Reasoning(r) => (1u8, r, self.show_reasoning).hash(&mut h),
+            Item::Assistant(t) => (2u8, t).hash(&mut h),
+            Item::Notice(n) => (3u8, n).hash(&mut h),
+            Item::Error(e) => (4u8, e).hash(&mut h),
+            Item::Tool(id) => {
+                let t = self.tools.get(id)?;
+                if t.status == ToolStatus::Running {
+                    return None;
+                }
+                let selected = self.browsing && self.side_tool.as_deref() == Some(id.as_str());
+                let status = match t.status {
+                    ToolStatus::Ok => 0u8,
+                    ToolStatus::Failed => 1,
+                    ToolStatus::Running => 2,
+                };
+                (5u8, id, status, &t.output, t.diff.is_some(), &t.images, selected, self.expanded.contains(id)).hash(&mut h);
+            }
+        }
+        Some(h.finish())
     }
 
     fn draw_image(&mut self, f: &mut Frame, r: Rect, path: &str) {
@@ -1810,5 +1883,32 @@ mod tests {
         assert!(app.quit);
         assert!(app.resume_request.as_ref().unwrap().to_string_lossy().contains("aaa111"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Long-session render benchmark: `cargo test -p ql-tui --release bench_long -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_long_session_frame() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
+        for i in 0..500 {
+            app.on_core(Event::UserMessage { text: format!("question {i}: please look at the build and fix the failing test"), source: UserSource::Typed, images: vec![] });
+            app.on_core(Event::ReasoningDelta("Let me inspect the files first, then run the tests and check the error output carefully. ".repeat(4)));
+            app.on_core(Event::ToolStarted { call_id: format!("c{i}"), name: "shell".into(), arguments: r#"{"command":"cargo test 2>&1 | tail -20"}"#.into() });
+            app.on_core(Event::ToolFinished { call_id: format!("c{i}"), is_error: false, output: "running 12 tests\ntest a ... ok\ntest b ... ok\n[exit code: 0]".into(), diff: None });
+            app.on_core(Event::TextDelta(format!("## Result {i}\n\nThe **build** passes now. Changes:\n\n- fixed `parse_config`\n- added a test\n\n```rust\nfn main() {{ println!(\"ok\"); }}\n```\n\n| file | change |\n|---|---|\n| src/lib.rs | +3 -1 |\n")));
+            app.on_core(Event::AssistantDone { interrupted: false });
+        }
+        let mut term = Terminal::new(TestBackend::new(140, 45)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap(); // warm-up
+        let t = Instant::now();
+        let n = 20;
+        for k in 0..n {
+            app.on_tick();
+            if k % 2 == 0 { app.conv_scroll += 3; }
+            term.draw(|f| app.draw(f)).unwrap();
+        }
+        let per = t.elapsed() / n;
+        eprintln!("items: {} · frame: {per:?}", app.items.len());
     }
 }
