@@ -302,8 +302,8 @@ Prototypes:
 
 ## 11. Backlog
 
-Approved, not yet built (2026-12-05): generic background jobs pane; history-hint eval; scroll performance (cached wrapped lines); session picker
-(`/sessions`); pasting/attaching images in the input; retry of failed streams; better learnings
+Approved, not yet built (2026-12-05): history-hint eval; scroll performance (cached wrapped lines); session picker
+(`/sessions`); pasting/attaching images in the input; better learnings
 capture (proposed learnings from digests); registry refresh (`models refresh` command + published registry + thin skill; sources: `/models`
 endpoint, QwenCloud CDN catalog, `qwencloud models info`, per-model docs pages). QwenCloud CLI integration done 2026-12-05:
 built-in `qwencloud-account` skill (own content adapted from QwenCloud/qwencloud-ai, Apache-2.0), quota in
@@ -317,3 +317,6 @@ Postponed (by the user, 2026-12-05):
 | Cost / credit estimates | cost not important; revisit only if Token Plan remaining quota can be read programmatically |
 | Voice tuning (turn detection, echo cancellation, hold-to-talk, progress cues, playback speed) | needs real-use evaluation first |
 | Settings UI | the agent can edit config via the `qwenlake-config` skill on request |
+
+Done 2026-12-05: stream retry (2 retries, backoff, partial discarded); generic background jobs
+(shell `background: true`, completion delivered as a Job message, F3 view, `/jobs`, max 4).

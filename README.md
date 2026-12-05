@@ -65,6 +65,7 @@ Session logs (JSONL) go to `~/.local/share/qwenlake/sessions/` (`--no-save` to d
 | `!cmd` | run `cmd` in the project directory; output is added to the agent's context (no turn is started) |
 | Ctrl+R | show / hide reasoning |
 | Ctrl+C | clear input → cancel → quit (press twice) |
+| F3 | background jobs view |
 | F4 | dictate (press again to stop) |
 | F6 / `/voice` | realtime voice mode |
 | `/speak` | read replies aloud |
@@ -138,6 +139,18 @@ Vision: `read` on an image file shows it to the model (downscaled to ≤1280 px,
 without vision get a note instead. Generated and viewed images are drawn inline in the conversation
 and in the side pane: kitty, sixel or iTerm2 graphics when the terminal supports them, coloured
 half-blocks otherwise (`QWENLAKE_GRAPHICS=off` forces half-blocks).
+
+## Background jobs
+
+The agent can run any shell command as a background job (`"background": true`): long builds, test
+suites, dev servers, `qwenlake gen video …`. It gets a job id immediately and keeps working; when the
+job ends, its exit status and last output arrive as a message at the next step (or start a turn when
+idle) — no polling. Up to 4 jobs run at once; output is logged to the session artifacts folder; jobs
+are stopped when qwenlake exits. F3 shows the jobs with live output, `/jobs` lists them,
+`/jobs cancel N` stops one. Background commands go through the safeguard like any other.
+
+A dropped connection mid-response is retried (up to 2 times, with backoff); the partial output is
+discarded.
 
 ## QwenCloud account
 

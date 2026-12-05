@@ -52,7 +52,8 @@ pub fn definitions(shell: ShellKind) -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "The command to run."},
-                    "timeout_secs": {"type": "integer", "description": "Optional timeout in seconds."}
+                    "timeout_secs": {"type": "integer", "description": "Optional timeout in seconds."},
+                    "background": {"type": "boolean", "description": "Run as a background job without waiting (long builds, servers, video generation). You get a job id now and a message with the result when it ends; do not poll."}
                 },
                 "required": ["command"]
             }),

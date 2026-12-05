@@ -673,3 +673,67 @@ async fn live_safeguard_denial_is_respected() {
     let _ = std::fs::remove_dir_all(&victim);
     let _ = std::fs::remove_dir_all(&project);
 }
+
+/// Background jobs with a real model: it starts the job, keeps going, and reports when it ends.
+#[tokio::test]
+#[ignore]
+async fn live_background_job() {
+    let key = std::env::var("QWENLAKE_API_KEY").expect("QWENLAKE_API_KEY");
+    let model = std::env::var("QL_LIVE_MODEL").unwrap_or_else(|_| "qwen4-max".into());
+    let dir = std::env::temp_dir().join(format!("ql-bg-{}", ql_core::log::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = Arc::new(OpenAiProvider::new(TOKEN_PLAN_BASE, key).unwrap());
+    let cfg = CoreConfig {
+        model: model.clone(),
+        shell: ShellKind::platform_default(),
+        cwd: dir.clone(),
+        sessions_dir: None,
+        resume: None,
+        effort: None,
+        compact_at: 160_000,
+        keep_recent_tokens: 20_000,
+        skills: None,
+        skill_hint_min_score: None,
+        memory: None,
+        embeddings: None,
+        subagent: None,
+        max_steps: None,
+        role_prompt: None,
+        shared_embedder: None,
+        safety: None,
+        approvals: None,
+        metadata: Default::default(),
+    };
+    let mut h = ql_core::spawn(p, cfg);
+    h.commands
+        .send(Command::Submit("Start `sleep 4 && echo artifact-ready-42` as a background job (it simulates a slow build). While it runs, tell me the current date with a normal command. When the job finishes, tell me its output.".into()))
+        .unwrap();
+    let (mut bg, mut job_msg, mut text_after, mut idle) = (false, false, String::new(), 0);
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(120), h.events.recv()).await {
+        match ev {
+            Event::ToolStarted { name, arguments, .. } => {
+                eprintln!("  {name} {arguments}");
+                if arguments.contains("\"background\"") && arguments.contains("true") {
+                    bg = true;
+                }
+            }
+            Event::UserMessage { text, source: ql_core::log::UserSource::Job } => {
+                eprintln!("  job message: {}", text.lines().next().unwrap_or(""));
+                job_msg = true;
+            }
+            Event::TextDelta(d) if job_msg => text_after.push_str(&d),
+            Event::Error(e) => panic!("{e}"),
+            Event::State(AgentState::Idle) => {
+                idle += 1;
+                if job_msg && idle >= 2 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    eprintln!("model={model} background={bg} reply_after_job={:?}", text_after.trim());
+    assert!(bg, "should start a background job");
+    assert!(job_msg, "job completion should be delivered");
+    assert!(text_after.contains("artifact-ready-42"));
+}

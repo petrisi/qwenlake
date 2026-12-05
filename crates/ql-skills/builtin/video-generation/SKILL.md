@@ -12,9 +12,10 @@ qwenlake gen video "<prompt>" [--resolution 720P] [--duration 5] [--ratio 16:9] 
 qwenlake gen video "<motion description>" --image first_frame.png     # image-to-video
 ```
 
-Videos take about 1–5 minutes. The command polls and downloads the MP4 (`[artifact] <path>`);
-run it with a shell `timeout_secs` of 900. For long jobs use `--detach`, keep working, and later
-run `qwenlake gen status <task_id> --wait`.
+Videos take about 1–5 minutes. Run the command as a **background job** (shell tool with
+`"background": true`, `timeout_secs` 1800): you get a job id at once, can keep working, and receive
+a message with the result (including the `[artifact] <path>` line) when it finishes. Do not poll.
+If a task id was printed but the job was interrupted: `qwenlake gen status <task_id> --wait`.
 
 ## Choosing settings
 

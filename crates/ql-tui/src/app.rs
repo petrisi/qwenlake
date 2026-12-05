@@ -127,6 +127,9 @@ pub struct App {
     pub quota: String,
     /// Ask the UI loop to re-read the quota (e.g. after a quota error).
     pub quota_refresh: bool,
+    jobs: std::collections::BTreeMap<u32, ql_core::jobs::JobInfo>,
+    /// Side pane shows background jobs instead of a tool call.
+    side_jobs: bool,
     /// Text of the current assistant message and the last finished answer of this turn.
     cur_msg: String,
     last_answer: String,
@@ -186,6 +189,8 @@ impl App {
             voice_status: String::new(),
             quota: String::new(),
             quota_refresh: false,
+            jobs: Default::default(),
+            side_jobs: false,
             cur_msg: String::new(),
             last_answer: String::new(),
             turn_done: None,
@@ -264,6 +269,9 @@ impl App {
                     self.turn_done = Some(std::mem::take(&mut self.last_answer));
                 }
                 self.state = s;
+            }
+            Event::UserMessage { text, source: UserSource::Job } => {
+                self.items.push(Item::Notice(format!("⚙ {}", text.lines().next().unwrap_or(""))));
             }
             Event::UserMessage { text, source } => {
                 self.items.push(Item::User { text, queued: source == UserSource::Queued });
@@ -358,6 +366,12 @@ impl App {
                 self.items.push(Item::Error(e))
             }
             Event::Exited => self.exited = true,
+            Event::JobUpdate(j) => {
+                if j.status == ql_core::jobs::JobStatus::Running && !self.jobs.contains_key(&j.id) {
+                    self.items.push(Item::Notice(format!("⚙ job #{} started: {} (F3 to watch)", j.id, j.command)));
+                }
+                self.jobs.insert(j.id, j);
+            }
             Event::HistoryHint { sessions, learnings } => {
                 let mut parts = vec![];
                 if learnings > 0 {
@@ -410,6 +424,7 @@ impl App {
             match e {
                 Entry::User { text, source, .. } if source == UserSource::Shell => self.add_user_shell_from_log(&text),
                 Entry::User { source: UserSource::Hint, .. } => {}
+                Entry::User { text, source: UserSource::Job, .. } => self.items.push(Item::Notice(format!("⚙ {}", text.lines().next().unwrap_or("")))),
                 Entry::User { text, source, .. } => {
                     n += 1;
                     self.items.push(Item::User { text, queued: source == UserSource::Queued });
@@ -482,6 +497,7 @@ impl App {
                         } else if self.rects.conv.contains(p) {
                             let line = self.conv_top + (m.row.saturating_sub(self.rects.conv.y)) as usize;
                             if let Some(Some(id)) = self.line_owner.get(line) {
+                                self.side_jobs = false;
                                 self.side_tool = Some(id.clone());
                                 self.side_visible = true;
                                 self.side_scroll = 0;
@@ -548,6 +564,13 @@ impl App {
                 self.side_user_closed = !self.side_visible;
                 if self.side_visible && self.side_tool.is_none() {
                     self.side_tool = self.tool_order.last().cloned();
+                }
+            }
+            KeyCode::F(3) => {
+                self.side_jobs = !(self.side_jobs && self.side_visible);
+                self.side_visible = self.side_jobs || self.side_visible;
+                if self.side_jobs {
+                    self.side_user_closed = false;
                 }
             }
             KeyCode::F(4) => self.voice_action = Some(crate::voice::Action::ToggleDictation),
@@ -630,6 +653,7 @@ impl App {
             None => n - 1, // start from the most recent call
         };
         self.browsing = true;
+        self.side_jobs = false;
         self.side_tool = Some(self.tool_order[next as usize].clone());
         self.side_visible = true;
         self.side_user_closed = false;
@@ -687,6 +711,17 @@ impl App {
                 }
             },
             "clear" => self.items.clear(),
+            "jobs" => match (parts.next(), parts.next().and_then(|n| n.trim_start_matches('#').parse::<u32>().ok())) {
+                (Some("cancel"), Some(id)) => self.send(Command::CancelJob(id)),
+                _ => {
+                    if self.jobs.is_empty() {
+                        self.items.push(Item::Notice("no background jobs".into()));
+                    }
+                    for j in self.jobs.values() {
+                        self.items.push(Item::Notice(format!("#{} {} — {}", j.id, ql_core::jobs::status_label(j), j.command)));
+                    }
+                }
+            },
             "voice" => self.voice_action = Some(crate::voice::Action::ToggleRealtime),
             "speak" => self.voice_action = Some(crate::voice::Action::ToggleSpeak),
             "dictate" => self.voice_action = Some(crate::voice::Action::ToggleDictation),
@@ -700,7 +735,7 @@ impl App {
                  Shift+←/→ switch tool in side pane · click a tool line to inspect it · Ctrl+R toggle reasoning · \
                  Alt+↑/↓ browse tool calls (Esc stops browsing) · Ctrl+O expand/collapse the selected call · \
                  Ctrl+C clear/cancel/quit (twice). Input: !cmd runs a shell command in the project directory; its output \
-                 is added to the agent's context. Voice: F4 dictate (press again to stop) · /speak read replies aloud · \
+                 is added to the agent's context. Jobs: F3 view · /jobs · /jobs cancel N. Voice: F4 dictate (press again to stop) · /speak read replies aloud · \
                  /voice or F6 talk with the agent (realtime). Commands: /model [id] · /compact [focus] · /clear · /quit"
                     .into(),
             )),
@@ -948,7 +983,58 @@ impl App {
         }
     }
 
+    fn draw_jobs(&self, f: &mut Frame, area: Rect) {
+        f.render_widget(Clear, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(DIM))
+            .title(Line::styled(" background jobs ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
+            .title(Line::styled(" /jobs cancel N · F3 ", Style::default().fg(DIM)).right_aligned());
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let w = inner.width as usize;
+        let mut lines: Vec<Line> = vec![];
+        if self.jobs.is_empty() {
+            lines.push(Line::styled("No background jobs. The agent starts them with shell background: true.", Style::default().fg(DIM)));
+        }
+        for j in self.jobs.values().rev() {
+            let running = j.status == ql_core::jobs::JobStatus::Running;
+            let color = match j.status {
+                ql_core::jobs::JobStatus::Running => ACCENT,
+                ql_core::jobs::JobStatus::Done(0) => OK,
+                _ => ERR,
+            };
+            let icon = if running { SPINNER[self.tick % SPINNER.len()] } else if j.status == ql_core::jobs::JobStatus::Done(0) { "✓" } else { "✗" };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{icon} #{} ", j.id), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                Span::styled(ql_core::jobs::status_label(j), Style::default().fg(color)),
+            ]));
+            for l in wrap(&format!("$ {}", j.command), w).into_iter().take(2) {
+                lines.push(Line::styled(l, Style::default().fg(CODE)));
+            }
+            // Live tail from the log file (last few lines).
+            let tail: Vec<String> = std::fs::read(&j.log)
+                .ok()
+                .map(|b| {
+                    let s = String::from_utf8_lossy(&b[b.len().saturating_sub(2048)..]).to_string();
+                    s.lines().rev().take(if running { 6 } else { 2 }).map(String::from).collect::<Vec<_>>().into_iter().rev().collect()
+                })
+                .unwrap_or_default();
+            for l in tail {
+                let s: String = l.chars().take(w.saturating_sub(2)).collect();
+                lines.push(Line::styled(format!("  {s}"), Style::default().fg(DIM)));
+            }
+            lines.push(Line::raw(""));
+        }
+        f.render_widget(Paragraph::new(lines.into_iter().take(inner.height as usize).collect::<Vec<_>>()), inner);
+    }
+
     fn draw_side(&mut self, f: &mut Frame, area: Rect) {
+        if self.side_jobs {
+            self.rects.side_close = Some(Rect { x: area.right().saturating_sub(4), y: area.y, width: 3, height: 1 });
+            return self.draw_jobs(f, area);
+        }
         f.render_widget(Clear, area);
         let tool = self.side_tool.as_ref().and_then(|id| self.tools.get(id).map(|t| (id, t)));
         let title = match &tool {
@@ -1146,6 +1232,8 @@ impl App {
         ];
         let quit_hint = if self.quit_armed.is_some() { " press Ctrl+C again to quit " } else { "" };
         let quota = if self.quota.is_empty() { String::new() } else { format!("{} · ", self.quota) };
+        let running = self.jobs.values().filter(|j| j.status == ql_core::jobs::JobStatus::Running).count();
+        let quota = if running > 0 { format!("⚙ {running} job{} · {quota}", if running == 1 { "" } else { "s" }) } else { quota };
         let right = format!(
             "{quit_hint} {quota}in {} (cached {}) · out {} · {} ",
             fmt_k(u.prompt_tokens),
@@ -1447,5 +1535,28 @@ mod tests {
         assert!(app.editor.is_empty());
         app.on_term(key(KeyCode::Char('n')));
         assert_eq!(rrx.try_recv().unwrap(), ql_core::safety::Decision::Deny);
+    }
+
+    #[test]
+    fn jobs_view_and_status() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
+        let job = |id, status| ql_core::jobs::JobInfo {
+            id,
+            command: format!("cargo build --release # {id}"),
+            started: Instant::now(),
+            ended: None,
+            status,
+            log: std::path::PathBuf::from("/nonexistent/job.log"),
+            tail: Default::default(),
+        };
+        app.on_core(Event::JobUpdate(job(1, ql_core::jobs::JobStatus::Running)));
+        app.on_core(Event::JobUpdate(job(2, ql_core::jobs::JobStatus::Done(0))));
+        app.on_term(key(KeyCode::F(3)));
+        let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let sc = screen(&term);
+        assert!(sc.contains("background jobs") && sc.contains("#1 running") && sc.contains("#2 done"), "{sc}");
+        assert!(sc.contains("⚙ 1 job"), "status bar shows running jobs");
     }
 }

@@ -5,6 +5,7 @@ pub mod compact;
 pub mod digest;
 pub mod embeddings;
 pub mod fileops;
+pub mod jobs;
 pub mod log;
 pub mod sessions;
 pub mod safety;
@@ -39,6 +40,10 @@ pub enum Command {
     UserShell(String),
     /// Internal: a user shell command finished; payload is the context text.
     ShellDone(String),
+    /// Internal: a background job ended; payload is the message for the agent.
+    JobDone(String),
+    /// Cancel a background job by id.
+    CancelJob(u32),
     /// Internal: replace the skill library (e.g. once embeddings are attached).
     SwapLibrary(Arc<ql_skills::Library>),
     Shutdown,
@@ -83,6 +88,8 @@ pub enum Event {
     HistoryHint { sessions: usize, learnings: usize },
     /// The core finished (after any exit digest); the UI can quit.
     Exited,
+    /// A background job started, changed state or ended.
+    JobUpdate(jobs::JobInfo),
     ModelChanged(String),
     Notice(String),
     Error(String),
@@ -193,6 +200,9 @@ struct Agent {
     history_hinted: bool,
     project: String,
     embedder: Arc<std::sync::RwLock<Option<Arc<ql_embed::Embedder>>>>,
+    jobs: jobs::Jobs,
+    /// Finished-job messages waiting to be delivered.
+    job_queue: VecDeque<String>,
 }
 
 enum Busy {
@@ -201,6 +211,8 @@ enum Busy {
 }
 
 enum Step {
+    /// The stream broke with a transient error; nothing was recorded, the step can be re-requested.
+    Retry(String),
     Done(Vec<ToolCall>),
     Interrupted,
     Failed,
@@ -261,6 +273,8 @@ impl Agent {
             history_hinted: false,
             project: String::new(),
             embedder,
+            jobs: jobs::Jobs::default(),
+            job_queue: VecDeque::new(),
         }
     }
 
@@ -293,6 +307,7 @@ impl Agent {
 
     async fn run(&mut self) {
         self.run_inner().await;
+        self.jobs.cancel_all();
         self.exit_digest().await;
         self.emit(Event::Exited);
     }
@@ -349,7 +364,7 @@ impl Agent {
     async fn main_loop(&mut self) {
         let idle = self.cfg.memory.as_ref().filter(|m| m.digests).map(|m| std::time::Duration::from_secs(m.idle_minutes.max(1) * 60));
         while !self.shutdown {
-            if !self.queue.is_empty() && !self.queue_paused {
+            if (!self.queue.is_empty() || !self.job_queue.is_empty()) && !self.queue_paused {
                 self.busy = true;
                 self.run_turn().await;
                 self.busy = false;
@@ -628,6 +643,11 @@ impl Agent {
             }
             Command::UserShell(cmd) => self.spawn_user_shell(cmd),
             Command::SwapLibrary(lib) => self.library = Some(lib),
+            Command::JobDone(text) => self.job_queue.push_back(text),
+            Command::CancelJob(id) => {
+                let ok = self.jobs.cancel(id);
+                self.emit(Event::Notice(if ok { format!("cancelling job #{id}") } else { format!("no running job #{id}") }));
+            }
             Command::ShellDone(text) => {
                 if self.busy {
                     self.pending_context.push(text);
@@ -650,6 +670,10 @@ impl Agent {
         for text in std::mem::take(&mut self.pending_context) {
             self.record(Entry::User { id: new_id(), text, source: UserSource::Shell });
         }
+        for text in std::mem::take(&mut self.job_queue) {
+            self.emit(Event::UserMessage { text: text.clone(), source: UserSource::Job });
+            self.record(Entry::User { id: new_id(), text, source: UserSource::Job });
+        }
         if self.queue.is_empty() {
             return false;
         }
@@ -668,6 +692,7 @@ impl Agent {
         self.history_hints(&texts.join("\n"));
         self.skill_hints(&texts.join("\n"));
         let mut steps = 0usize;
+        let mut retries = 0u32;
         loop {
             steps += 1;
             if let Some(max) = self.cfg.max_steps {
@@ -685,7 +710,30 @@ impl Agent {
             if !self.maybe_compact().await {
                 return;
             }
-            match self.request().await {
+            let step = self.request().await;
+            if let Step::Retry(e) = &step {
+                retries += 1;
+                if retries > 2 {
+                    self.emit(Event::Error(format!("{e} (gave up after 2 retries)")));
+                    return;
+                }
+                self.emit(Event::Notice(format!("connection problem: {e} — retrying ({retries}/2)")));
+                let wait = tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(retries)));
+                tokio::pin!(wait);
+                loop {
+                    tokio::select! {
+                        _ = &mut wait => break,
+                        c = self.cmd_rx.recv() => match c {
+                            None => return,
+                            Some(c) => if let Busy::Cancel = self.handle(c) { self.pause_queue_after_cancel(); return; },
+                        },
+                    }
+                }
+                continue;
+            }
+            retries = 0;
+            match step {
+                Step::Retry(_) => unreachable!(),
                 Step::Failed | Step::Interrupted => return,
                 Step::Done(calls) if calls.is_empty() => return, // outer loop picks up any queued input
                 Step::Done(calls) => {
@@ -812,6 +860,12 @@ impl Agent {
                 .collect()
         };
         let partial = interrupted || failed.is_some();
+        // Transient failure (dropped connection, 5xx, rate limit): discard the partial output so the
+        // step can be requested again cleanly.
+        if let Some(e) = failed.as_ref().filter(|e| e.is_retryable() && !interrupted) {
+            self.emit(Event::AssistantDone { interrupted: true });
+            return Step::Retry(e.to_string());
+        }
         if !(text.is_empty() && reasoning.is_empty() && tool_calls.is_empty()) {
             self.record(Entry::Assistant {
                 id: new_id(),
@@ -1174,6 +1228,10 @@ impl Agent {
             }
             if call.name == "shell" {
                 match self.guard_shell(&call).await {
+                    Guard::Run if serde_json::from_str::<serde_json::Value>(&call.arguments).ok().is_some_and(|a| a["background"] == true) => {
+                        self.start_job(call);
+                        continue;
+                    }
                     Guard::Run => {}
                     Guard::Refused(msg) => {
                         self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
@@ -1241,6 +1299,25 @@ impl Agent {
             }
         }
         true
+    }
+}
+
+impl Agent {
+    fn start_job(&mut self, call: ToolCall) {
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+        let cmd = args["command"].as_str().unwrap_or("").to_string();
+        let timeout = std::time::Duration::from_secs(args["timeout_secs"].as_u64().unwrap_or(7200).clamp(1, 24 * 3600));
+        let log_dir = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("qwenlake").join("artifacts").join(&self.log.id);
+        self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
+        let (output, is_error) = match self.jobs.start(cmd, self.cfg.shell, timeout, log_dir, self.ev.clone(), self.cmd_tx.clone()) {
+            Ok(j) => (
+                format!("Started background job #{} (log: {}). You will receive a message with the result when it ends; do not poll or sleep-wait for it.", j.id, j.log.display()),
+                false,
+            ),
+            Err(e) => (format!("Could not start background job: {e}"), true),
+        };
+        self.record(Entry::ToolResult { id: new_id(), call_id: call.id.clone(), name: call.name.clone(), output: output.clone(), is_error, diff: None, images: vec![] });
+        self.emit(Event::ToolFinished { call_id: call.id, is_error, output, diff: None });
     }
 }
 
@@ -1647,6 +1724,69 @@ mod tests {
         let (evs, _) = guarded_run("guard-confirm please", Some(safety::Decision::Once)).await;
         // allowed: the (harmless) command actually ran
         assert!(evs.iter().any(|e| matches!(e, Event::ToolFinished { output, .. } if output.contains("[exit code: 0]"))));
+    }
+
+    /// Fails mid-stream on the first call, then works.
+    struct Flaky(std::sync::atomic::AtomicUsize);
+    impl ql_provider::Provider for Flaky {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+        fn stream_chat(&self, _r: ql_provider::ChatRequest) -> mpsc::Receiver<Result<StreamEvent, ql_provider::ProviderError>> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                if n == 0 {
+                    let _ = tx.send(Ok(StreamEvent::TextDelta("partial answ".into()))).await;
+                    let _ = tx.send(Err(ql_provider::ProviderError::Network("connection reset by peer".into()))).await;
+                } else {
+                    let _ = tx.send(Ok(StreamEvent::TextDelta("complete answer".into()))).await;
+                    let _ = tx.send(Ok(StreamEvent::Finish("stop".into()))).await;
+                }
+            });
+            rx
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_stream_is_retried_and_partial_discarded() {
+        let mut h = spawn(Arc::new(Flaky(Default::default())), cfg());
+        h.commands.send(Command::Submit("hello".into())).unwrap();
+        let evs = collect_until_idle(&mut h, 1).await;
+        assert!(evs.iter().any(|e| matches!(e, Event::Notice(n) if n.contains("retrying (1/2)"))));
+        assert!(evs.iter().any(|e| matches!(e, Event::TextDelta(t) if t == "complete answer")));
+        assert!(!evs.iter().any(|e| matches!(e, Event::Error(_))));
+    }
+
+    #[tokio::test]
+    async fn background_job_reports_back_and_starts_a_turn() {
+        // Mock issues a foreground shell for "run"; drive the job directly via the Jobs API instead.
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+        let mut h = spawn(p, cfg());
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let jobs = jobs::Jobs::default();
+        let dir = std::env::temp_dir().join(format!("ql-jobs-{}", new_id()));
+        let j = jobs.start("echo building; sleep 1; echo built".into(), ShellKind::platform_default(), Duration::from_secs(30), dir.clone(), ev_tx, h.commands.clone()).unwrap();
+        assert_eq!(j.status, jobs::JobStatus::Running);
+        // the job's completion message arrives as a Job user message and starts a turn
+        let mut got_msg = false;
+        let mut got_reply = false;
+        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(15), h.events.recv()).await {
+            match e {
+                Event::UserMessage { text, source: UserSource::Job } => {
+                    assert!(text.contains("finished successfully") && text.contains("built"));
+                    got_msg = true;
+                }
+                Event::TextDelta(_) if got_msg => got_reply = true,
+                Event::State(AgentState::Idle) if got_reply => break,
+                _ => {}
+            }
+        }
+        assert!(got_msg && got_reply);
+        let updates: Vec<_> = std::iter::from_fn(|| ev_rx.try_recv().ok()).collect();
+        assert!(updates.iter().any(|e| matches!(e, Event::JobUpdate(j) if j.status == jobs::JobStatus::Done(0))));
+        assert!(std::fs::read_to_string(dir.join("job-1.log")).unwrap().contains("built"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
