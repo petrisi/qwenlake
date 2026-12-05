@@ -7,6 +7,8 @@ verified_at = "2026-12-05"
 # Night discount window in UTC hours [start, end): 22:00–08:00 UTC+8.
 night_window_utc = [14, 24]
 night_valid_until = ""   # docs call the discount "limited-time"; set when known
+# Listed by /models but not for direct use: `auto` routes to an unfixed model; `decision-model` is internal.
+ignored_ids = ["auto", "decision-model"]
 
 [[model]]
 id = "qwen4-max"

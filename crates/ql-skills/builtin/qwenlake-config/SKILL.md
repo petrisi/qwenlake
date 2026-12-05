@@ -13,7 +13,8 @@ metadata:
 | File | Purpose |
 |---|---|
 | `<config dir>/config.toml` | main settings (create a commented sample with `qwenlake config`) |
-| `<config dir>/models.toml` | model registry overrides and additions |
+| `<config dir>/models.toml` | model registry overrides and additions (yours; wins over everything) |
+| `<config dir>/registry.toml` | published registry snapshot from `qwenlake models update` (used if newer than the built-in one) |
 | `<config dir>/skills/` | default user skill library |
 
 `<config dir>` is `~/.config/qwenlake` on Linux and `%APPDATA%\qwenlake` on Windows.
@@ -40,7 +41,22 @@ comments intact.
 
 ## Model registry
 
-`qwenlake models` prints the effective registry (built-in snapshot + `models.toml`) and roles.
+`qwenlake models` prints the effective registry (built-in snapshot < `registry.toml` < `models.toml`) and roles.
+
+When a model id is rejected as unknown, the user mentions a model qwenlake does not know, or asks
+whether new models are available:
+
+```sh
+qwenlake models refresh            # diff: registry vs /models (what the key can call) and the QwenCloud catalog
+qwenlake models refresh --probe    # also test new chat models (≈4 small requests each)
+qwenlake models refresh --probe --write   # append entries for new chat models to models.toml
+qwenlake models update             # fetch the published registry snapshot instead
+```
+
+Show the user the diff and ask before `--write`. New media models (image, video, speech) are only
+listed: use one by setting its role in `models.toml`. Entries written by refresh lack a context
+size unless the QwenCloud CLI is installed (qwenlake then assumes 128k); add `context` from the
+model's docs page when known.
 Entries in `models.toml` merge field by field with the built-in entry of the same `id`:
 
 ```toml
@@ -64,7 +80,8 @@ compact = "qwen3.8-flash"
 deep_think = "deepseek-v4-pro-0813"
 ```
 
-Roles: `main`, `subagent`, `digest`, `compact`, `vision`, `utility`, `deep_think`.
+Roles: `main`, `subagent`, `digest`, `compact`, `vision`, `utility`, `deep_think`, and media roles
+`image`, `video`, `tts`, `asr`, `realtime`.
 
 ## Verifying changes
 

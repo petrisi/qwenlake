@@ -70,15 +70,15 @@ pub async fn quick(p: &dyn Provider, model: &str) -> anyhow::Result<()> {
 
 #[derive(Serialize, Default, Debug)]
 pub struct ProbeResult {
-    model: String,
-    basic: Option<String>,
-    reasoning_chars: usize,
-    ttft_ms: u128,
-    tool_call: Option<String>,
-    tool_roundtrip: Option<String>,
-    effort: Option<String>,
-    cached_tokens_seen: u64,
-    errors: Vec<String>,
+    pub model: String,
+    pub basic: Option<String>,
+    pub reasoning_chars: usize,
+    pub ttft_ms: u128,
+    pub tool_call: Option<String>,
+    pub tool_roundtrip: Option<String>,
+    pub effort: Option<String>,
+    pub cached_tokens_seen: u64,
+    pub errors: Vec<String>,
 }
 
 fn tool_def() -> ToolDef {
@@ -89,7 +89,7 @@ fn tool_def() -> ToolDef {
     }
 }
 
-async fn probe_one(p: Arc<dyn Provider>, model: String) -> ProbeResult {
+pub async fn probe_one(p: Arc<dyn Provider>, model: String) -> ProbeResult {
     let reg = models::registry();
     let info = reg.lookup(&model).cloned().unwrap_or_default();
     let mut r = ProbeResult { model: model.clone(), ..Default::default() };

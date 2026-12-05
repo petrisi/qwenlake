@@ -3,6 +3,7 @@ mod doctor;
 mod embedcfg;
 mod historycmd;
 mod mediacmd;
+mod modelscmd;
 mod skillcmd;
 
 use clap::{Parser, Subcommand};
@@ -50,6 +51,23 @@ enum ModelsCmd {
     },
     /// Show local search models and whether they are installed.
     Status,
+    /// Compare the registry with /models and the QwenCloud catalog; --write appends new models to models.toml.
+    Refresh {
+        /// Probe new chat models (streaming, reasoning, tool calls; ≈4 small requests each).
+        #[arg(long)]
+        probe: bool,
+        /// Append entries for new chat models to ~/.config/qwenlake/models.toml.
+        #[arg(long)]
+        write: bool,
+        /// Catalog section: individual or team.
+        #[arg(long, default_value = "individual")]
+        plan: String,
+    },
+    /// Download the published registry snapshot (validated) into ~/.config/qwenlake/registry.toml.
+    Update {
+        #[arg(long)]
+        url: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -191,6 +209,14 @@ async fn main() -> anyhow::Result<()> {
             }
             println!("installed in {}", ql_embed::models::models_dir().display());
             Ok(())
+        }
+        Some(Cmd::Models { action: Some(ModelsCmd::Refresh { probe, write, plan }) }) => {
+            let var = s.cfg.api_key_env.clone().unwrap_or_else(|| "QWENLAKE_API_KEY".into());
+            let key = std::env::var(&var).map_err(|_| anyhow::anyhow!("{var} is not set"))?;
+            modelscmd::refresh(&s.base_url(), &key, Arc::new(s.provider()?), &plan, probe, write).await
+        }
+        Some(Cmd::Models { action: Some(ModelsCmd::Update { url }) }) => {
+            modelscmd::update(url.as_deref().or(s.cfg.registry_url.as_deref()).unwrap_or(modelscmd::REGISTRY_URL)).await
         }
         Some(Cmd::Models { action: Some(ModelsCmd::Status) }) => {
             for m in [ql_embed::models::GRANITE, ql_embed::models::GTE, ql_embed::models::reranker()] {

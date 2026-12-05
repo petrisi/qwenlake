@@ -66,6 +66,8 @@ pub struct Config {
     pub embed_model: Option<String>,
     pub skill_hint_min_similarity: Option<f32>,
     pub history_hint_min_similarity: Option<f32>,
+    /// Where `qwenlake models update` fetches the published registry.
+    pub registry_url: Option<String>,
     pub subagents: Option<bool>,
     pub subagent_max_steps: Option<usize>,
     pub voice: Option<bool>,
@@ -111,7 +113,12 @@ pub fn load() -> anyhow::Result<(Config, Vec<String>)> {
         Ok(s) => toml::from_str(&s).map_err(|e| anyhow::anyhow!("{}: {e}", cfg_path.display()))?,
         Err(_) => Config::default(),
     };
-    let overrides = std::fs::read_to_string(dir.join("models.toml")).ok().into_iter().collect();
+    // Layers: built-in snapshot < downloaded snapshot (`models update`, if newer) < user models.toml.
+    let builtin_date = toml::from_str::<toml::Table>(ql_provider::models::BUILTIN).ok().and_then(|t| t.get("meta")?.get("verified_at")?.as_str().map(String::from)).unwrap_or_default();
+    let downloaded = std::fs::read_to_string(dir.join("registry.toml")).ok().filter(|s| {
+        toml::from_str::<toml::Table>(s).ok().and_then(|t| t.get("meta")?.get("verified_at")?.as_str().map(|d| d > builtin_date.as_str())).unwrap_or(false)
+    });
+    let overrides = downloaded.into_iter().chain(std::fs::read_to_string(dir.join("models.toml")).ok()).collect();
     Ok((cfg, overrides))
 }
 

@@ -71,6 +71,8 @@ Session logs (JSONL) go to `~/.local/share/qwenlake/sessions/` (`--no-save` to d
 | F6 / `/voice` | realtime voice mode |
 | `/speak` | read replies aloud |
 | `/learnings` | review facts proposed from session digests: Space toggles, Enter records the checked ones and dismisses the rest |
+| `qwenlake models refresh [--probe] [--write]` | compare the registry with `/models` and the QwenCloud catalog; add new chat models to `models.toml` |
+| `qwenlake models update` | fetch the published registry snapshot (`registry.toml`, used when newer than the built-in one) |
 | `/sessions` | browse earlier sessions: type to filter, Enter switches to one, Tab puts its digest into your input |
 | `/model [id]`, `/compact [focus]`, `/clear`, `/help`, `/quit` | commands |
 

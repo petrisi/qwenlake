@@ -302,8 +302,7 @@ Prototypes:
 
 ## 11. Backlog
 
-Approved, not yet built (2026-12-05): registry refresh (`models refresh` command + published registry + thin skill; sources: `/models`
-endpoint, QwenCloud CDN catalog, `qwencloud models info`, per-model docs pages). QwenCloud CLI integration done 2026-12-05:
+QwenCloud CLI integration done 2026-12-05:
 built-in `qwencloud-account` skill (own content adapted from QwenCloud/qwencloud-ai, Apache-2.0), quota in
 the status bar via `qwencloud usage summary`, generic `safety_confirm` rules + built-in account rules.
 
@@ -312,7 +311,7 @@ Postponed (by the user, 2026-12-05):
 | Item | Why postponed / condition |
 |---|---|
 | Windows CI | until a Windows machine is available |
-| Cost / credit estimates | cost not important; revisit only if Token Plan remaining quota can be read programmatically |
+| Cost / credit estimates per request | cost not important; remaining quota is now shown (status bar, via the QwenCloud CLI) |
 | Voice tuning (turn detection, echo cancellation, hold-to-talk, progress cues, playback speed) | needs real-use evaluation first |
 | Settings UI | the agent can edit config via the `qwenlake-config` skill on request |
 
@@ -323,3 +322,6 @@ Done 2026-12-05: session picker (`/sessions`: filter, digest preview, Enter resu
 Done 2026-12-05: render cache per conversation item, only visible lines materialized (2000 items: 25 ms → 0.5 ms per frame).
 Done 2026-12-05: proposed learnings from digest Learned bullets (`- [subjects] fact`), reviewed via `/learnings` or `qwenlake learn proposed|accept|reject`; never automatic.
 Done 2026-12-05: history-hint eval (`qwenlake eval history`, eval/history); hint rule changed to gate 0.79 on best cosine + 0.03 margin, BM25-only threshold 25. Tuned on the same set (no hold-out); revisit with real digests.
+Done 2026-12-05: `models refresh` (/models + CDN catalog table + optional `qwencloud models info`; deterministic, no LLM extraction: the catalog is a structured table and docs pages have no stable per-model URL; --probe, --write to models.toml; `meta.ignored_ids`), `models update` (published registry.toml layered between built-in and models.toml, validated, used only if newer), skill note in qwenlake-config.
+
+Open (not yet scheduled): learn model quirks from runtime API errors (e.g. a rejected parameter → proposed `models.toml` note); hold-out set for the history-hint eval from real digests.

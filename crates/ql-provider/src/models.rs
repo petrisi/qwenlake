@@ -50,6 +50,9 @@ pub struct Meta {
     pub night_window_utc: Option<[u32; 2]>,
     #[serde(default)]
     pub night_valid_until: String,
+    /// Ids from `/models` that are not models to use directly (routers etc.); `models refresh` skips them.
+    #[serde(default)]
+    pub ignored_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
