@@ -136,8 +136,10 @@ pub struct App {
     render_cache: Vec<Option<RenderedItem>>,
     /// Session picker overlay (`/sessions`).
     sessions_ui: Option<crate::picker::Picker>,
-    /// (sessions dir, knowledge dir) for the picker.
-    pub paths: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// Sessions and knowledge folders (for /sessions and /learnings).
+    pub paths: Option<crate::MemPaths>,
+    /// `/learnings` review overlay: proposals, checked flags, selected row.
+    learn_ui: Option<(Vec<ql_memory::proposals::Proposal>, Vec<bool>, usize)>,
     /// Set when the user picked a session to switch to; the UI exits and resumes it.
     pub resume_request: Option<std::path::PathBuf>,
     /// Side pane shows background jobs instead of a tool call.
@@ -205,6 +207,7 @@ impl App {
             attachments: vec![],
             render_cache: vec![],
             sessions_ui: None,
+            learn_ui: None,
             paths: None,
             resume_request: None,
             side_jobs: false,
@@ -543,6 +546,10 @@ impl App {
             self.picker_key(k);
             return;
         }
+        if self.learn_ui.is_some() {
+            self.learn_key(k);
+            return;
+        }
         // A pending safeguard prompt is modal: only y / a / n / Esc do anything.
         if !self.approvals.is_empty() {
             use ql_core::safety::Decision;
@@ -691,6 +698,84 @@ impl App {
         self.side_user_closed = false;
         self.side_scroll = if self.tools.get(&self.tool_order[next as usize]).is_some_and(|t| t.diff.is_some() || t.name == "compact") { usize::MAX } else { 0 };
         self.scroll_to_selected = true;
+    }
+
+    fn learn_key(&mut self, k: KeyEvent) {
+        let Some((props, checked, sel)) = self.learn_ui.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc => self.learn_ui = None,
+            KeyCode::Up => *sel = sel.saturating_sub(1),
+            KeyCode::Down => *sel = (*sel + 1).min(props.len().saturating_sub(1)),
+            KeyCode::Char(' ') => checked[*sel] = !checked[*sel],
+            KeyCode::Char('a') => {
+                let all = checked.iter().all(|c| *c);
+                checked.iter_mut().for_each(|c| *c = !all);
+            }
+            KeyCode::Enter => {
+                let (Some((props, checked, _)), Some(mp)) = (self.learn_ui.take(), self.paths.clone()) else { return };
+                let (acc, dis): (Vec<String>, Vec<String>) = {
+                    let (a, d): (Vec<_>, Vec<_>) = props.iter().zip(&checked).partition(|(_, c)| **c);
+                    (a.into_iter().map(|(p, _)| p.key.clone()).collect(), d.into_iter().map(|(p, _)| p.key.clone()).collect())
+                };
+                match ql_memory::proposals::apply(&mp.knowledge, &props, &acc, &dis) {
+                    Ok(written) => {
+                        if mp.sync {
+                            let (k, n) = (mp.knowledge.clone(), props.len());
+                            std::thread::spawn(move || {
+                                let refs: Vec<&std::path::Path> = written.iter().map(|p| p.as_path()).collect();
+                                let _ = ql_memory::sync::commit_push(&k, &refs, &format!("Review {n} proposed learning(s)"), false);
+                            });
+                        }
+                        self.items.push(Item::Notice(format!("recorded {} learning(s), dismissed {}", acc.len(), dis.len())));
+                        if !acc.is_empty() {
+                            self.send(Command::MemoryChanged);
+                        }
+                    }
+                    Err(e) => self.items.push(Item::Error(format!("saving learnings: {e}"))),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_learn(&self, f: &mut Frame, area: Rect) {
+        let Some((props, checked, sel)) = self.learn_ui.as_ref() else { return };
+        f.render_widget(Clear, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(ACCENT))
+            .title(Line::styled(format!(" proposed learnings ({}) ", props.len()), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
+            .title(Line::styled(" Space toggle · a all · Enter save checked, dismiss rest · Esc later ", Style::default().fg(DIM)).right_aligned());
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let w = inner.width as usize;
+        // Build all rows, remembering where the selected one starts, then scroll it into view.
+        let mut lines: Vec<Line> = vec![];
+        let mut sel_line = 0;
+        let mut last = "";
+        for (i, p) in props.iter().enumerate() {
+            if p.session != last {
+                last = &p.session;
+                lines.push(Line::styled(format!("from “{}”", p.digest_title), Style::default().fg(DIM).add_modifier(Modifier::ITALIC)));
+            }
+            if i == *sel {
+                sel_line = lines.len();
+            }
+            let mark = if checked[i] { "[x]" } else { "[ ]" };
+            let st = if i == *sel { Style::default().fg(Color::Black).bg(ACCENT) } else { Style::default() };
+            let text = format!("{mark} [{}] {}", p.subjects.join(", "), p.fact);
+            for (j, l) in wrap(&text, w.saturating_sub(2)).into_iter().enumerate() {
+                let l = if j == 0 { l } else { format!("    {l}") };
+                lines.push(Line::styled(format!("{l:<width$}", width = w), st));
+            }
+            if let Some(s) = &p.similar {
+                lines.push(Line::styled(format!("    ≈ similar to existing learning {s}"), Style::default().fg(WARN)));
+            }
+        }
+        let h = inner.height as usize;
+        let top = sel_line.saturating_sub(h.saturating_sub(3));
+        f.render_widget(Paragraph::new(lines.into_iter().skip(top).take(h).collect::<Vec<_>>()), inner);
     }
 
     fn picker_key(&mut self, k: KeyEvent) {
@@ -864,9 +949,21 @@ impl App {
                     }
                 }
             },
+            "learnings" => match &self.paths {
+                Some(mp) => {
+                    let props = ql_memory::proposals::pending(&mp.knowledge);
+                    if props.is_empty() {
+                        self.items.push(Item::Notice("no proposed learnings (they come from the Learned section of session digests)".into()));
+                    } else {
+                        let checked = props.iter().map(|p| p.similar.is_none()).collect();
+                        self.learn_ui = Some((props, checked, 0));
+                    }
+                }
+                None => self.items.push(Item::Notice("memory is not enabled in this mode".into())),
+            },
             "sessions" => match &self.paths {
-                Some((s, k)) => {
-                    let p = crate::picker::Picker::open(s, k, &self.session);
+                Some(mp) => {
+                    let p = crate::picker::Picker::open(&mp.sessions, &mp.knowledge, &self.session);
                     if p.all.is_empty() {
                         self.items.push(Item::Notice("no earlier sessions".into()));
                     } else {
@@ -893,7 +990,7 @@ impl App {
                  Shift+←/→ switch tool in side pane · click a tool line to inspect it · Ctrl+R toggle reasoning · \
                  Alt+↑/↓ browse tool calls (Esc stops browsing) · Ctrl+O expand/collapse the selected call · \
                  Ctrl+C clear/cancel/quit (twice). Input: !cmd runs a shell command in the project directory; its output \
-                 is added to the agent's context. Sessions: /sessions to browse, switch or reuse earlier work. Images: @path in a message, drag a file in, or Alt+V / /paste from the clipboard (/detach clears). \
+                 is added to the agent's context. Learnings: /learnings to review facts proposed from session digests. Sessions: /sessions to browse, switch or reuse earlier work. Images: @path in a message, drag a file in, or Alt+V / /paste from the clipboard (/detach clears). \
                  Jobs: F3 view · /jobs · /jobs cancel N. Voice: F4 dictate (press again to stop) · /speak read replies aloud · \
                  /voice or F6 talk with the agent (realtime). Commands: /model [id] · /compact [focus] · /clear · /quit"
                     .into(),
@@ -929,6 +1026,9 @@ impl App {
         };
 
         self.draw_conversation(f, conv_area);
+        if self.learn_ui.is_some() {
+            self.draw_learn(f, rows[0]);
+        }
         if self.sessions_ui.is_some() {
             self.draw_picker(f, rows[0]);
         }
@@ -1871,7 +1971,7 @@ mod tests {
         }
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
-        app.paths = Some((sd.clone(), kd));
+        app.paths = Some(crate::MemPaths { sessions: sd.clone(), knowledge: kd, sync: false });
         type_str(&mut app, "/sessions");
         app.on_term(key(KeyCode::Enter));
         type_str(&mut app, "nfs");
@@ -1910,5 +2010,38 @@ mod tests {
         }
         let per = t.elapsed() / n;
         eprintln!("items: {} · frame: {per:?}", app.items.len());
+    }
+
+    #[test]
+    fn learnings_review_accepts_checked() {
+        let k = std::env::temp_dir().join(format!("ql-learnui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&k);
+        let meta = ql_memory::files::DigestMeta {
+            session: "s9".into(),
+            title: "Upgrade postgres".into(),
+            tags: vec!["postgres".into()],
+            started: "2026-12-05T10:00:00Z".into(),
+            written: chrono::Utc::now().to_rfc3339(),
+            ..Default::default()
+        };
+        ql_memory::files::write_digest(&k, &meta, "## Goal\nx\n## Learned\n- [postgres, db01] pg_upgrade on db01 needs --link to fit on the data disk.\n- [postgres] The app pool reconnects only after a full service restart.").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
+        app.paths = Some(crate::MemPaths { sessions: k.join("s"), knowledge: k.clone(), sync: false });
+        type_str(&mut app, "/learnings");
+        app.on_term(key(KeyCode::Enter));
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let sc = screen(&term);
+        assert!(sc.contains("proposed learnings (2)") && sc.contains("[x] [postgres, db01]"), "{sc}");
+        app.on_term(key(KeyCode::Down));
+        app.on_term(key(KeyCode::Char(' '))); // uncheck the second
+        app.on_term(key(KeyCode::Enter));
+        let ls = ql_memory::files::learning_files(&k);
+        assert_eq!(ls.len(), 1);
+        assert!(ql_memory::files::read_learning(&ls[0]).unwrap().fact.contains("--link"));
+        assert!(ql_memory::proposals::pending(&k).is_empty(), "the unchecked one is dismissed");
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|c| matches!(c, Command::MemoryChanged)));
+        let _ = std::fs::remove_dir_all(k);
     }
 }

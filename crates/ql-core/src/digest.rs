@@ -17,7 +17,10 @@ What the user wanted.
 ## Outcome
 What was achieved and the final state; say clearly if unfinished and what remains.
 ## Learned
-Durable facts and insights worth knowing next time (system layout, root causes, gotchas, versions).
+Durable facts worth knowing next time (system layout, root causes, gotchas, versions): one bullet per \
+self-contained fact, starting with its subjects in brackets, e.g. \
+`- [nas01, nfs] Exports on nas01 live in /etc/exports.d, not /etc/exports.` Session-specific details, and facts about the agent's own tools or \
+anything obvious from the environment, do not belong here; write \"none\" if nothing qualifies.
 ## Commands that worked
 Exact commands, file edits or procedures that solved things (fenced blocks).
 ## Dead ends

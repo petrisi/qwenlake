@@ -52,13 +52,22 @@ impl Drop for TermGuard {
 }
 
 /// Run the interactive UI until the user quits.
+/// Where sessions and the knowledge folder live, for `/sessions` and `/learnings`.
+#[derive(Debug, Clone)]
+pub struct MemPaths {
+    pub sessions: std::path::PathBuf,
+    pub knowledge: std::path::PathBuf,
+    /// Commit and push knowledge changes (the `knowledge_sync` setting).
+    pub sync: bool,
+}
+
 pub async fn run(
     mut core: CoreHandle,
     model: String,
     provider: String,
     voice_setup: Option<voice::VoiceSetup>,
     mut approvals: Option<tokio::sync::mpsc::UnboundedReceiver<ql_core::safety::ApprovalRequest>>,
-    paths: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    paths: Option<MemPaths>,
 ) -> anyhow::Result<Option<std::path::PathBuf>> {
     let guard = TermGuard::enter()?;
     let kbd = guard.kbd;

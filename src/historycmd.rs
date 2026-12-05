@@ -71,6 +71,20 @@ pub enum LearnCmd {
     },
     /// Mark a learning as re-verified today.
     Verify { id: String },
+    /// List facts proposed from recent session digests, waiting for review.
+    Proposed,
+    /// Record proposed facts as learnings (keys from `learn proposed`, or --all).
+    Accept {
+        keys: Vec<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Dismiss proposed facts (keys, or --all).
+    Reject {
+        keys: Vec<String>,
+        #[arg(long)]
+        all: bool,
+    },
     /// Delete a learning.
     Rm { id: String },
 }
@@ -246,6 +260,51 @@ pub fn learn(cmd: LearnCmd, cfg: &Config) -> anyhow::Result<()> {
                 let _ = m.refresh();
             }
             println!("{} learning {}", if existing.is_some() { "Updated" } else { "Recorded" }, meta.id);
+        }
+        LearnCmd::Proposed => {
+            let props = ql_memory::proposals::pending(&p.knowledge);
+            if props.is_empty() {
+                println!("No proposed learnings.");
+            }
+            let mut last = String::new();
+            for pr in &props {
+                if pr.session != last {
+                    println!("\nfrom \"{}\" ({})", pr.digest_title, pr.session);
+                    last = pr.session.clone();
+                }
+                let sim = pr.similar.as_ref().map(|s| format!("  [similar to {s}]")).unwrap_or_default();
+                println!("  {}  [{}] {}{sim}", pr.key, pr.subjects.join(", "), pr.fact);
+            }
+            if !props.is_empty() {
+                println!("\nqwenlake learn accept <key>… | --all     qwenlake learn reject <key>… | --all");
+            }
+        }
+        LearnCmd::Accept { keys, all } | LearnCmd::Reject { keys, all } if keys.is_empty() && !all => {
+            anyhow::bail!("give proposal keys (see `qwenlake learn proposed`) or --all")
+        }
+        cmd @ (LearnCmd::Accept { .. } | LearnCmd::Reject { .. }) => {
+            let (accepting, keys, all) = match cmd {
+                LearnCmd::Accept { keys, all } => (true, keys, all),
+                LearnCmd::Reject { keys, all } => (false, keys, all),
+                _ => unreachable!(),
+            };
+            let props = ql_memory::proposals::pending(&p.knowledge);
+            let chosen: Vec<String> = props.iter().filter(|pr| all || keys.iter().any(|k| pr.key.starts_with(k.as_str()))).map(|pr| pr.key.clone()).collect();
+            if chosen.is_empty() {
+                anyhow::bail!("no matching proposals");
+            }
+            let (a, d) = if accepting { (chosen.clone(), vec![]) } else { (vec![], chosen.clone()) };
+            let written = ql_memory::proposals::apply(&p.knowledge, &props, &a, &d)?;
+            if sync_enabled(cfg, &p) {
+                let refs: Vec<&std::path::Path> = written.iter().map(|p| p.as_path()).collect();
+                let _ = sync::commit_push(&p.knowledge, &refs, &format!("Review {} proposed learning(s)", chosen.len()), false);
+            }
+            if accepting {
+                if let Ok(mut m) = open(&p) {
+                    let _ = m.refresh();
+                }
+            }
+            println!("{} {} proposal(s)", if accepting { "Accepted" } else { "Dismissed" }, chosen.len());
         }
         LearnCmd::Search { query } => {
             let q = query.join(" ");

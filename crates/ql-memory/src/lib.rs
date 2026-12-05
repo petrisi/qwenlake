@@ -5,6 +5,7 @@
 
 pub mod files;
 pub mod project;
+pub mod proposals;
 pub mod redact;
 pub mod sync;
 

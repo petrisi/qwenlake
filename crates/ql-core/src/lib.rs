@@ -26,6 +26,8 @@ use tools::ShellKind;
 #[derive(Debug, Clone)]
 pub enum Command {
     Submit(String),
+    /// Learnings or digests were changed outside the core: re-index.
+    MemoryChanged,
     /// A user message with attached image files.
     SubmitWithImages(String, Vec<String>),
     Cancel,
@@ -468,6 +470,10 @@ impl Agent {
                 }
                 if !written.is_empty() {
                     let _ = ev.send(Event::Notice(format!("wrote digests for {} earlier session(s)", written.len())));
+                    let n = ql_memory::proposals::pending(&mc.paths.knowledge).len();
+                    if n > 0 {
+                        let _ = ev.send(Event::Notice(format!("{n} proposed learning(s) from earlier sessions — /learnings to review")));
+                    }
                     if mc.sync {
                         let (k, n) = (mc.paths.knowledge.clone(), written.len());
                         let _ = tokio::task::spawn_blocking(move || {
@@ -501,6 +507,10 @@ impl Agent {
                     Ok(r) => {
                         done.store(info.turns, std::sync::atomic::Ordering::Relaxed);
                         let _ = ev.send(Event::Notice(format!("session digest saved: {}", r.title)));
+                        let n = ql_memory::proposals::pending(&mc.paths.knowledge).iter().filter(|p| p.session == info.id).count();
+                        if n > 0 {
+                            let _ = ev.send(Event::Notice(format!("{n} proposed learning(s) from this session — /learnings to review")));
+                        }
                         let k = mc.paths.knowledge.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             if mc.sync {
@@ -624,6 +634,17 @@ impl Agent {
                 }
                 self.queue_paused = false;
                 self.emit_queue();
+            }
+            Command::MemoryChanged => {
+                let (mem, emb) = (self.memory.clone(), self.embedder.clone());
+                tokio::task::spawn_blocking(move || {
+                    if let Some(m) = mem.lock().unwrap().as_mut() {
+                        let _ = m.refresh();
+                        if let Some(e) = emb.read().ok().and_then(|g| g.clone()) {
+                            let _ = embeddings::attach_memory(m, &e);
+                        }
+                    }
+                });
             }
             Command::ResumeQueue => {
                 self.queue_paused = false;

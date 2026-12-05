@@ -796,3 +796,31 @@ async fn live_user_attached_image() {
     let t = text.to_lowercase();
     assert!(t.contains("green") && t.contains("circle"));
 }
+
+/// Digest of a recent real session (into a temp folder) yields bracketed Learned bullets.
+#[tokio::test]
+#[ignore]
+async fn live_digest_proposals() {
+    let key = std::env::var("QWENLAKE_API_KEY").expect("QWENLAKE_API_KEY");
+    let dir = ql_core::default_sessions_dir().unwrap();
+    let info = ql_memory::session_files(&dir)
+        .into_iter()
+        .rev()
+        .filter_map(|p| ql_memory::read_session(&p))
+        .find(|i| i.turns >= 4 && i.role.as_deref() != Some("subagent"))
+        .expect("a real session with some turns");
+    let k = std::env::temp_dir().join(format!("ql-digprop-{}", ql_core::log::new_id()));
+    let p = OpenAiProvider::new(TOKEN_PLAN_BASE, key).unwrap();
+    let r = ql_core::digest::write(&p, &info, &k).await.unwrap();
+    let d = ql_memory::files::read_digest(&r.path).unwrap();
+    let props = ql_memory::proposals::from_digest(&d);
+    eprintln!("title: {}", r.title);
+    for pr in &props {
+        eprintln!("  [{}] {}", pr.subjects.join(", "), pr.fact);
+    }
+    let learned = d.body.split("## Learned").nth(1).unwrap_or("").split("\n## ").next().unwrap_or("");
+    let bracketed = learned.lines().filter(|l| l.trim_start().starts_with("- [")).count();
+    eprintln!("bracketed bullets: {bracketed} / proposals: {}", props.len());
+    assert!(props.is_empty() || bracketed > 0);
+    let _ = std::fs::remove_dir_all(k);
+}

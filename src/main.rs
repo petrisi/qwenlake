@@ -333,7 +333,11 @@ async fn main() -> anyhow::Result<()> {
                     turn_detection: s.cfg.voice_turn_detection.clone().unwrap_or_else(|| "server_vad".into()),
                 }
             });
-            let picker_paths = cfg.sessions_dir.clone().map(|d| (d, historycmd::paths(&s.cfg).knowledge));
+            let picker_paths = cfg.sessions_dir.clone().map(|d| {
+                let p = historycmd::paths(&s.cfg);
+                let sync = historycmd::sync_enabled(&s.cfg, &p);
+                ql_tui::MemPaths { sessions: d, knowledge: p.knowledge, sync }
+            });
             let (mut cfg, mut approvals_rx) = (cfg, approvals_rx);
             loop {
                 let core = ql_core::spawn(provider.clone(), cfg.clone());

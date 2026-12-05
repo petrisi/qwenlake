@@ -70,6 +70,7 @@ Session logs (JSONL) go to `~/.local/share/qwenlake/sessions/` (`--no-save` to d
 | F4 | dictate (press again to stop) |
 | F6 / `/voice` | realtime voice mode |
 | `/speak` | read replies aloud |
+| `/learnings` | review facts proposed from session digests: Space toggles, Enter records the checked ones and dismisses the rest |
 | `/sessions` | browse earlier sessions: type to filter, Enter switches to one, Tab puts its digest into your input |
 | `/model [id]`, `/compact [focus]`, `/clear`, `/help`, `/quit` | commands |
 
@@ -145,6 +146,15 @@ Vision: `read` on an image file shows it to the model (downscaled to ≤1280 px,
 without vision get a note instead. Generated and viewed images are drawn inline in the conversation
 and in the side pane: kitty, sixel or iTerm2 graphics when the terminal supports them, coloured
 half-blocks otherwise (`QWENLAKE_GRAPHICS=off` forces half-blocks).
+
+## Proposed learnings
+
+Each session digest lists durable facts under "Learned" (`- [subjects] fact`). These are offered as
+proposed learnings: `/learnings` in the TUI, or `qwenlake learn proposed`, `qwenlake learn accept <key>… | --all`,
+`qwenlake learn reject <key>… | --all`. Nothing is recorded without your choice. Proposals similar to an
+existing learning are flagged and unchecked by default. Review state is kept in the knowledge folder
+(`learnings-reviewed.txt`), so a proposal is not offered again on another machine. Digests older than
+30 days are not mined.
 
 ## Background jobs
 
