@@ -1,0 +1,58 @@
+name: release
+
+# Tag vX.Y.Z → build Linux tarballs (with and without audio) and publish a GitHub release.
+# Manual run → same build, artifacts only (no release).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    # Oldest supported runner: binaries need glibc >= 2.35 (Ubuntu 22.04, Debian 12, RHEL 9+).
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        include:
+          - variant: ""
+            flags: ""
+          - variant: "-noaudio"
+            flags: "--no-default-features"
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release${{ matrix.variant }}
+      - run: cargo test --workspace --locked ${{ matrix.flags }}
+      - run: cargo build --release --locked ${{ matrix.flags }}
+      - name: Package
+        run: |
+          name="qwenlake-${GITHUB_REF_NAME}-x86_64-linux${{ matrix.variant }}"
+          mkdir -p "dist/$name"
+          cp target/release/qwenlake README.md "dist/$name/"
+          [ -f LICENSE ] && cp LICENSE "dist/$name/"
+          ./target/release/qwenlake --version | tee "dist/$name/VERSION"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux${{ matrix.variant }}
+          path: dist/*.tar.gz*
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

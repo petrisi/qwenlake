@@ -329,4 +329,8 @@ Done 2026-12-06: web search via serper.dev (`SERPER_API_KEY`): `qwenlake web sea
 Web search — consider later (serper.dev endpoints not in v1): news, scholar, patents, videos, places/maps, shopping,
 autocomplete; also lens/reviews if Serper documents them. Search-result caching per session.
 
+Done 2026-12-06: knowledge repo `petrisi/qwenlake-knowledge` (private) with sync; version with commit/date (`--version`, doctor,
+session metadata); `audio` cargo feature (default on; `--no-default-features` drops ALSA); Linux release workflow (tag → two
+tarballs, Ubuntu 22.04 for glibc 2.35+) and CI on PRs/manual (minutes on private repo). Windows jobs pending.
+
 Open (not yet scheduled): learn model quirks from runtime API errors (e.g. a rejected parameter → proposed `models.toml` note); hold-out set for the history-hint eval from real digests.

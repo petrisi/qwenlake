@@ -16,7 +16,12 @@ use ql_provider::Provider;
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "qwenlake", version, about = "Interactive agent harness for QwenCloud")]
+#[command(
+    name = "qwenlake",
+    version = env!("QWENLAKE_VERSION"),
+    long_version = concat!(env!("QWENLAKE_VERSION"), "\ntarget:  ", env!("QWENLAKE_TARGET"), "\nprofile: ", env!("QWENLAKE_PROFILE")),
+    about = "Interactive agent harness for QwenCloud"
+)]
 struct Cli {
     /// Model id (default: config `model`, else registry role "main").
     #[arg(long, short, global = true)]
@@ -199,6 +204,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.cmd {
         Some(Cmd::Doctor { probe, models }) => {
             let p = s.provider()?;
+            println!("qwenlake: {}", env!("QWENLAKE_VERSION"));
             println!("endpoint: {}", s.base_url());
             println!(
                 "web:      {}",
@@ -287,6 +293,7 @@ async fn main() -> anyhow::Result<()> {
             // One cap on in-flight requests for the agent and all its subagents (Token Plan concurrency).
             let provider: Arc<dyn Provider> = Arc::new(ql_provider::limit::LimitedProvider::new(base, s.cfg.max_concurrency.unwrap_or(3)));
             let mut metadata = std::collections::BTreeMap::new();
+            metadata.insert("qwenlake_version".into(), serde_json::json!(env!("QWENLAKE_VERSION")));
             if let Some(n) = cli.name {
                 metadata.insert("agent_name".into(), serde_json::json!(n));
             }

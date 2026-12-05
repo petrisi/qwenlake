@@ -3,12 +3,18 @@
 //! capture → 16 kHz mono PCM16, playback ← 24 kHz mono PCM16 (any rate via `push_at`).
 //! Each cpal stream lives on its own thread (streams are not `Send` on every platform).
 
+#[cfg(feature = "devices")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "devices")]
+use std::sync::mpsc;
 
 pub type Result<T> = std::result::Result<T, String>;
+
+/// Returned by `Mic::start` / `Player::start` in builds without audio devices (no ALSA needed).
+pub const NO_DEVICES: &str = "this qwenlake build has no microphone/speaker support (built without the `audio` feature)";
 
 pub const MIC_RATE: u32 = 16_000;
 pub const SPEAKER_RATE: u32 = 24_000;
@@ -97,6 +103,12 @@ pub struct Mic {
 }
 
 impl Mic {
+    #[cfg(not(feature = "devices"))]
+    pub fn start() -> Result<Self> {
+        Err(NO_DEVICES.into())
+    }
+
+    #[cfg(feature = "devices")]
     pub fn start() -> Result<Self> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -183,6 +195,12 @@ pub struct Player {
 }
 
 impl Player {
+    #[cfg(not(feature = "devices"))]
+    pub fn start() -> Result<Self> {
+        Err(NO_DEVICES.into())
+    }
+
+    #[cfg(feature = "devices")]
     pub fn start() -> Result<Self> {
         let queue: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));

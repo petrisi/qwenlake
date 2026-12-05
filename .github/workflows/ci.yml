@@ -1,0 +1,28 @@
+name: ci
+
+# Pull requests and manual runs only (pushes to main are frequent; Actions minutes are limited).
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        features: ["", "--no-default-features"]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.features }}
+      - run: cargo build --locked ${{ matrix.features }}
+      - run: cargo test --workspace --locked ${{ matrix.features }}
+  # windows: postponed until a Windows machine is available for testing (docs/DESIGN.md §11).

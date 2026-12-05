@@ -12,5 +12,5 @@ tokio = { version = "1.54.1", features = ["full"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 
 [dev-dependencies]
-ql-audio = { path = "../ql-audio" }
+ql-audio = { path = "../ql-audio", default-features = false }
 ql-media = { path = "../ql-media" }

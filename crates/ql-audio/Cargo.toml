@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["devices"]
+# Microphone and speaker via cpal (needs ALSA on Linux). Off: Mic/Player::start return an error.
+devices = ["dep:cpal"]
+
 [dependencies]
-cpal = "0.18.2"
+cpal = { version = "0.18.2", optional = true }
 tokio = { version = "1.54.1", features = ["sync"] }

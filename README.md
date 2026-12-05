@@ -9,6 +9,24 @@ message queue injected at step boundaries; cancel; automatic context compaction;
 markdown rendering; diffs in the side pane; keyboard browsing of tool calls; TOML config + model
 registry; session resume; `doctor --probe`.
 
+## Install
+
+Release tarballs (Linux x86_64, glibc 2.35+: Ubuntu 22.04, Debian 12, RHEL 9 or newer) are attached
+to GitHub releases in two variants: `qwenlake-<version>-x86_64-linux.tar.gz` (voice, dictation and
+playback; needs ALSA, `libasound2`) and `…-linux-noaudio.tar.gz` (no audio devices, for servers).
+Check the `.sha256`, unpack, and put `qwenlake` on your PATH (e.g. `~/.local/bin`).
+
+From source (Rust stable, edition 2024; on Linux `libasound2-dev` for the audio variant):
+
+```sh
+cargo install --path . --locked                         # full build into ~/.cargo/bin
+cargo install --path . --locked --no-default-features   # without audio devices (no ALSA)
+qwenlake --version                                      # 0.1.0 (commit, date); --version adds target and profile
+```
+
+Releases: push a tag `vX.Y.Z` → `.github/workflows/release.yml` builds, tests and publishes both
+tarballs. CI (`ci.yml`) runs on pull requests and by hand. Windows builds are not set up yet.
+
 ## Build & run
 
 ```sh
