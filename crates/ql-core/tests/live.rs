@@ -831,7 +831,9 @@ async fn live_digest_proposals() {
 #[ignore]
 async fn live_web_search_skill() {
     let key = std::env::var("QWENLAKE_API_KEY").expect("QWENLAKE_API_KEY");
-    assert!(std::env::var("SERPER_API_KEY").is_ok(), "SERPER_API_KEY");
+    if std::env::var("QL_EXPECT_NO_SERPER").is_err() {
+        assert!(std::env::var("SERPER_API_KEY").is_ok(), "SERPER_API_KEY");
+    }
     let model = std::env::var("QL_LIVE_MODEL").unwrap_or_else(|_| "qwen4-max".into());
     let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug");
     unsafe { std::env::set_var("PATH", format!("{}:{}", bin.canonicalize().unwrap().display(), std::env::var("PATH").unwrap_or_default())) };
@@ -861,7 +863,8 @@ async fn live_web_search_skill() {
         metadata: Default::default(),
     };
     let mut h = ql_core::spawn(p, cfg);
-    h.commands.send(Command::Submit("What is the newest released version of the ratatui crate, and what date was it released? Check online; give the source URL.".into())).unwrap();
+    let prompt = std::env::var("QL_LIVE_PROMPT").unwrap_or_else(|_| "What is the newest released version of the ratatui crate, and what date was it released? Check online; give the source URL.".into());
+    h.commands.send(Command::Submit(prompt)).unwrap();
     let (mut cmds, mut text, mut idle) = (vec![], String::new(), 0);
     while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(180), h.events.recv()).await {
         match ev {
