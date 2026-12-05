@@ -123,6 +123,10 @@ pub struct App {
     /// Voice action requested by a key or command (handled by the UI loop).
     pub voice_action: Option<crate::voice::Action>,
     pub voice_status: String,
+    /// Token Plan quota label (from the QwenCloud CLI), empty when unavailable.
+    pub quota: String,
+    /// Ask the UI loop to re-read the quota (e.g. after a quota error).
+    pub quota_refresh: bool,
     /// Text of the current assistant message and the last finished answer of this turn.
     cur_msg: String,
     last_answer: String,
@@ -180,6 +184,8 @@ impl App {
             exited: false,
             voice_action: None,
             voice_status: String::new(),
+            quota: String::new(),
+            quota_refresh: false,
             cur_msg: String::new(),
             last_answer: String::new(),
             turn_done: None,
@@ -345,7 +351,12 @@ impl App {
                     self.items.push(Item::Notice(n))
                 }
             }
-            Event::Error(e) => self.items.push(Item::Error(e)),
+            Event::Error(e) => {
+                if e.contains("quota") {
+                    self.quota_refresh = true;
+                }
+                self.items.push(Item::Error(e))
+            }
             Event::Exited => self.exited = true,
             Event::HistoryHint { sessions, learnings } => {
                 let mut parts = vec![];
@@ -1134,8 +1145,9 @@ impl App {
             ),
         ];
         let quit_hint = if self.quit_armed.is_some() { " press Ctrl+C again to quit " } else { "" };
+        let quota = if self.quota.is_empty() { String::new() } else { format!("{} · ", self.quota) };
         let right = format!(
-            "{quit_hint} in {} (cached {}) · out {} · {} ",
+            "{quit_hint} {quota}in {} (cached {}) · out {} · {} ",
             fmt_k(u.prompt_tokens),
             fmt_k(u.cached_tokens),
             fmt_k(u.completion_tokens),

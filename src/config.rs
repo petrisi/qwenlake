@@ -37,6 +37,7 @@ pub const SAMPLE: &str = r#"# qwenlake configuration
 # voice_turn_detection = "server_vad"   # or smart_turn_v2
 # safety = "standard"            # command safeguard: standard | strict | off
 # safety_allow = ["rm -rf /scratch/*"]   # commands (glob) the safeguard always allows
+# safety_confirm = ["terraform destroy*", "kubectl delete namespace*"]   # always ask first
 "#;
 
 #[derive(Debug, Default, Deserialize)]
@@ -75,6 +76,7 @@ pub struct Config {
     pub voice_turn_detection: Option<String>,
     pub safety: Option<String>,
     pub safety_allow: Option<Vec<String>>,
+    pub safety_confirm: Option<Vec<String>>,
 }
 
 pub fn expand_home(p: &str) -> PathBuf {

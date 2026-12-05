@@ -3,6 +3,7 @@
 mod app;
 mod editor;
 mod markdown;
+pub mod quota;
 pub mod voice;
 mod wrap;
 
@@ -85,6 +86,23 @@ pub async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(90));
     let mut exiting_since: Option<std::time::Instant> = None;
     let (vui_tx, mut vui_rx) = tokio::sync::mpsc::unbounded_channel::<voice::Ui>();
+    // Token Plan quota via the QwenCloud CLI (if installed): every 10 minutes, or on demand.
+    let (quota_tx, mut quota_rx) = tokio::sync::mpsc::unbounded_channel::<Option<quota::Quota>>();
+    let quota_kick = std::sync::Arc::new(tokio::sync::Notify::new());
+    {
+        let (tx, kick) = (quota_tx.clone(), quota_kick.clone());
+        tokio::spawn(async move {
+            loop {
+                if tx.send(quota::fetch().await).is_err() {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(600)) => {}
+                    _ = kick.notified() => {}
+                }
+            }
+        });
+    }
     let mut voice = voice_setup.map(|s| voice::Voice::new(s, vui_tx.clone()));
 
     loop {
@@ -103,6 +121,7 @@ pub async fn run(
                 None => break,
             },
             _ = tick.tick() => app.on_tick(),
+            Some(q) = quota_rx.recv() => app.quota = q.map(|q| q.label()).unwrap_or_default(),
             Some(req) = async { match approvals.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
                 app.push_approval(req);
             }
@@ -134,6 +153,9 @@ pub async fn run(
             }
         }
         app.voice_status = voice.as_ref().map(|v| v.status()).unwrap_or_default();
+        if std::mem::take(&mut app.quota_refresh) {
+            quota_kick.notify_one();
+        }
         if app.exited {
             break;
         }

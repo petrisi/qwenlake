@@ -7,6 +7,7 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("image-generation", include_str!("../builtin/image-generation/SKILL.md")),
     ("video-generation", include_str!("../builtin/video-generation/SKILL.md")),
     ("speech-audio", include_str!("../builtin/speech-audio/SKILL.md")),
+    ("qwencloud-account", include_str!("../builtin/qwencloud-account/SKILL.md")),
 ];
 
 #[cfg(test)]

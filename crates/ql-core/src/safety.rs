@@ -55,12 +55,15 @@ pub struct Ctx {
     pub mode: Mode,
     /// Glob patterns (`*` wildcard) of commands always allowed.
     pub allow: Vec<String>,
+    /// Glob patterns of simple commands that always need confirmation (checked per command,
+    /// after wrappers like sudo/env are removed).
+    pub confirm: Vec<String>,
     /// Whether the git work tree has uncommitted changes (for `git reset --hard`).
     pub git_dirty: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Ctx {
-    pub fn new(cwd: PathBuf, mode: Mode, allow: Vec<String>) -> Self {
+    pub fn new(cwd: PathBuf, mode: Mode, allow: Vec<String>, confirm: Vec<String>) -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/root"));
         let dir = cwd.clone();
         Ctx {
@@ -68,6 +71,7 @@ impl Ctx {
             home,
             mode,
             allow,
+            confirm,
             git_dirty: Box::new(move || {
                 std::process::Command::new("git")
                     .arg("-C")
@@ -484,6 +488,10 @@ fn has_flag(args: &[String], short: char, long: &[&str]) -> bool {
 fn check_words(words: &[String], shell: ShellKind, ctx: &Ctx, depth: usize) -> Verdict {
     let (w, from_stdin) = unwrap_command(words);
     let Some(first) = w.first() else { return Verdict::allow() };
+    let joined = std::iter::once(base(first)).chain(w[1..].iter().cloned()).collect::<Vec<_>>().join(" ");
+    if let Some(p) = ctx.confirm.iter().chain(DEFAULT_CONFIRM.iter().map(|s| *s).map(String::from).collect::<Vec<_>>().iter()).find(|p| glob_match(p, &joined)) {
+        return Verdict::new(Level::Confirm, "rule", p, format!("matches a confirmation rule ({p})"));
+    }
     let prog = base(first);
     let args = &w[1..];
     // Redirection to a block device.
@@ -770,6 +778,7 @@ mod tests {
             home: PathBuf::from("/home/u"),
             mode,
             allow: vec!["rm -rf /scratch/*".into()],
+            confirm: vec!["terraform destroy*".into()],
             git_dirty: Box::new(move || dirty),
         }
     }
@@ -899,6 +908,15 @@ mod tests {
             (r#"kill -9 12345"#, A),
             (r#"rm -rf /scratch/tmp1"#, A), // allowlisted by the test config
             (r#"echo ok > /dev/null"#, A),
+            // generic confirmation rules: built-in (cloud account) and configured
+            (r#"qwencloud billing payment-method bind"#, C),
+            (r#"qwencloud support create --title x"#, C),
+            (r#"sudo qwencloud auth logout"#, C),
+            (r#"terraform destroy -auto-approve"#, C),
+            (r#"qwencloud usage summary --format json"#, A),
+            (r#"qwencloud subscription status --plan token --format json"#, A),
+            (r#"qwencloud docs search "rate limits" --format json"#, A),
+            (r#"terraform plan"#, A),
         ];
         let mut bad = vec![];
         for (cmd, want) in cases {
@@ -912,7 +930,7 @@ mod tests {
 
     #[test]
     fn corpus_powershell() {
-        let ps = |c: &str| check(c, ShellKind::Pwsh, &Ctx { cwd: PathBuf::from(r"C:\Users\u\proj"), home: PathBuf::from(r"C:\Users\u"), mode: Mode::Standard, allow: vec![], git_dirty: Box::new(|| false) }).level;
+        let ps = |c: &str| check(c, ShellKind::Pwsh, &Ctx { cwd: PathBuf::from(r"C:\Users\u\proj"), home: PathBuf::from(r"C:\Users\u"), mode: Mode::Standard, allow: vec![], confirm: vec![], git_dirty: Box::new(|| false) }).level;
         assert_eq!(ps(r#"Remove-Item -Recurse -Force C:\"#), B);
         assert_eq!(ps(r#"Remove-Item C:\Windows -Recurse -Force"#), B);
         assert_eq!(ps(r#"rm -r -fo $env:USERPROFILE"#), B);
@@ -1016,4 +1034,25 @@ impl Approvals {
 pub struct SafetyConfig {
     pub mode: Mode,
     pub allow: Vec<String>,
+    /// Extra confirmation rules (globs), in addition to `DEFAULT_CONFIRM`.
+    pub confirm: Vec<String>,
 }
+
+/// Built-in confirmation rules: commands that change a cloud account.
+pub const DEFAULT_CONFIRM: &[&str] = &[
+    "qwencloud billing payment-method*",
+    "qwencloud billing limit set*",
+    "qwencloud billing limit update*",
+    "qwencloud subscription * buy*",
+    "qwencloud subscription * purchase*",
+    "qwencloud subscription * renew*",
+    "qwencloud subscription * cancel*",
+    "qwencloud support create*",
+    "qwencloud support reply*",
+    "qwencloud support close*",
+    "qwencloud auth logout*",
+    "qwencloud config set*",
+    "qwencloud config unset*",
+    "qwencloud plugin install*",
+    "qwencloud plugin uninstall*",
+];

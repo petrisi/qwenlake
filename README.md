@@ -139,6 +139,15 @@ without vision get a note instead. Generated and viewed images are drawn inline 
 and in the side pane: kitty, sixel or iTerm2 graphics when the terminal supports them, coloured
 half-blocks otherwise (`QWENLAKE_GRAPHICS=off` forces half-blocks).
 
+## QwenCloud account
+
+The built-in `qwencloud-account` skill uses the official QwenCloud CLI
+(`npm install -g @qwencloud/qwencloud-cli`, browser login with `!qwencloud auth login`) for read-only
+account information: Token Plan credits and reset date, subscription and credit packs, usage and
+billing, the model catalog, and QwenCloud documentation search. When the CLI is installed and logged
+in, the status bar shows `credits N% left · resets <date>` (refreshed every 10 minutes and after a
+quota error). Support tickets, model calls and account changes are out of scope.
+
 ## Safeguard
 
 Every shell command the agent (or a subagent) wants to run is parsed — quotes, `;`/`&&`/`|`,
@@ -151,7 +160,9 @@ Every shell command the agent (or a subagent) wants to run is parsed — quotes,
 | allow | everything else, including `rm -rf` inside the project folder (`target`, `node_modules`, `build/*`) | runs |
 
 `safety = "strict"` also confirms any recursive delete, `sudo` and package removal; `safety = "off"`
-disables it; `safety_allow = ["rm -rf /scratch/*"]` adds exceptions. Your own `!cmd` commands are not
+disables it; `safety_allow = ["rm -rf /scratch/*"]` adds exceptions; `safety_confirm = ["terraform
+destroy*"]` adds your own confirmation rules (built-in rules confirm account-changing `qwencloud`
+commands: payment methods, purchases, support tickets, logout, config/plugin changes). Your own `!cmd` commands are not
 checked. This is a guard against accidents, not a sandbox: a script that deletes files internally
 is not inspected — snapshots and git remain the real safety net.
 

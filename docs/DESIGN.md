@@ -305,8 +305,9 @@ Prototypes:
 Approved, not yet built (2026-12-05): generic background jobs pane; history-hint eval; scroll performance (cached wrapped lines); session picker
 (`/sessions`); pasting/attaching images in the input; retry of failed streams; better learnings
 capture (proposed learnings from digests); registry refresh (`models refresh` command + published registry + thin skill; sources: `/models`
-endpoint, QwenCloud CDN catalog, `qwencloud models info`, per-model docs pages). Under consideration:
-QwenCloud CLI integration (quota in status bar; skill for account/usage/docs).
+endpoint, QwenCloud CDN catalog, `qwencloud models info`, per-model docs pages). QwenCloud CLI integration done 2026-12-05:
+built-in `qwencloud-account` skill (own content adapted from QwenCloud/qwencloud-ai, Apache-2.0), quota in
+the status bar via `qwencloud usage summary`, generic `safety_confirm` rules + built-in account rules.
 
 Postponed (by the user, 2026-12-05):
 

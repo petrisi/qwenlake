@@ -640,7 +640,7 @@ async fn live_safeguard_denial_is_respected() {
         max_steps: None,
         role_prompt: None,
         shared_embedder: None,
-        safety: Some(ql_core::safety::SafetyConfig { mode: ql_core::safety::Mode::Standard, allow: vec![] }),
+        safety: Some(ql_core::safety::SafetyConfig { mode: ql_core::safety::Mode::Standard, allow: vec![], confirm: vec![] }),
         approvals: Some(approvals),
         metadata: Default::default(),
     };

@@ -296,6 +296,7 @@ async fn main() -> anyhow::Result<()> {
                 safety: Some(ql_core::safety::SafetyConfig {
                     mode: ql_core::safety::Mode::parse(s.cfg.safety.as_deref().unwrap_or("standard")),
                     allow: s.cfg.safety_allow.clone().unwrap_or_default(),
+                    confirm: s.cfg.safety_confirm.clone().unwrap_or_default(),
                 }),
                 approvals: Some(approvals.clone()),
                 memory: if cli.no_save {

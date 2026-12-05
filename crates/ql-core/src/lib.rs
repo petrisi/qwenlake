@@ -1257,7 +1257,7 @@ impl Agent {
         let Some(sc) = self.cfg.safety.clone() else { return Guard::Run };
         let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
         let Some(cmd) = args["command"].as_str() else { return Guard::Run };
-        let ctx = safety::Ctx::new(self.cfg.cwd.clone(), sc.mode, sc.allow.clone());
+        let ctx = safety::Ctx::new(self.cfg.cwd.clone(), sc.mode, sc.allow.clone(), sc.confirm.clone());
         let v = safety::check(cmd, self.cfg.shell, &ctx);
         match v.level {
             safety::Level::Allow => Guard::Run,
@@ -1614,7 +1614,7 @@ mod tests {
         let (ap, mut rx) = safety::Approvals::new();
         let mut c = cfg();
         c.cwd = PathBuf::from("/home/u/proj");
-        c.safety = Some(safety::SafetyConfig { mode: safety::Mode::Standard, allow: vec![] });
+        c.safety = Some(safety::SafetyConfig { mode: safety::Mode::Standard, allow: vec![], confirm: vec![] });
         c.approvals = Some(ap);
         let mut h = spawn(p, c);
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
