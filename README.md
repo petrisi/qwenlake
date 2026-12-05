@@ -11,7 +11,7 @@ registry; session resume; `doctor --probe`.
 
 ## Install
 
-Release tarballs (Linux x86_64, glibc 2.35+: Ubuntu 22.04, Debian 12, RHEL 9 or newer) are attached
+Release tarballs (Linux x86_64, glibc 2.39+: Ubuntu 24.04, Debian 13, Fedora 40, RHEL 10 or newer) are attached
 to GitHub releases in two variants: `qwenlake-<version>-x86_64-linux.tar.gz` (voice, dictation and
 playback; needs ALSA, `libasound2`) and `…-linux-noaudio.tar.gz` (no audio devices, for servers).
 Check the `.sha256`, unpack, and put `qwenlake` on your PATH (e.g. `~/.local/bin`).

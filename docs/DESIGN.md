@@ -331,6 +331,7 @@ autocomplete; also lens/reviews if Serper documents them. Search-result caching 
 
 Done 2026-12-06: knowledge repo `petrisi/qwenlake-knowledge` (private) with sync; version with commit/date (`--version`, doctor,
 session metadata); `audio` cargo feature (default on; `--no-default-features` drops ALSA); Linux release workflow (tag → two
-tarballs, Ubuntu 22.04 for glibc 2.35+) and CI on PRs/manual (minutes on private repo). Windows jobs pending.
+tarballs built on Ubuntu 24.04: glibc 2.39+, because the prebuilt ONNX Runtime needs glibc 2.38+;
+older distros would need ORT loaded dynamically or built from source — consider later) and CI on PRs/manual (minutes on private repo). Windows jobs pending.
 
 Open (not yet scheduled): learn model quirks from runtime API errors (e.g. a rejected parameter → proposed `models.toml` note); hold-out set for the history-hint eval from real digests.
