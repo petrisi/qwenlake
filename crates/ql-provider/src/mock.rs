@@ -1,0 +1,81 @@
+//! Mock provider for offline UI/core testing. Streams scripted reasoning + text and, when the
+//! last user message mentions "run" or "shell", issues a `shell` tool call first.
+
+use crate::{ChatRequest, Provider, ProviderError, Role, StreamEvent, Usage};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+pub struct MockProvider {
+    pub delay: Duration,
+}
+
+impl Default for MockProvider {
+    fn default() -> Self {
+        Self { delay: Duration::from_millis(30) }
+    }
+}
+
+impl Provider for MockProvider {
+    fn name(&self) -> &str {
+        "mock"
+    }
+
+    fn stream_chat(&self, req: ChatRequest) -> mpsc::Receiver<Result<StreamEvent, ProviderError>> {
+        let (tx, rx) = mpsc::channel(64);
+        let delay = self.delay;
+        tokio::spawn(async move {
+            let last = req.messages.last().cloned();
+            let last_user = req.messages.iter().rev().find(|m| m.role == Role::User).map(|m| m.content.clone()).unwrap_or_default();
+            let users: Vec<String> = req
+                .messages
+                .iter()
+                .rev()
+                .take_while(|m| m.role == Role::User)
+                .map(|m| m.content.clone())
+                .collect();
+            let wants_tool = matches!(&last, Some(m) if m.role == Role::User)
+                && (last_user.contains("run") || last_user.contains("shell"));
+
+            let reasoning = format!("The user said: \"{}\". Let me think about this step by step.", truncate(&last_user, 60));
+            for w in reasoning.split_inclusive(' ') {
+                if tx.send(Ok(StreamEvent::ReasoningDelta(w.into()))).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(delay).await;
+            }
+            if wants_tool {
+                let cmd = if cfg!(windows) { "Get-Date; Start-Sleep 2; 'done'" } else { "date; sleep 2; echo done" };
+                let args = serde_json::json!({ "command": cmd }).to_string();
+                let _ = tx
+                    .send(Ok(StreamEvent::ToolCallDelta { index: 0, id: Some("mock_call_1".into()), name: Some("shell".into()), arguments: args }))
+                    .await;
+                let _ = tx.send(Ok(StreamEvent::Finish("tool_calls".into()))).await;
+            } else {
+                let mut text = String::from("**Mock reply.** ");
+                if users.len() > 1 {
+                    text.push_str(&format!("I received {} messages at once (queued ones included). ", users.len()));
+                }
+                if matches!(&last, Some(m) if m.role == Role::Tool) {
+                    text.push_str(&format!("The tool returned:\n\n```\n{}\n```\n", truncate(&last.unwrap().content, 400)));
+                }
+                text.push_str("This is streamed text so you can test scrolling, queueing (type while I talk) and cancel (Esc). ");
+                text.push_str("Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore.");
+                for w in text.split_inclusive(' ') {
+                    if tx.send(Ok(StreamEvent::TextDelta(w.into()))).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+                let _ = tx.send(Ok(StreamEvent::Finish("stop".into()))).await;
+            }
+            let _ = tx
+                .send(Ok(StreamEvent::Usage(Usage { prompt_tokens: 1200, completion_tokens: 80, cached_tokens: 800, reasoning_tokens: 20 })))
+                .await;
+        });
+        rx
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect::<String>() + "…" }
+}

@@ -1,0 +1,174 @@
+mod config;
+mod doctor;
+
+use clap::{Parser, Subcommand};
+use ql_core::{CoreConfig, tools::ShellKind};
+use ql_provider::mock::MockProvider;
+use ql_provider::models::{self, Registry};
+use ql_provider::openai::{OpenAiProvider, TOKEN_PLAN_BASE};
+use ql_provider::Provider;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(name = "qwenlake", version, about = "Interactive agent harness for QwenCloud")]
+struct Cli {
+    /// Model id (default: config `model`, else registry role "main").
+    #[arg(long, short, global = true)]
+    model: Option<String>,
+    /// Reasoning effort (low/high/xhigh/max — only sent if the model supports it).
+    #[arg(long, global = true)]
+    effort: Option<String>,
+    /// Use the offline mock provider instead of QwenCloud.
+    #[arg(long)]
+    mock: bool,
+    /// Do not write a session log file.
+    #[arg(long)]
+    no_save: bool,
+    /// Continue the most recent session started in this directory.
+    #[arg(long, short = 'c')]
+    r#continue: bool,
+    /// Resume a session by id (prefix is enough; see `qwenlake sessions`).
+    #[arg(long, short = 'r', value_name = "ID")]
+    resume: Option<String>,
+    /// Optional agent name stored in the session metadata.
+    #[arg(long)]
+    name: Option<String>,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Check connectivity; with --probe, test every registry model's capabilities.
+    Doctor {
+        /// Probe streaming, reasoning, tool calls and effort for each model.
+        #[arg(long)]
+        probe: bool,
+        /// Comma-separated model ids to probe (default: all text models in the registry).
+        #[arg(long, value_delimiter = ',')]
+        models: Option<Vec<String>>,
+    },
+    /// List saved sessions (most recent first).
+    Sessions {
+        /// Only sessions started in the current directory.
+        #[arg(long)]
+        here: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Print the effective model registry and roles.
+    Models,
+    /// Write a sample config file if none exists and print its path.
+    Config,
+}
+
+struct Settings {
+    cfg: config::Config,
+}
+
+impl Settings {
+    fn provider(&self) -> anyhow::Result<OpenAiProvider> {
+        let var = self.cfg.api_key_env.clone().unwrap_or_else(|| "QWENLAKE_API_KEY".into());
+        let key = std::env::var(&var).map_err(|_| anyhow::anyhow!("{var} is not set. Export your Token Plan key (sk-sp-…), or run with --mock."))?;
+        Ok(OpenAiProvider::new(self.base_url(), key)?)
+    }
+    fn base_url(&self) -> String {
+        std::env::var("QWENLAKE_BASE_URL").ok().or_else(|| self.cfg.base_url.clone()).unwrap_or_else(|| TOKEN_PLAN_BASE.to_string())
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let (cfg, overrides) = config::load()?;
+    let refs: Vec<&str> = overrides.iter().map(String::as_str).collect();
+    models::init(Registry::load(&refs).map_err(|e| anyhow::anyhow!("model registry: {e}"))?);
+    let reg = models::registry();
+    let hour = chrono::Utc::now().format("%H").to_string().parse().unwrap_or(0);
+    let model = cli
+        .model
+        .clone()
+        .or_else(|| cfg.model.clone())
+        .or_else(|| reg.role("main", hour).map(String::from))
+        .unwrap_or_else(|| "qwen4-max".into());
+    let effort = cli.effort.clone().or_else(|| cfg.effort.clone());
+    let s = Settings { cfg };
+
+    match cli.cmd {
+        Some(Cmd::Doctor { probe, models }) => {
+            let p = s.provider()?;
+            println!("endpoint: {}", s.base_url());
+            if probe {
+                doctor::probe(Arc::new(p), models, s.cfg.max_concurrency.unwrap_or(3)).await
+            } else {
+                println!("model:    {model}");
+                doctor::quick(&p, &model).await
+            }
+        }
+        Some(Cmd::Models) => {
+            println!("registry verified_at {} · night window UTC {:?}", reg.meta.verified_at, reg.meta.night_window_utc.unwrap_or([14, 24]));
+            for m in &reg.models {
+                println!(
+                    "{:<26} vision={:<5} thinking={:<7} night-{:>2}%  {}",
+                    m.id,
+                    m.vision,
+                    format!("{:?}", m.thinking).to_lowercase(),
+                    m.night_discount,
+                    m.notes
+                );
+            }
+            println!("\nroles:");
+            for (r, m) in &reg.roles {
+                let fb = reg.fallback_roles.get(r).map(|f| format!(" (fallback {f})")).unwrap_or_default();
+                let night = reg.night_roles.get(r).map(|n| format!(" (night {n})")).unwrap_or_default();
+                println!("  {r:<11} {m}{fb}{night}");
+            }
+            Ok(())
+        }
+        Some(Cmd::Sessions { here, limit }) => {
+            let Some(dir) = s.cfg.sessions_dir.clone().or_else(ql_core::default_sessions_dir) else { return Ok(()) };
+            let cwd = std::env::current_dir()?.display().to_string();
+            for x in ql_core::sessions::list(&dir).into_iter().filter(|x| !here || x.cwd == cwd).take(limit) {
+                let first: String = x.first_user.chars().take(60).collect();
+                let name = x.agent_name.map(|n| format!(" [{n}]")).unwrap_or_default();
+                println!("{}  {}  {:>3} msgs  {:<18} {}{}  — {}", &x.id, x.created, x.turns, x.model, x.cwd, name, first);
+            }
+            Ok(())
+        }
+        Some(Cmd::Config) => {
+            match config::ensure_sample() {
+                Some(p) => println!("created {}", p.display()),
+                None => println!("{}", config::config_dir().map(|d| d.join("config.toml").display().to_string()).unwrap_or_default()),
+            }
+            Ok(())
+        }
+        None => {
+            let provider: Arc<dyn Provider> = if cli.mock { Arc::new(MockProvider::default()) } else { Arc::new(s.provider()?) };
+            let mut metadata = std::collections::BTreeMap::new();
+            if let Some(n) = cli.name {
+                metadata.insert("agent_name".into(), serde_json::json!(n));
+            }
+            let shell = match s.cfg.shell.as_deref() {
+                Some("pwsh") | Some("powershell") => ShellKind::Pwsh,
+                Some("bash") => ShellKind::Bash,
+                _ => ShellKind::platform_default(),
+            };
+            let sessions_dir = if cli.no_save { None } else { s.cfg.sessions_dir.clone().or_else(ql_core::default_sessions_dir) };
+            let cwd = std::env::current_dir()?;
+            let resume = match (&cli.resume, cli.r#continue, &sessions_dir) {
+                (Some(id), _, Some(dir)) => Some(ql_core::sessions::find(dir, id).map_err(|e| anyhow::anyhow!(e))?.path),
+                (None, true, Some(dir)) => Some(
+                    ql_core::sessions::latest_for_cwd(dir, &cwd)
+                        .ok_or_else(|| anyhow::anyhow!("no previous session in {}", cwd.display()))?
+                        .path,
+                ),
+                (Some(_), _, None) | (None, true, None) => anyhow::bail!("sessions are not saved (--no-save)"),
+                _ => None,
+            };
+            let cfg = CoreConfig { model: model.clone(), shell, cwd, sessions_dir, resume, effort, metadata };
+            let name = provider.name().to_string();
+            let core = ql_core::spawn(provider, cfg);
+            ql_tui::run(core, model, name).await
+        }
+    }
+}

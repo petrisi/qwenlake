@@ -1,0 +1,154 @@
+# qwenlake built-in model registry snapshot.
+# Override or extend in ~/.config/qwenlake/models.toml (same schema; entries merge by id).
+# Sources: docs.qwencloud.com (model pages, Token Plan overview, third-party model guides), 2026-12-05.
+
+[meta]
+verified_at = "2026-12-05"
+# Night discount window in UTC hours [start, end): 22:00–08:00 UTC+8.
+night_window_utc = [14, 24]
+night_valid_until = ""   # docs call the discount "limited-time"; set when known
+
+[[model]]
+id = "qwen4-max"
+vision = true
+context = 1000000
+thinking = "toggle"          # toggle | always | none
+thinking_params = { enable_thinking = true }
+efforts = ["low", "high", "xhigh"]
+replay_reasoning = true
+night_discount = 0
+notes = "Main agent default. effort medium maps to high; reasoning_effort and thinking_budget are mutually exclusive."
+
+[[model]]
+id = "qwen3.8-max"
+vision = true
+context = 1000000
+thinking = "toggle"
+thinking_params = { enable_thinking = true }
+replay_reasoning = true
+night_discount = 60
+
+[[model]]
+id = "qwen3.8-flash"
+vision = true
+context = 1000000
+thinking = "toggle"
+thinking_params = { enable_thinking = true }
+replay_reasoning = true
+night_discount = 60
+notes = "Cheapest capable model; digests, compaction, utility."
+
+[[model]]
+id = "qwen3.7-plus"
+vision = true
+context = 1000000
+thinking = "toggle"
+thinking_params = { enable_thinking = true }
+replay_reasoning = false
+night_discount = 0
+notes = "Good at screens/GUIs; vision subagent."
+
+[[model]]
+id = "qwen3.7-max"
+vision = false
+context = 262144
+thinking = "always"
+replay_reasoning = false
+night_discount = 0
+notes = "Preview, thinking-only, text-only, no structured output."
+
+[[model]]
+id = "qwen3.6-flash"
+vision = true
+context = 1000000
+thinking = "toggle"
+thinking_params = { enable_thinking = true }
+replay_reasoning = false
+night_discount = 0
+
+[[model]]
+id = "deepseek-v4.1-flash-1017"
+vision = true
+context = 1000000
+thinking = "toggle"
+efforts = ["low", "high", "max"]
+replay_reasoning = true
+night_discount = 50
+notes = "Subagent default. Thinking on by default; ignores thinking_budget."
+
+[[model]]
+id = "deepseek-v4.1-flash"
+vision = true
+context = 1000000
+thinking = "toggle"
+efforts = ["low", "high", "max"]
+replay_reasoning = true
+night_discount = 50
+
+[[model]]
+id = "deepseek-v4-pro-0813"
+vision = false
+context = 1000000
+thinking = "toggle"
+efforts = ["low", "high", "max"]
+replay_reasoning = true
+night_discount = 50
+notes = "Deep-think fallback. Pin this snapshot: plain deepseek-v4-pro has no night discount."
+
+[[model]]
+id = "deepseek-v4-pro"
+vision = false
+context = 1000000
+thinking = "toggle"
+replay_reasoning = true
+night_discount = 0
+
+[[model]]
+id = "deepseek-v4-flash-0731"
+vision = false
+context = 1000000
+thinking = "toggle"
+efforts = ["low", "high", "max"]
+replay_reasoning = true
+night_discount = 50
+
+[[model]]
+id = "glm-5.4"
+vision = true
+context = 1000000
+thinking = "toggle"
+replay_reasoning = true
+night_discount = 0
+
+[[model]]
+id = "glm-5.3"
+vision = false
+context = 1000000
+thinking = "always"
+replay_reasoning = true
+night_discount = 0
+notes = "Thinking cannot be disabled (enable_thinking=false errors). tool_stream defaults true."
+
+[[model]]
+id = "glm-5.2"
+vision = false
+context = 1000000
+thinking = "toggle"
+replay_reasoning = true
+night_discount = 0
+
+[roles]
+main = "qwen4-max"
+subagent = "deepseek-v4.1-flash-1017"
+digest = "qwen3.8-flash"
+vision = "qwen3.7-plus"
+utility = "qwen3.8-flash"
+deep_think = "qwen4-max"
+
+[roles.fallback]
+main = "deepseek-v4.1-flash-1017"
+subagent = "qwen3.8-flash"
+digest = "deepseek-v4.1-flash"
+vision = "qwen3.8-flash"
+utility = "deepseek-v4.1-flash"
+deep_think = "deepseek-v4-pro-0813"

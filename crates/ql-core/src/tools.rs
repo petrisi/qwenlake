@@ -1,0 +1,314 @@
+//! Built-in tools (P1: `shell`, `read`). `edit`, `write`, `skill`, `agent` arrive in later prototypes.
+
+use ql_provider::ToolDef;
+use serde_json::{Value, json};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub const MAX_OUTPUT_CHARS: usize = 30_000;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShellKind {
+    Bash,
+    Pwsh,
+}
+
+impl ShellKind {
+    pub fn platform_default() -> Self {
+        if cfg!(windows) { ShellKind::Pwsh } else { ShellKind::Bash }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            ShellKind::Bash => "bash",
+            ShellKind::Pwsh => "PowerShell 7 (pwsh)",
+        }
+    }
+}
+
+pub fn definitions(shell: ShellKind) -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: "shell".into(),
+            description: format!(
+                "Run a command in {} in the session working directory. Returns combined stdout/stderr and exit code. \
+                 Use for builds, git, package managers, system inspection, and the `qwenlake` CLI. \
+                 Default timeout 120 s (max 1800).",
+                shell.label()
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "The command to run."},
+                    "timeout_secs": {"type": "integer", "description": "Optional timeout in seconds."}
+                },
+                "required": ["command"]
+            }),
+        },
+        ToolDef {
+            name: "read".into(),
+            description: "Read a text file. Returns numbered lines. Use offset/limit for large files.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer", "description": "1-based first line"},
+                    "limit": {"type": "integer", "description": "max lines (default 2000)"}
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDef {
+            name: "edit".into(),
+            description: "Replace exact text in a file. `old_string` must match exactly once (including whitespace and \
+                          indentation) unless `replace_all` is true. Read the file first. Prefer several small edits over \
+                          rewriting files."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_string": {"type": "string", "description": "Exact existing text to replace"},
+                    "new_string": {"type": "string", "description": "Replacement text"},
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)"}
+                },
+                "required": ["path", "old_string", "new_string"]
+            }),
+        },
+        ToolDef {
+            name: "write".into(),
+            description: "Create a file or overwrite it entirely with `content`. Creates parent directories. \
+                          Use `edit` for changes to existing files."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"]
+            }),
+        },
+    ]
+}
+
+pub struct ToolOutcome {
+    pub output: String,
+    pub is_error: bool,
+    /// Unified diff for file-changing tools (shown in the UI, not sent to the model).
+    pub diff: Option<String>,
+}
+
+impl ToolOutcome {
+    pub fn error(msg: String) -> Self {
+        Self { output: msg, is_error: true, diff: None }
+    }
+}
+
+/// Execute a tool. Streams incremental output through `progress`. Honors `cancel`.
+pub async fn execute(
+    name: &str,
+    arguments: &str,
+    shell: ShellKind,
+    cancel: CancellationToken,
+    progress: mpsc::UnboundedSender<String>,
+) -> ToolOutcome {
+    let args: Value = match serde_json::from_str(if arguments.trim().is_empty() { "{}" } else { arguments }) {
+        Ok(v) => v,
+        Err(e) => return err(format!("invalid JSON arguments: {e}")),
+    };
+    match name {
+        "shell" => {
+            let Some(cmd) = args["command"].as_str() else { return err("missing `command`".into()) };
+            let timeout = args["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 1800);
+            run_shell(cmd, shell, Duration::from_secs(timeout), cancel, progress).await
+        }
+        "read" => {
+            let Some(path) = args["path"].as_str() else { return err("missing `path`".into()) };
+            let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
+            let limit = args["limit"].as_u64().unwrap_or(2000) as usize;
+            match tokio::fs::read(path).await {
+                Ok(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let total = text.lines().count();
+                    let mut out: String = text
+                        .lines()
+                        .enumerate()
+                        .skip(offset - 1)
+                        .take(limit)
+                        .map(|(i, l)| format!("{:>6}\t{}\n", i + 1, l))
+                        .collect();
+                    if offset - 1 + limit < total {
+                        out.push_str(&format!("[… {} more lines; total {total}]\n", total - (offset - 1 + limit)));
+                    }
+                    ToolOutcome { output: truncate_middle(&out, MAX_OUTPUT_CHARS), is_error: false, diff: None }
+                }
+                Err(e) => err(format!("{path}: {e}")),
+            }
+        }
+        "write" => {
+            let (Some(path), Some(content)) = (args["path"].as_str(), args["content"].as_str()) else {
+                return err("`write` needs `path` and `content`".into());
+            };
+            crate::fileops::write(path, content).await
+        }
+        "edit" => {
+            let (Some(path), Some(old), Some(new)) = (args["path"].as_str(), args["old_string"].as_str(), args["new_string"].as_str()) else {
+                return err("`edit` needs `path`, `old_string` and `new_string`".into());
+            };
+            crate::fileops::edit(path, old, new, args["replace_all"].as_bool().unwrap_or(false)).await
+        }
+        other => err(format!("unknown tool `{other}`")),
+    }
+}
+
+fn err(msg: String) -> ToolOutcome {
+    ToolOutcome { output: msg, is_error: true, diff: None }
+}
+
+async fn run_shell(
+    cmd: &str,
+    shell: ShellKind,
+    timeout: Duration,
+    cancel: CancellationToken,
+    progress: mpsc::UnboundedSender<String>,
+) -> ToolOutcome {
+    let mut c = match shell {
+        ShellKind::Bash => {
+            let mut c = tokio::process::Command::new("bash");
+            c.arg("-c").arg(cmd);
+            c
+        }
+        ShellKind::Pwsh => {
+            let mut c = tokio::process::Command::new("pwsh");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", cmd]);
+            c
+        }
+    };
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(unix)]
+    c.process_group(0);
+
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return err(format!("failed to start {}: {e}", shell.label())),
+    };
+    let pid = child.id();
+    let (ltx, mut lrx) = mpsc::unbounded_channel::<String>();
+    let readers = [
+        tokio::spawn(pump(child.stdout.take().unwrap(), ltx.clone())),
+        tokio::spawn(pump(child.stderr.take().unwrap(), ltx)),
+    ];
+
+    let mut output = String::new();
+    let status = loop {
+        tokio::select! {
+            line = lrx.recv() => {
+                if let Some(l) = line {
+                    let _ = progress.send(l.clone());
+                    if output.len() < MAX_OUTPUT_CHARS * 4 { output.push_str(&l); }
+                }
+            }
+            st = child.wait() => break Some(st),
+            _ = cancel.cancelled() => { kill_tree(pid); let _ = child.kill().await; break None; }
+            _ = tokio::time::sleep(timeout) => { kill_tree(pid); let _ = child.kill().await;
+                output.push_str(&format!("\n[timed out after {} s]\n", timeout.as_secs())); break None; }
+        }
+    };
+    for r in readers {
+        let _ = r.await;
+    }
+    while let Ok(l) = lrx.try_recv() {
+        let _ = progress.send(l.clone());
+        output.push_str(&l);
+    }
+    let output = truncate_middle(&output, MAX_OUTPUT_CHARS);
+    match status {
+        Some(Ok(st)) => {
+            let code = st.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into());
+            ToolOutcome { output: format!("{output}\n[exit code: {code}]"), is_error: !st.success(), diff: None }
+        }
+        Some(Err(e)) => err(format!("{output}\n[wait failed: {e}]")),
+        None if cancel.is_cancelled() => err(format!("{output}\n[cancelled by user]")),
+        None => err(output),
+    }
+}
+
+async fn pump(r: impl AsyncRead + Unpin, tx: mpsc::UnboundedSender<String>) {
+    let mut lines = BufReader::new(r).lines();
+    while let Ok(Some(l)) = lines.next_line().await {
+        if tx.send(l + "\n").is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_tree(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        // Negative pid = the whole process group created with process_group(0).
+        let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{pid}")]).status();
+    }
+}
+#[cfg(not(unix))]
+fn kill_tree(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).status();
+    }
+}
+
+pub fn truncate_middle(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let head = floor_char(s, max / 2);
+    let tail = ceil_char(s, s.len() - max / 2);
+    format!("{}\n[… {} bytes truncated …]\n{}", &s[..head], tail - head, &s[tail..])
+}
+fn floor_char(s: &str, mut i: usize) -> usize {
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+fn ceil_char(s: &str, mut i: usize) -> usize {
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shell_runs_and_streams() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let out = execute("shell", r#"{"command":"echo a; echo b >&2; exit 3"}"#, ShellKind::Bash, CancellationToken::new(), tx).await;
+        assert!(out.is_error);
+        assert!(out.output.contains("a") && out.output.contains("b") && out.output.contains("exit code: 3"));
+        assert!(rx.recv().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn shell_cancel_kills_group() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            c2.cancel();
+        });
+        let t = std::time::Instant::now();
+        let out = execute("shell", r#"{"command":"sleep 30 | cat"}"#, ShellKind::Bash, cancel, tx).await;
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(out.output.contains("cancelled"));
+    }
+
+    #[test]
+    fn truncation_is_utf8_safe() {
+        let s = "ä".repeat(100);
+        let t = truncate_middle(&s, 51);
+        assert!(t.contains("truncated"));
+    }
+}

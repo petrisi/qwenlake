@@ -1,0 +1,18 @@
+[package]
+name = "ql-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { version = "0.4.45", features = ["serde"] }
+dirs = "7.0.0"
+futures = "0.3.34"
+ql-provider = { version = "0.1.0", path = "../ql-provider" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+similar = "3.2.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = "0.7.20"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
