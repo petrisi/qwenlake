@@ -55,8 +55,17 @@ from the Token Plan API key (`sk-sp-…`) qwenlake uses for model calls.
 ## 4. Token Plan and subscription
 
 ```sh
-qwencloud usage summary --format json                 # token_plan: remaining/total credits, used %, reset date
-qwencloud subscription status --plan token --format json   # plan, period {start,end}, quota {remaining,total,usedPct}, autoRenew, creditPacks[]
+qwencloud subscription status --plan token --format json   # remaining quota: see below
+```
+
+Remaining Token Plan quota is in `subscription status`, per edition (`individual`, `team`):
+`status` ("active" / "not_subscribed"), `tiers[]` with `windowType`, `usedPct`, `remainingPct`,
+`resetAt` (UTC; convert to the user's local time), `monthlyCredits {usedPct, remainingPct,
+resetTime}`, `period {start, end, remainingDays}`, `autoRenew`. Report the edition that is
+active. Do **not** use the `token_plan` block of `usage summary` for this: for Individual plans it
+reports `subscribed: false` with zeros (CLI 1.8.0).
+
+```sh
 qwencloud subscription tokenplan addons list --format json # credit packs and balances
 qwencloud subscription tokenplan list --include-models --format json   # plans, prices and model allowlists
 qwencloud subscription orders --format json                # order history (Token Plan)

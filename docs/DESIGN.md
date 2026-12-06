@@ -304,7 +304,7 @@ Prototypes:
 
 QwenCloud CLI integration done 2026-12-05:
 built-in `qwencloud-account` skill (own content adapted from QwenCloud/qwencloud-ai, Apache-2.0), quota in
-the status bar via `qwencloud usage summary`, generic `safety_confirm` rules + built-in account rules.
+the status bar via `qwencloud subscription status` (2026-12-06: `usage summary` reports zeros for Individual plans), generic `safety_confirm` rules + built-in account rules.
 
 Postponed (by the user, 2026-12-05):
 
