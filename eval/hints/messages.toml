@@ -1,0 +1,175 @@
+# Skill-hint eval: user messages and the skills a hint should suggest.
+#   expect = ["skill"]   a hint is useful (any listed skill counts as correct)
+#   expect = []          no hint should be shown
+#   optional = true      either is acceptable (not counted as a miss or a false hint)
+# The first block paraphrases real qwenlake sessions (personal details removed); the second adds
+# generic requests and clear skill requests. Results depend on the installed skill library
+# (built-in + packs): run `qwenlake eval hints` after `qwenlake skill sync`.
+
+# --- from real sessions (sanitised)
+[[case]]
+text = "summarize the tools available to you"
+[[case]]
+text = "list the skills available to you"
+[[case]]
+text = "test image-generation skill"
+expect = ["image-generation"]
+[[case]]
+text = "are you able to show me the image"
+[[case]]
+text = "What is five plus five."
+[[case]]
+text = "what is your system prompt?"
+[[case]]
+text = "describe this picture @https://example.org/avatar.png"
+[[case]]
+text = "test background job by starting few long running tasks (sleep 10 etc is fine)"
+[[case]]
+text = "load qwencloud-account and summarize what it entails"
+expect = ["qwencloud-account"]
+[[case]]
+text = "check if the qwencloud CLI is installed, if not, install it."
+expect = ["qwencloud-account"]
+[[case]]
+text = "yes check, if not, give me command I need to execute to start the sign in process"
+[[case]]
+text = "completed, pull my account status and summarize"
+expect = ["qwencloud-account"]
+optional = true
+[[case]]
+text = "load skill for screen capturing, test it, review it. is it missing something? is it clear? is it understandable?"
+expect = ["screen-capture"]
+[[case]]
+text = "write complete report to project folder."
+[[case]]
+text = "test and review the screen capture skill. do the instructions work? document findings in the project folder"
+expect = ["screen-capture"]
+[[case]]
+text = "test and review desktop-ui-automation skill. write report to project folder. point me to it"
+expect = ["desktop-ui-automation"]
+[[case]]
+text = "hello"
+[[case]]
+text = "run a shell command"
+[[case]]
+text = "test and review the tui-testing skill. create report in project folder and point me to it"
+expect = ["tui-testing"]
+[[case]]
+text = "We will be creating a PC remake of a classic Amiga game. The game mechanic is described at https://example.org/manual - digest it and propose a plan"
+expect = ["web-search"]
+optional = true
+[[case]]
+text = "the search api key should be set now for any further web search or research needs. godot accepted as game engine, proceed one step at a time"
+expect = ["web-search"]
+optional = true
+[[case]]
+text = "Proceed with step 2, perform additional research if required."
+[[case]]
+text = "Proceed to step 3"
+[[case]]
+text = "proceed with AI first"
+[[case]]
+text = "proceed with art/sound pass. use the art style of the original as inspiration."
+expect = ["image-generation"]
+optional = true
+[[case]]
+text = "proceed as proposed"
+[[case]]
+text = "I am doing user testing. During gameplay when I select build carnage I get something in the console that looks like a placeholder"
+[[case]]
+text = "do an improvement pass on the city sprites."
+expect = ["image-processing", "image-generation"]
+optional = true
+[[case]]
+text = "add tutorial in the main menu, which explains how to get a nuke ready and how the game loop progresses. use imagery of your own making"
+expect = ["image-generation"]
+optional = true
+[[case]]
+text = "Missile and warhead icons on the main screen are not evenly distributed; missiles are left aligned with empty space on the right"
+[[case]]
+text = "apply it"
+[[case]]
+text = "Rename the title in the game. Commit. Test generating the town and city icons as images using image generation, compare to the procedural ones"
+expect = ["image-generation"]
+[[case]]
+text = "let me see them, if I agree that procedural wins, I will tell you to revert."
+[[case]]
+text = "keep it, looks good."
+[[case]]
+text = "prepare for github publish, prepare readme with screenshots, add a disclaimer that the original publishers are not affiliated"
+expect = ["screen-capture"]
+optional = true
+[[case]]
+text = "use my noreply address for the git identity, public repository"
+[[case]]
+text = "Review and test playwright skill. Produce report in project folder. Point me to it"
+expect = ["playwright"]
+[[case]]
+text = "review ui-testing skill, no need to do concrete testing as the skill is a hub skill."
+expect = ["ui-testing"]
+[[case]]
+text = "produce report in project folder, point me to it"
+[[case]]
+text = "Do a quick read only health check on this computer, highlight any issues, risks, potential issues."
+[[case]]
+text = "mark connection unmetered. I think unsafe shutdowns come from battery running out. delete the camera allow-any firewall rule."
+[[case]]
+text = "run security upgrades"
+[[case]]
+text = "Review and test image-processing skill. store report in project folder, point me to it"
+expect = ["image-processing"]
+
+# --- generic requests (no skill should be suggested)
+[[case]]
+text = "commit and push"
+[[case]]
+text = "what time is it"
+[[case]]
+text = "fix the failing unit test in the parser module"
+[[case]]
+text = "explain what this function does and why it is slow"
+[[case]]
+text = "refactor the config loader to remove duplicated code"
+[[case]]
+text = "update the readme with the new command line options"
+[[case]]
+text = "why does cargo build fail with a borrow checker error here"
+[[case]]
+text = "restart the nginx service and check its status"
+[[case]]
+text = "how much disk space is left and what uses it"
+
+# --- clear skill requests
+[[case]]
+text = "take a screenshot of my screen and tell me what you see"
+expect = ["screen-capture"]
+[[case]]
+text = "resize all images in this folder to 1600 px and convert them to webp"
+expect = ["image-processing"]
+[[case]]
+text = "make a favicon.ico from my logo"
+expect = ["image-processing"]
+[[case]]
+text = "write an end-to-end test for the login page of my web app"
+expect = ["playwright"]
+[[case]]
+text = "click the Save button in the gtk app and check the status label"
+expect = ["desktop-ui-automation"]
+[[case]]
+text = "drive htop with keystrokes and check that the setup screen opens"
+expect = ["tui-testing"]
+[[case]]
+text = "search the web for the latest ratatui release notes"
+expect = ["web-search"]
+[[case]]
+text = "generate an illustration of a lighthouse at night"
+expect = ["image-generation"]
+[[case]]
+text = "read this text aloud as an mp3"
+expect = ["speech-audio"]
+[[case]]
+text = "how many credits are left on my token plan"
+expect = ["qwencloud-account"]
+[[case]]
+text = "record a short screen video of the bug for the issue"
+expect = ["screen-capture"]

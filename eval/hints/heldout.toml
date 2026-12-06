@@ -1,0 +1,55 @@
+# Held-out skill-hint messages: written after tuning, not used to choose GENERIC_TASKS or margins.
+[[case]]
+text = "bump the version number and tag a release"
+[[case]]
+text = "why is my laptop fan so loud all the time"
+[[case]]
+text = "rename the variable foo to user_count everywhere"
+[[case]]
+text = "add logging to the request handler"
+[[case]]
+text = "ok go ahead"
+[[case]]
+text = "what does this error mean: connection refused on port 5432"
+[[case]]
+text = "write a python script that merges two csv files"
+[[case]]
+text = "translate the readme into finnish"
+[[case]]
+text = "set up a cron job that backs up my home folder every night"
+[[case]]
+text = "that looks wrong, try again with a different approach"
+[[case]]
+text = "how do I undo the last git commit"
+[[case]]
+text = "check the logs for errors from last night"
+[[case]]
+text = "crop the screenshot so only the dialog is visible and save it as png"
+expect = ["image-processing"]
+[[case]]
+text = "convert the svg logo into png icons in several sizes"
+expect = ["image-processing"]
+[[case]]
+text = "capture a screenshot of the settings window"
+expect = ["screen-capture"]
+[[case]]
+text = "automate the checkout flow in a headless browser and assert the total"
+expect = ["playwright"]
+[[case]]
+text = "test my ratatui app by sending keys and checking the screen text"
+expect = ["tui-testing"]
+[[case]]
+text = "use the accessibility tree to press the OK button in the qt dialog"
+expect = ["desktop-ui-automation"]
+[[case]]
+text = "find recent articles about rust async runtimes online"
+expect = ["web-search"]
+[[case]]
+text = "create a picture of a red fox in a snowy forest"
+expect = ["image-generation"]
+[[case]]
+text = "turn this paragraph into spoken audio"
+expect = ["speech-audio"]
+[[case]]
+text = "check my qwencloud subscription usage"
+expect = ["qwencloud-account"]

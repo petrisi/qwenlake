@@ -47,6 +47,14 @@ pub enum EvalCmd {
         #[arg(long)]
         compare: Option<String>,
     },
+    /// Skill-hint eval: which skills would be suggested for each message (old vs new rule, sweep).
+    Hints {
+        /// Message set (TOML: [[case]] text, expect = [...], optional).
+        #[arg(long, default_value = "eval/hints/messages.toml")]
+        set: PathBuf,
+        #[arg(long)]
+        verbose: bool,
+    },
     /// History-hint eval: a knowledge folder (digests + learnings) and a TOML query set.
     History {
         /// Knowledge folder to search (default: the built-in synthetic corpus).
@@ -210,6 +218,7 @@ pub fn eval(what: EvalCmd, cfg: &Config) -> anyhow::Result<()> {
     let (library, set, verbose, compare) = match what {
         EvalCmd::Skills { library, set, verbose, compare } => (library, set, verbose, compare),
         EvalCmd::History { corpus, set, bm25, verbose } => return crate::historycmd::eval(corpus, set, bm25, verbose, cfg),
+        EvalCmd::Hints { set, verbose } => return eval_hints(&set, verbose, cfg),
     };
     if let Some(embedder) = compare {
         return compare_modes(&library, &set, &embedder);
@@ -337,4 +346,115 @@ fn compare_modes(library: &std::path::Path, set: &std::path::Path, embedder: &st
 
 fn verbose_miss() -> bool {
     std::env::var("QL_EVAL_MISSES").is_ok()
+}
+
+#[derive(serde::Deserialize)]
+struct HintCase {
+    text: String,
+    #[serde(default)]
+    expect: Vec<String>,
+    #[serde(default)]
+    optional: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct HintSet {
+    case: Vec<HintCase>,
+}
+
+/// `qwenlake eval hints`: compare the old score-only rule with `ql_core::hints::select`.
+fn eval_hints(set: &std::path::Path, verbose: bool, cfg: &Config) -> anyhow::Result<()> {
+    use ql_core::hints::{self, HintConfig};
+    let cases: HintSet = toml::from_str(&std::fs::read_to_string(set).map_err(|e| anyhow::anyhow!("{}: {e}", set.display()))?)?;
+    let mut lib = library(cfg)?;
+    let emb = crate::embedcfg::installed(cfg).ok_or_else(|| anyhow::anyhow!("the embedding model is not installed (qwenlake models install)"))?;
+    lib.attach_vectors(ql_core::embeddings::skill_vectors(&lib, &emb).map_err(|e| anyhow::anyhow!(e))?);
+    let generic = ql_embed::embed_cached(&emb, hints::GENERIC_TASKS).map_err(|e| anyhow::anyhow!(e))?;
+    let w = ql_core::embeddings::KEYWORD_WEIGHT;
+    let qvecs: Vec<Vec<f32>> = cases.case.iter().map(|c| ql_core::embeddings::query_vec(&emb, &c.text).unwrap_or_default()).collect();
+    println!("library: {} skills · messages: {} ({} want a hint, {} want none, {} optional)", lib.skills.len(), cases.case.len(),
+        cases.case.iter().filter(|c| !c.optional && !c.expect.is_empty()).count(), cases.case.iter().filter(|c| !c.optional && c.expect.is_empty()).count(), cases.case.iter().filter(|c| c.optional).count());
+
+    // Score one rule: (correct hints, missed, false hints, wrong-skill hints, total skills suggested)
+    let score = |pick: &dyn Fn(usize) -> Vec<String>, show: bool| {
+        let (mut ok, mut miss, mut fp, mut wrong, mut shown) = (0, 0, 0, 0, 0);
+        for (i, c) in cases.case.iter().enumerate() {
+            let got = pick(i);
+            shown += got.len();
+            let right = got.iter().any(|g| c.expect.contains(g));
+            let tag = if c.optional {
+                "opt "
+            } else if c.expect.is_empty() {
+                if got.is_empty() { "ok  " } else { fp += 1; "FP  " }
+            } else if right {
+                ok += 1;
+                "ok  "
+            } else if got.is_empty() {
+                miss += 1;
+                "MISS"
+            } else {
+                wrong += 1;
+                "WRNG"
+            };
+            if show && (verbose || tag == "FP  " || tag == "MISS" || tag == "WRNG") {
+                println!("  {tag} {:<70} → {:?}", c.text.chars().take(70).collect::<String>(), got);
+            }
+        }
+        (ok, miss, fp, wrong, shown)
+    };
+    let report = |name: &str, r: (usize, usize, usize, usize, usize)| {
+        println!("{name}: useful {} · missed {} · wrong skill {} · false hints {} · skills shown {}", r.0, r.1, r.3, r.2, r.4);
+    };
+
+    println!("\n== old rule (cosine >= 0.74, up to 2 skills)");
+    let old = |i: usize| -> Vec<String> {
+        let c = &cases.case[i];
+        let found = lib.search_with(&c.text, ql_skills::Mode::Weighted(w), Some(&qvecs[i]), None, 3);
+        let top = found.first().map(|(h, _)| h.score).unwrap_or(0.0);
+        found.into_iter().filter(|(h, _)| h.score >= 0.74 && h.score >= top * 0.6).take(2).map(|(_, s)| s.name.clone()).collect()
+    };
+    let r_old = score(&old, true);
+    report("old", r_old);
+
+    println!("\n== new rule (named skills, short-message gate, generic-task margin, one skill)");
+    let new_cfg = HintConfig::default();
+    let new = |i: usize| hints::select(&lib, &cases.case[i].text, Some(&qvecs[i]), &generic, &[], w, &new_cfg).0;
+    let r_new = score(&new, true);
+    report("new", r_new);
+
+    if verbose {
+        println!("\n== all messages: best skill, closest generic, difference (no gates)");
+        let open = HintConfig { min_similarity: 0.0, margin: -1.0, min_words: 0, ..new_cfg };
+        let mut rows: Vec<(f32, f32, String, String)> = vec![];
+        for (i, c) in cases.case.iter().enumerate() {
+            if c.optional { continue; }
+            let (got, why) = hints::select(&lib, &c.text, Some(&qvecs[i]), &generic, &[], w, &open);
+            if let hints::Reason::Score { best, generic: g } = why {
+                let label = if c.expect.is_empty() { "none".to_string() } else if got.iter().any(|x| c.expect.contains(x)) { "WANT".into() } else { "want-other".into() };
+                rows.push((best, g, label, c.text.chars().take(55).collect()));
+            }
+        }
+        rows.sort_by(|a, b| (b.0 - b.1).total_cmp(&(a.0 - a.1)));
+        for (b, g, l, t) in rows { println!("  {b:.3} {g:.3} {:+.3} {l:<10} {t}", b - g); }
+        println!("\n== new rule: reasons for misses (best skill score vs closest generic task)");
+        for (i, c) in cases.case.iter().enumerate() {
+            if c.optional || c.expect.is_empty() { continue; }
+            let (got, why) = hints::select(&lib, &c.text, Some(&qvecs[i]), &generic, &[], w, &new_cfg);
+            if got.iter().any(|g| c.expect.contains(g)) { continue; }
+            let closest = generic.iter().enumerate().map(|(k, g)| (k, qvecs[i].iter().zip(g).map(|(a, b)| a * b).sum::<f32>())).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| hints::GENERIC_TASKS[k]).unwrap_or("");
+            println!("  {:<60} {why:?}  closest generic: {closest:?}", c.text.chars().take(60).collect::<String>());
+        }
+    }
+    println!("\n== sweep (min similarity × margin): useful / false hints / wrong skill");
+    for ms in [0.72f32, 0.74, 0.76, 0.78] {
+        let mut row = format!("  min {ms:.2}:");
+        for mg in [0.0f32, 0.02, 0.03, 0.05, 0.08] {
+            let c = HintConfig { min_similarity: ms, margin: mg, ..Default::default() };
+            let f = |i: usize| hints::select(&lib, &cases.case[i].text, Some(&qvecs[i]), &generic, &[], w, &c).0;
+            let r = score(&f, false);
+            row += &format!("  m{mg:.2} {}/{}/{}", r.0, r.2, r.3);
+        }
+        println!("{row}");
+    }
+    Ok(())
 }

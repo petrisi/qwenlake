@@ -9,6 +9,7 @@ pub mod jobs;
 pub mod log;
 pub mod sessions;
 pub mod safety;
+pub mod hints;
 pub mod skills;
 pub mod subagent;
 pub mod tools;
@@ -238,6 +239,8 @@ struct Agent {
     history_hinted: bool,
     project: String,
     embedder: Arc<std::sync::RwLock<Option<Arc<ql_embed::Embedder>>>>,
+    /// Embeddings of `hints::GENERIC_TASKS` (computed once, when the embedder is ready).
+    generic_task_vecs: Option<Vec<Vec<f32>>>,
     jobs: jobs::Jobs,
     /// Finished-job messages waiting to be delivered.
     job_queue: VecDeque<String>,
@@ -311,6 +314,7 @@ impl Agent {
             history_hinted: false,
             project: String::new(),
             embedder,
+            generic_task_vecs: None,
             jobs: jobs::Jobs::default(),
             job_queue: VecDeque::new(),
         }
@@ -1213,34 +1217,32 @@ impl Agent {
         }
     }
 
-    /// Turn start: suggest skills matching the user's request (if confident enough).
+    /// Turn start: suggest skills matching the user's request (rules in `hints`).
     fn skill_hints(&mut self, text: &str) {
-        let (Some(min), Some(lib)) = (self.cfg.skill_hint_min_score, self.library.clone()) else { return };
+        let (Some(min_bm25), Some(lib)) = (self.cfg.skill_hint_min_score, self.library.clone()) else { return };
         if text.trim().is_empty() {
             return;
         }
         let q: String = text.chars().take(600).collect();
-        let loaded = skills::loaded_from_log(&self.log.entries);
-        let qvec = self.embedder().filter(|_| lib.has_vectors()).and_then(|e| embeddings::query_vec(&e, &q));
-        let (found, min) = match (&qvec, &self.cfg.embeddings) {
-            (Some(v), Some(ec)) => (lib.search_with(&q, ql_skills::Mode::Weighted(embeddings::KEYWORD_WEIGHT), Some(v), None, 3), ec.skill_hint_similarity),
-            _ => (lib.search(&q, 3), min),
+        let loaded: Vec<String> = skills::loaded_from_log(&self.log.entries).into_iter().map(|l| l.name).collect();
+        let emb = self.embedder().filter(|_| lib.has_vectors());
+        let qvec = emb.as_ref().and_then(|e| embeddings::query_vec(e, &q));
+        if let (Some(e), None) = (&emb, &self.generic_task_vecs) {
+            let texts: Vec<&str> = hints::GENERIC_TASKS.to_vec();
+            self.generic_task_vecs = ql_embed::embed_cached(e, &texts).ok();
+        }
+        let cfg = hints::HintConfig {
+            min_similarity: self.cfg.embeddings.as_ref().map(|e| e.skill_hint_similarity).unwrap_or(hints::HintConfig::default().min_similarity),
+            min_bm25,
+            ..Default::default()
         };
-        let top = found.first().map(|(h, _)| h.score).unwrap_or(0.0);
-        // A second suggestion must be competitive with the first.
-        let hits: Vec<_> = found
-            .into_iter()
-            .filter(|(h, s)| h.score >= min && h.score >= top * 0.6 && !loaded.iter().any(|l| l.name == s.name))
-            .take(2)
-            .collect();
+        let generic = self.generic_task_vecs.clone().unwrap_or_default();
+        let (names, _) = hints::select(&lib, &q, qvec.as_deref(), &generic, &loaded, embeddings::KEYWORD_WEIGHT, &cfg);
+        let hits: Vec<_> = names.iter().filter_map(|n| lib.get(n)).collect();
         if hits.is_empty() {
             return;
         }
-        let lines: Vec<String> = hits
-            .iter()
-            .map(|(_, s)| format!("- {}: {}", s.name, s.description.chars().take(160).collect::<String>()))
-            .collect();
-        let names: Vec<String> = hits.iter().map(|(_, s)| s.name.clone()).collect();
+        let lines: Vec<String> = hits.iter().map(|s| format!("- {}: {}", s.name, s.description.chars().take(160).collect::<String>())).collect();
         self.record(Entry::User {
             id: new_id(),
             text: format!("[qwenlake hint, not from the user] Skills that may help with this request (load with the skill tool if useful):\n{}", lines.join("\n")),
@@ -1624,6 +1626,22 @@ mod tests {
             }
         }
         out
+    }
+
+    #[tokio::test]
+    async fn skill_hints_for_named_skill_not_for_short_follow_up() {
+        let mut c = cfg();
+        c.skills = Some(Arc::new(ql_skills::Library::load(ql_skills::builtin::BUILTIN, &[])));
+        c.skill_hint_min_score = Some(8.0);
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+        let mut h = spawn(p, c);
+        let hints = |evs: &[Event]| evs.iter().filter_map(|e| if let Event::SkillHint(n) = e { Some(n.clone()) } else { None }).collect::<Vec<_>>();
+        h.commands.send(Command::Submit("please review the web-search skill".into())).unwrap();
+        let evs = collect_until_idle(&mut h, 1).await;
+        assert_eq!(hints(&evs), vec![vec!["web-search".to_string()]]);
+        h.commands.send(Command::Submit("apply it".into())).unwrap();
+        let evs = collect_until_idle(&mut h, 0).await;
+        assert!(hints(&evs).is_empty(), "no hint for a short follow-up");
     }
 
     #[tokio::test]

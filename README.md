@@ -132,8 +132,9 @@ Library layers, later wins on name clash: built-in (in the binary) → user (`sk
 `<config dir>/skills`) → project (`.qwenlake/skills`). The agent uses one `skill` tool:
 `search`, `load`, `unload` (with an optional note kept in context), `list`. Loaded skills and their
 size are shown in the status bar; unloading replaces the skill text in the context with a stub.
-New or edited skills are picked up automatically. When a turn starts, skills whose search score
-passes `skill_hint_min_score` are suggested to the agent (`skill_hints = false` to disable).
+New or edited skills are picked up automatically. When a turn starts, qwenlake may suggest a skill
+to the agent (`skill_hints = false` to disable): a skill named in the message, or one that matches
+a message of 3+ content words clearly better than generic everyday tasks (`crates/ql-core/src/hints.rs`).
 
 Search is hybrid: local embeddings (IBM granite-embedding-english-r2, int8 ONNX, CPU) lead, and
 tantivy BM25 (code-aware tokenizer, stemming, stop words) is fused in with weight 0.5 (weighted
@@ -149,8 +150,20 @@ queries incl. 16 exact-token ones; i7-10610U):
 | hybrid + Ettin-68m rerank | 92–94% | 97% | ~0.95 | 1800–2600 |
 
 The reranker is optional (`models install --reranker`, `eval --compare`); it was slower and less
-accurate here. Skill hints use cosine similarity ≥ 0.74: correct top hits scored ≥ 0.74,
-off-topic queries ≤ 0.71.
+accurate here.
+
+Skill hints are tuned with `qwenlake eval hints` (`eval/hints/messages.toml`: 63 messages modelled
+on real sessions plus generic and clear skill requests; `heldout.toml`: 22 messages written after
+tuning). A similarity threshold alone fails on short or generic messages ("commit and push",
+"run security upgrades" score 0.72–0.79 against broad skill descriptions, like real matches), so a
+skill must also beat the closest of ~23 generic task sentences by 0.02 cosine:
+
+| rule (14 skills) | useful | missed | false hints | skills shown |
+|---|---|---|---|---|
+| cosine ≥ 0.74, up to 2 skills (old) | 21 / 22 | 1 | 19 / 34 | 71 |
+| named, 3+ words, generic margin 0.02, 1 skill | 19 / 22 | 3 | 0 / 34 | 21 |
+| held-out set, old | 9 / 10 | 0 (1 wrong skill) | 4 / 12 | 22 |
+| held-out set, new | 7 / 10 | 2 (1 wrong skill) | 0 / 12 | 9 |
 
 History hints are tuned with `qwenlake eval history` (synthetic corpus in `eval/history`: 40 digests,
 12 learnings, 50 positive and 16 negative opening messages, including near-duplicate topics):
