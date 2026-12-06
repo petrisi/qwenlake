@@ -16,7 +16,12 @@ to GitHub releases in two variants: `qwenlake-<version>-x86_64-linux.tar.gz` (vo
 playback; needs ALSA, `libasound2`) and `…-linux-noaudio.tar.gz` (no audio devices, for servers).
 Check the `.sha256`, unpack, and put `qwenlake` on your PATH (e.g. `~/.local/bin`).
 
-From source (Rust stable, edition 2024; on Linux `libasound2-dev` for the audio variant):
+Windows 10/11 x64: `qwenlake-<version>-x86_64-windows.zip`. Unpack the whole folder and put it on
+your PATH: keep the DLLs next to `qwenlake.exe` (the VC++ runtime and the DirectML that the bundled
+ONNX Runtime was built against). The shell tool uses PowerShell 7 (`winget install Microsoft.PowerShell`).
+
+From source (Rust stable, edition 2024; on Linux `libasound2-dev` for the audio variant; on Windows
+the MSVC toolchain, i.e. Visual Studio Build Tools with the C++ workload):
 
 ```sh
 cargo install --path . --locked                         # full build into ~/.cargo/bin
@@ -24,8 +29,12 @@ cargo install --path . --locked --no-default-features   # without audio devices 
 qwenlake --version                                      # 0.1.0 (commit, date); --version adds target and profile
 ```
 
+`cargo install` on Windows copies only `qwenlake.exe`; it then uses the VC++ runtime and
+`DirectML.dll` installed in Windows (present on current Windows 11).
+
 Releases: push a tag `vX.Y.Z` → `.github/workflows/release.yml` builds, tests and publishes both
-tarballs. CI (`ci.yml`) runs on pull requests and by hand. Windows builds are not set up yet.
+tarballs and the Windows zip (`.github/scripts/package-windows.ps1`, also runnable locally after
+`cargo build --release`). CI (`ci.yml`) runs on pull requests and by hand, on Linux and Windows.
 
 ## Build & run
 

@@ -297,7 +297,7 @@ Prototypes:
   (y/a/n, 0.6 s typing-ahead guard, 5 min timeout = deny). Corpus: ~115 bash + 11 PowerShell cases,
   parsing only. Live: qwen4-max asked → denied → respected and offered alternatives; deepseek declined
   on its own.
-- Known gaps: Windows untested (cross-check blocked by aws-lc needing mingw; add Windows CI);
+- Known gaps: Windows interactive TUI, voice and skills still to verify (native build and tests pass since 2026-12-06; see §11);
   Shift+Enter needs kitty keyboard protocol (fallbacks: Alt+Enter, Ctrl+J, `\`+Enter).
 
 ## 11. Backlog
@@ -332,7 +332,9 @@ autocomplete; also lens/reviews if Serper documents them. Search-result caching 
 Done 2026-12-06: knowledge repo `petrisi/qwenlake-knowledge` (private) with sync; version with commit/date (`--version`, doctor,
 session metadata); `audio` cargo feature (default on; `--no-default-features` drops ALSA); Linux release workflow (tag → two
 tarballs built on Ubuntu 24.04: glibc 2.39+, because the prebuilt ONNX Runtime needs glibc 2.38+;
-older distros would need ORT loaded dynamically or built from source — consider later) and CI on PRs/manual (minutes on private repo). Windows jobs pending.
+older distros would need ORT loaded dynamically or built from source — consider later) and CI on PRs/manual (minutes on private repo).
+
+Done 2026-12-06 (Windows): native MSVC build and tests pass (no CMake/NASM needed; the aws-lc problem was cross-compiling only); shell output fix (lossy decoding, UTF-8 from pwsh, own hidden console per command; PR #1); Windows CI job (windows-2025) and release zip (`.github/scripts/package-windows.ps1`). The prebuilt ONNX Runtime is built with /MD, so `+crt-static` does not link: the zip carries the VC++ runtime DLLs app-local, plus the `DirectML.dll` that ort copies to target/ (the binary imports it; System32 has one on Windows 11, older on Windows 10).
 
 Essential skills: plan, OS handling and decisions in `docs/SKILLS-PLAN.md` (priorities set by the user).
 
