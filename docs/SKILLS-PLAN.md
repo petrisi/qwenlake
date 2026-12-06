@@ -40,7 +40,7 @@ macOS is out of scope.
 
 | # | Skill | Covers | OS | Model knowledge (est.) | Priority |
 |---|---|---|---|---|---|
-| U1 | `ui-testing` (split: desktop-ui-automation ✅, tui-testing ✅, playwright ✅ 2026-12-06) | web: Playwright flows, screenshots, baseline compare • desktop: AT-SPI, xdotool/ydotool (Linux), UI Automation via pwsh/pywinauto (Windows) • TUI: tmux capture-pane, ConPTY notes • verify screenshots with the vision model | C | Low (desktop/TUI: Very low) | 0 |
+| U1 | `ui-testing` ✅ 2026-12-06 (hub + desktop-ui-automation, tui-testing, playwright) | web: Playwright flows, screenshots, baseline compare • desktop: AT-SPI, xdotool/ydotool (Linux), UI Automation via pwsh/pywinauto (Windows) • TUI: tmux capture-pane, ConPTY notes • verify screenshots with the vision model | C | Low (desktop/TUI: Very low) | 0 |
 | U2 | `screen-capture` ✅ 2026-12-06 | screenshots and recordings: grim, gnome-screenshot, scrot (Wayland vs X11) • pwsh + .NET, Snipping Tool (Windows); for checks and bug reports | C | Low | 0 |
 | U3 | `image-management` | ImageMagick/libvips: resize, convert, optimize, crop, contact sheets; EXIF (exiftool); rename by date; duplicates; organizing photo folders | C | Medium-Low (batch workflows, IM6 vs IM7, EXIF) | 0 |
 | U4 | `diagrams` | Mermaid, Graphviz (PlantUML optional) → SVG/PNG, check rendering with vision | = | Medium (rendering toolchain: Low) | 1 |
