@@ -206,10 +206,14 @@ async fn run_shell(
         }
         ShellKind::Pwsh => {
             let mut c = tokio::process::Command::new("pwsh");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", cmd]);
+            c.args(["-NoProfile", "-NonInteractive", "-Command", &pwsh_script(cmd)]);
             c
         }
     };
+    // Own hidden console: the command's code page (set by `pwsh_script`, or by `chcp` in the
+    // command) does not leak into the terminal qwenlake runs in, and children cannot read its input.
+    #[cfg(windows)]
+    c.creation_flags(CREATE_NO_WINDOW);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     if let Ok(env) = CHILD_ENV.read() {
         c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
@@ -273,13 +277,40 @@ async fn run_shell(
     }
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// PowerShell writes redirected output in the console code page (OEM, e.g. 437), not UTF-8:
+/// switch it to UTF-8 first. Native programs run by the command inherit the code page.
+fn pwsh_script(cmd: &str) -> String {
+    format!("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n{cmd}")
+}
+
+/// Forwards output line by line. Reads bytes, so output that is not valid UTF-8 (another code
+/// page, binary data) is decoded lossily instead of ending the stream.
 async fn pump(r: impl AsyncRead + Unpin, tx: mpsc::UnboundedSender<String>) {
-    let mut lines = BufReader::new(r).lines();
-    while let Ok(Some(l)) = lines.next_line().await {
-        if tx.send(l + "\n").is_err() {
-            break;
+    let mut r = BufReader::new(r);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if tx.send(decode_line(&buf)).is_err() {
+                    break;
+                }
+            }
         }
     }
+}
+
+/// One output line (with or without its `\n`/`\r\n`) as text ending in `\n`.
+fn decode_line(raw: &[u8]) -> String {
+    let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+    let mut s = String::from_utf8_lossy(raw).into_owned();
+    s.push('\n');
+    s
 }
 
 /// How long to wait for remaining output after the command's main process has ended.
@@ -439,5 +470,55 @@ mod tests {
         let s = "ä".repeat(100);
         let t = truncate_middle(&s, 51);
         assert!(t.contains("truncated"));
+    }
+}
+
+#[cfg(test)]
+mod output_decoding_tests {
+    use super::*;
+
+    async fn shell(cmd: &str) -> ToolOutcome {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let args = json!({ "command": cmd }).to_string();
+        execute("shell", &args, ShellKind::platform_default(), CancellationToken::new(), tx).await
+    }
+
+    #[test]
+    fn decode_line_handles_crlf_and_invalid_bytes() {
+        assert_eq!(decode_line(b"abc\r\n"), "abc\n");
+        assert_eq!(decode_line(b"abc"), "abc\n");
+        assert_eq!(decode_line("äö\n".as_bytes()), "äö\n");
+        assert_eq!(decode_line(b"x\x84y\n"), "x\u{FFFD}y\n");
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_does_not_end_the_output() {
+        // A line in another encoding used to stop the reader: everything after it was lost.
+        let cmd = if cfg!(windows) {
+            "$o = [Console]::OpenStandardOutput(); $o.Write([byte[]](0x61,0x0a,0x84,0x0a,0x62,0x0a), 0, 6); $o.Flush()"
+        } else {
+            r"printf 'a\n\204\nb\n'"
+        };
+        let out = shell(cmd).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("a\n\u{FFFD}\nb\n"), "{:?}", out.output);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pwsh_and_native_output_is_utf8() {
+        let out = shell("'äöå 日本語 🐦'; cmd /c echo ä-native").await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("äöå 日本語 🐦") && out.output.contains("ä-native"), "{:?}", out.output);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn chcp_in_a_command_stays_in_its_own_console() {
+        let before = std::process::Command::new("chcp.com").output().unwrap().stdout;
+        let out = shell("chcp.com 850").await;
+        assert!(!out.is_error, "{}", out.output);
+        let after = std::process::Command::new("chcp.com").output().unwrap().stdout;
+        assert_eq!(before, after);
     }
 }
