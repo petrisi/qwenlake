@@ -88,7 +88,9 @@ pub async fn run(
     let mut app = app::App::new(core.commands.clone(), model, provider);
     app.picker = Some(picker);
     app.paths = paths;
-    if !kbd {
+    // crossterm reports no keyboard enhancement on Windows, but there the console API delivers
+    // Shift+Enter with its modifier anyway.
+    if !kbd && !cfg!(windows) {
         app.notice(
             "This terminal does not report Shift+Enter separately from Enter. For a newline use Alt+Enter, Ctrl+J, \
              or end the line with \\ and press Enter.",

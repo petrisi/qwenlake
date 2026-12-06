@@ -71,7 +71,7 @@ Session logs (JSONL) go to `~/.local/share/qwenlake/sessions/` (`--no-save` to d
 | Key | Action |
 |---|---|
 | Enter | send (queued if the agent is busy) |
-| Alt+Enter / Ctrl+J / `\` then Enter | newline (Shift+Enter only in terminals with the kitty keyboard protocol) |
+| Alt+Enter / Ctrl+J / `\` then Enter | newline (Shift+Enter only in terminals with the kitty keyboard protocol, and on Windows, where it is the one to use: Windows Terminal takes Alt+Enter for fullscreen) |
 | Esc | cancel the current step (stream or tool) |
 | ↑ on empty input | pull the last queued message back for editing |
 | Enter on empty input | resume a queue paused by cancel |
