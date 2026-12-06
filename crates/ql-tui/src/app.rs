@@ -164,7 +164,7 @@ impl App {
         Self {
             cmd,
             items: vec![Item::Notice(
-                "Welcome to qwenlake (prototype P3). Enter sends · Alt+Enter, Ctrl+J or \\+Enter newline · Esc cancels · \
+                "Welcome to qwenlake. Enter sends · Alt+Enter, Ctrl+J or \\+Enter newline · Esc cancels · \
                  type while the agent works to queue messages · !cmd runs a shell command · Alt+↑/↓ browse tool calls · \
                  F2 side pane · /compact · /help"
                     .into(),
@@ -1601,13 +1601,21 @@ impl App {
         let quota = if self.quota.is_empty() { String::new() } else { format!("{} · ", self.quota) };
         let running = self.jobs.values().filter(|j| j.status == ql_core::jobs::JobStatus::Running).count();
         let quota = if running > 0 { format!("⚙ {running} job{} · {quota}", if running == 1 { "" } else { "s" }) } else { quota };
-        let right = format!(
-            "{quit_hint} {quota}in {} (cached {}) · out {} · {} ",
-            fmt_k(u.prompt_tokens),
-            fmt_k(u.cached_tokens),
-            fmt_k(u.completion_tokens),
-            &self.session
-        );
+        // The left side up to the state must stay readable; drop right-side details (session id,
+        // token counts, quota) as the terminal gets narrower. The quit hint is never dropped.
+        let essential: usize = left.iter().take(4).map(|s| s.content.chars().count()).sum::<usize>() + 1;
+        let avail = (area.width as usize).saturating_sub(essential);
+        let tokens = format!("in {} (cached {}) · out {}", fmt_k(u.prompt_tokens), fmt_k(u.cached_tokens), fmt_k(u.completion_tokens));
+        let quota_only = quota.trim_end_matches(" · ").to_string();
+        let right = [
+            format!("{quit_hint} {quota}{tokens} · {} ", &self.session),
+            format!("{quit_hint} {quota}{tokens} "),
+            format!("{quit_hint} {quota_only} "),
+            format!("{quit_hint} "),
+        ]
+        .into_iter()
+        .find(|r| r.chars().count() <= avail)
+        .unwrap_or_else(|| quit_hint.to_string());
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(10), Constraint::Length(right.chars().count() as u16)])
@@ -2078,5 +2086,22 @@ mod tests {
         assert!(!app.force_exit);
         app.on_term(ctrl_c);
         assert!(app.force_exit);
+    }
+
+    #[test]
+    fn status_bar_never_hides_the_state() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
+        app.quota = "credits 31% left · resets 12-08 18:00".into();
+        for width in [70u16, 90, 120, 200] {
+            let mut term = Terminal::new(TestBackend::new(width, 20)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let sc = screen(&term);
+            let status = sc.lines().last().unwrap_or("");
+            assert!(status.contains("ready"), "width {width}: {status}");
+        }
+        let mut term = Terminal::new(TestBackend::new(200, 20)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(screen(&term).contains("credits 31% left"), "wide terminals still show the quota");
     }
 }
