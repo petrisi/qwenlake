@@ -887,3 +887,69 @@ async fn live_web_search_skill() {
     assert!(cmds.iter().any(|c| c.contains("qwenlake web ")), "should use qwenlake web search or scrape");
     assert!(text.contains("0.") && text.contains("http"), "version and a source URL");
 }
+
+/// A skill from a skill folder (e.g. the qwenlake-skills dev checkout) used by a real model.
+///   QL_SKILL_DIR=…/qwenlake-skills/skills QL_LIVE_PROMPT="…" QL_EXPECT_CMD="portal-capture" \
+///   cargo test -p ql-core --test live live_pack_skill -- --ignored --nocapture
+#[tokio::test]
+#[ignore]
+async fn live_pack_skill() {
+    let key = std::env::var("QWENLAKE_API_KEY").expect("QWENLAKE_API_KEY");
+    let skill_dir = std::env::var("QL_SKILL_DIR").expect("QL_SKILL_DIR");
+    let prompt = std::env::var("QL_LIVE_PROMPT").expect("QL_LIVE_PROMPT");
+    let expect_cmd = std::env::var("QL_EXPECT_CMD").unwrap_or_default();
+    let model = std::env::var("QL_LIVE_MODEL").unwrap_or_else(|_| "qwen4-max".into());
+    let dir = std::env::temp_dir().join(format!("ql-pack-{}", ql_core::log::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let artifacts = dir.join("artifacts");
+    std::fs::create_dir_all(&artifacts).unwrap();
+    unsafe { std::env::set_var("QWENLAKE_ARTIFACTS", &artifacts) };
+    let lib = ql_skills::Library::load(ql_skills::builtin::BUILTIN, &[(ql_skills::Layer::Pack, skill_dir.into())]);
+    let p = Arc::new(OpenAiProvider::new(TOKEN_PLAN_BASE, key).unwrap());
+    let cfg = CoreConfig {
+        model: model.clone(),
+        shell: ShellKind::platform_default(),
+        cwd: dir.clone(),
+        sessions_dir: None,
+        resume: None,
+        effort: None,
+        compact_at: 160_000,
+        keep_recent_tokens: 20_000,
+        skills: Some(Arc::new(lib)),
+        skill_hint_min_score: None,
+        memory: None,
+        embeddings: None,
+        subagent: None,
+        max_steps: None,
+        role_prompt: None,
+        shared_embedder: None,
+        safety: None,
+        approvals: None,
+        metadata: Default::default(),
+    };
+    let mut h = ql_core::spawn(p, cfg);
+    h.commands.send(Command::Submit(prompt)).unwrap();
+    let (mut cmds, mut text, mut idle) = (vec![], String::new(), 0);
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(300), h.events.recv()).await {
+        match ev {
+            Event::ToolStarted { name, arguments, .. } => {
+                eprintln!("  {name} {}", arguments.chars().take(220).collect::<String>());
+                cmds.push(arguments);
+            }
+            Event::ToolFinished { output, .. } => eprintln!("    → {}", output.lines().last().unwrap_or("").chars().take(160).collect::<String>()),
+            Event::TextDelta(d) => text.push_str(&d),
+            Event::Error(e) => panic!("{e}"),
+            Event::State(AgentState::Idle) => {
+                idle += 1;
+                if idle == 2 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    eprintln!("model={model}\nanswer: {}\nartifacts: {:?}", text.trim(), std::fs::read_dir(&artifacts).map(|r| r.flatten().map(|e| e.file_name()).collect::<Vec<_>>()).unwrap_or_default());
+    if !expect_cmd.is_empty() {
+        assert!(cmds.iter().any(|c| c.contains(&expect_cmd)), "expected a command containing {expect_cmd}");
+    }
+}
