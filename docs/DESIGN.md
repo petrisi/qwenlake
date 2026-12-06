@@ -334,4 +334,6 @@ session metadata); `audio` cargo feature (default on; `--no-default-features` dr
 tarballs built on Ubuntu 24.04: glibc 2.39+, because the prebuilt ONNX Runtime needs glibc 2.38+;
 older distros would need ORT loaded dynamically or built from source — consider later) and CI on PRs/manual (minutes on private repo). Windows jobs pending.
 
+Essential skills: plan, OS handling and decisions in `docs/SKILLS-PLAN.md` (priorities set by the user).
+
 Open (not yet scheduled): learn model quirks from runtime API errors (e.g. a rejected parameter → proposed `models.toml` note); hold-out set for the history-hint eval from real digests.
