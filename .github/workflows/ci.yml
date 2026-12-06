@@ -25,4 +25,12 @@ jobs:
           key: ${{ matrix.features }}
       - run: cargo build --locked ${{ matrix.features }}
       - run: cargo test --workspace --locked ${{ matrix.features }}
-  # windows: postponed until a Windows machine is available for testing (docs/DESIGN.md §11).
+  windows:
+    # MSVC toolchain; audio (cpal/WASAPI) needs no extra packages, so one job covers both variants.
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - run: cargo test --workspace --locked

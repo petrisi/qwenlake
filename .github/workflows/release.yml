@@ -1,6 +1,6 @@
 name: release
 
-# Tag vX.Y.Z → build Linux tarballs (with and without audio) and publish a GitHub release.
+# Tag vX.Y.Z → build Linux tarballs (with and without audio) and a Windows zip, and publish a GitHub release.
 # Manual run → same build, artifacts only (no release).
 on:
   push:
@@ -44,9 +44,28 @@ jobs:
           name: linux${{ matrix.variant }}
           path: dist/*.tar.gz*
 
+  windows:
+    # Zip with qwenlake.exe, DirectML.dll and the VC++ runtime DLLs (see the script).
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: ./.github/scripts/package-windows.ps1 -Name $env:GITHUB_REF_NAME
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip*
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: linux
+    needs: [linux, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
