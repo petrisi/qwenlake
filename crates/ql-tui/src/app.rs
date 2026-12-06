@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -132,6 +132,10 @@ pub struct App {
     jobs: std::collections::BTreeMap<u32, ql_core::jobs::JobInfo>,
     /// Images to send with the next message.
     attachments: Vec<String>,
+    /// Exiting: the digest skip was requested; another key press exits at once.
+    exit_skip_sent: bool,
+    /// Leave now without waiting for the core (escape hatch when it does not respond).
+    pub force_exit: bool,
     /// Rendered lines per conversation item: (cache key, lines, line owners, image slots).
     render_cache: Vec<Option<RenderedItem>>,
     /// Session picker overlay (`/sessions`).
@@ -205,6 +209,8 @@ impl App {
             quota_refresh: false,
             jobs: Default::default(),
             attachments: vec![],
+            exit_skip_sent: false,
+            force_exit: false,
             render_cache: vec![],
             sessions_ui: None,
             learn_ui: None,
@@ -565,9 +571,14 @@ impl App {
             return;
         }
         if self.exiting {
-            // Any of Ctrl+C / Esc / q while exiting skips the digest.
+            // Ctrl+C / Esc / q while exiting skips the digest; pressing again exits at once.
             if matches!(k.code, KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('q')) {
-                self.send(Command::Cancel);
+                if self.exit_skip_sent {
+                    self.force_exit = true;
+                } else {
+                    self.exit_skip_sent = true;
+                    self.send(Command::Cancel);
+                }
             }
             return;
         }
@@ -582,7 +593,13 @@ impl App {
                 if !self.editor.is_empty() {
                     self.editor.clear();
                 } else if self.busy() {
-                    self.send(Command::Cancel);
+                    // First press cancels; a second press within 3 s quits even if the agent hangs.
+                    if self.quit_armed.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+                        self.quit = true;
+                    } else {
+                        self.send(Command::Cancel);
+                        self.quit_armed = Some(Instant::now());
+                    }
                 } else if self.quit_armed.is_some() {
                     self.quit = true;
                 } else {
@@ -2043,5 +2060,23 @@ mod tests {
         assert!(ql_memory::proposals::pending(&k).is_empty(), "the unchecked one is dismissed");
         assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|c| matches!(c, Command::MemoryChanged)));
         let _ = std::fs::remove_dir_all(k);
+    }
+
+    #[test]
+    fn ctrl_c_twice_quits_even_when_busy() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, "qwen4-max".into(), "mock".into());
+        app.on_core(Event::State(AgentState::RunningTool("shell".into())));
+        let ctrl_c = TermEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        app.on_term(ctrl_c.clone());
+        assert!(matches!(rx.try_recv(), Ok(Command::Cancel)) && !app.quit);
+        app.on_term(ctrl_c.clone());
+        assert!(app.quit, "second Ctrl+C while busy quits");
+        // while exiting: first press skips the digest, second leaves immediately
+        app.exiting = true;
+        app.on_term(ctrl_c.clone());
+        assert!(!app.force_exit);
+        app.on_term(ctrl_c);
+        assert!(app.force_exit);
     }
 }

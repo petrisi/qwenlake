@@ -72,6 +72,13 @@ impl Provider for MockProvider {
             } else {
                 None
             };
+            // Cancel test: a read that never finishes (a FIFO with no writer).
+            if let (Some(path), true) = (last_user.strip_prefix("hang-read "), matches!(&last, Some(m) if m.role == Role::User)) {
+                let args = serde_json::json!({ "path": path.trim() }).to_string();
+                let _ = tx.send(Ok(StreamEvent::ToolCallDelta { index: 0, id: Some("hang_call".into()), name: Some("read".into()), arguments: args })).await;
+                let _ = tx.send(Ok(StreamEvent::Finish("tool_calls".into()))).await;
+                return;
+            }
             if let (Some(cmd), true) = (guarded, matches!(&last, Some(m) if m.role == Role::User)) {
                 let args = serde_json::json!({ "command": cmd }).to_string();
                 let _ = tx.send(Ok(StreamEvent::ToolCallDelta { index: 0, id: Some("guard_call".into()), name: Some("shell".into()), arguments: args })).await;

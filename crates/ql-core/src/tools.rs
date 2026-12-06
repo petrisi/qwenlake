@@ -249,8 +249,9 @@ async fn run_shell(
     let mut lingering = false;
     let deadline = tokio::time::Instant::now() + LINGER_GRACE;
     for r in readers {
-        if tokio::time::timeout_at(deadline, r).await.is_err() {
-            lingering = true;
+        tokio::select! {
+            res = tokio::time::timeout_at(deadline, r) => if res.is_err() { lingering = true },
+            _ = cancel.cancelled() => lingering = true,
         }
     }
     while let Ok(l) = lrx.try_recv() {
@@ -383,6 +384,24 @@ mod tests {
         let out = execute("shell", r#"{"command":"sleep 30 | cat"}"#, ShellKind::Bash, cancel, tx).await;
         assert!(t.elapsed() < Duration::from_secs(5));
         assert!(out.output.contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn cancel_while_waiting_for_background_output() {
+        // The command exits at once but `sleep` keeps the output open; Esc must end the wait now.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c2.cancel();
+        });
+        let t = std::time::Instant::now();
+        let out = execute("shell", r#"{"command":"sleep 30 & echo \"bg=$!\""}"#, ShellKind::Bash, cancel, tx).await;
+        assert!(t.elapsed() < Duration::from_millis(1500), "took {:?}", t.elapsed());
+        if let Some(pid) = out.output.split("bg=").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|p| p.parse::<i32>().ok()) {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
     }
 
     #[tokio::test]

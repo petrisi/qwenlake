@@ -168,7 +168,7 @@ pub async fn run(
         if std::mem::take(&mut app.quota_refresh) {
             quota_kick.notify_one();
         }
-        if app.exited {
+        if app.exited || app.force_exit {
             break;
         }
         if app.quit && exiting_since.is_none() {

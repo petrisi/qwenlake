@@ -1328,11 +1328,16 @@ impl Agent {
                 Cmd(Option<Command>),
             }
             let mut cancelled = false;
+            // A cancelled tool gets this long to stop; then it is abandoned so the session never hangs.
+            let mut give_up = tokio::time::Instant::now() + std::time::Duration::from_secs(365 * 24 * 3600);
             let outcome = loop {
                 let sel = tokio::select! {
                     out = &mut fut => Sel::Out(out),
                     p = prx.recv() => Sel::Progress(p),
                     cmd = self.cmd_rx.recv(), if !cancelled => Sel::Cmd(cmd),
+                    _ = tokio::time::sleep_until(give_up), if cancelled => {
+                        break tools::ToolOutcome::error("[cancelled by user; the tool did not stop within 3 s and was abandoned]".into());
+                    }
                 };
                 match sel {
                     Sel::Out(o) => break o,
@@ -1349,6 +1354,9 @@ impl Agent {
                             cancel.cancel();
                         }
                     }
+                }
+                if cancelled && give_up > tokio::time::Instant::now() + std::time::Duration::from_secs(3) {
+                    give_up = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
                 }
             };
             while let Ok(chunk) = prx.try_recv() {
@@ -1872,5 +1880,47 @@ mod tests {
         h.commands.send(Command::Cancel).unwrap();
         let evs = collect_until_idle(&mut h, 0).await;
         assert!(evs.iter().any(|e| matches!(e, Event::AssistantDone { interrupted: true })));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_tool_that_ignores_cancel_is_abandoned() {
+        let fifo = std::env::temp_dir().join(format!("ql-hang-{}.fifo", std::process::id()));
+        let _ = std::fs::remove_file(&fifo);
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let mut h = spawn(Arc::new(MockProvider { delay: Duration::from_millis(1) }), cfg());
+        h.commands.send(Command::Submit(format!("hang-read {}", fifo.display()))).unwrap();
+        // wait until the read has started, then cancel
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), h.events.recv()).await.unwrap().unwrap() {
+                Event::ToolStarted { .. } => break,
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let t = std::time::Instant::now();
+        h.commands.send(Command::Cancel).unwrap();
+        let mut abandoned = false;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(8), h.events.recv()).await {
+            match ev {
+                Event::ToolFinished { output, .. } => abandoned = output.contains("abandoned"),
+                Event::State(AgentState::Idle) => break,
+                _ => {}
+            }
+        }
+        let took = t.elapsed();
+        // Release the abandoned reader (blocked opening the FIFO) before removing the file, so the
+        // runtime can shut down: opening the write end completes the reader's open, closing gives EOF.
+        let f2 = fifo.clone();
+        let writer = std::thread::spawn(move || drop(std::fs::OpenOptions::new().write(true).open(f2)));
+        for _ in 0..50 {
+            if writer.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_file(&fifo);
+        assert!(abandoned, "tool result should say it was abandoned");
+        assert!(took < Duration::from_secs(5), "took {took:?}");
     }
 }
