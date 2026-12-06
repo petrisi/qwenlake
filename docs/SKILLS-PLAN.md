@@ -43,7 +43,7 @@ macOS is out of scope.
 |---|---|---|---|---|---|
 | U1 | `ui-testing` ✅ 2026-12-06 (hub + desktop-ui-automation, tui-testing, playwright) | web: Playwright flows, screenshots, baseline compare • desktop: AT-SPI, xdotool/ydotool (Linux), UI Automation via pwsh/pywinauto (Windows) • TUI: tmux capture-pane, ConPTY notes • verify screenshots with the vision model | C | Low (desktop/TUI: Very low) | 0 |
 | U2 | `screen-capture` ✅ 2026-12-06 | screenshots and recordings: grim, gnome-screenshot, scrot (Wayland vs X11) • pwsh + .NET, Snipping Tool (Windows); for checks and bug reports | C | Low | 0 |
-| U3 | `image-management` | ImageMagick/libvips: resize, convert, optimize, crop, contact sheets; EXIF (exiftool); rename by date; duplicates; organizing photo folders | C | Medium-Low (batch workflows, IM6 vs IM7, EXIF) | 0 |
+| U3 | `image-processing` + `photo-organization` (split approved 2026-12-06) | processing: resize, convert, crop, compose, optimise, batch; generated-image post-processing, game assets (sprite sheets, atlases, pixel art), icons (ICO, favicon, SVG raster, vectorising), photo improvement • organization: EXIF dates, rename/sort, GPS privacy, HEIC, duplicates | C | Medium-Low (IM6 vs IM7, policy, orientation, EXIF) | 0 |
 | U4 | `diagrams` | Mermaid, Graphviz (PlantUML optional) → SVG/PNG, check rendering with vision | = | Medium (rendering toolchain: Low) | 1 |
 | U5 | `frontend-design` | layout, typography, color and contrast, design tokens; HTML/CSS prototypes; vision critique | = | Medium | 1 |
 | U6 | `accessibility-audit` | axe, Lighthouse, contrast checks, keyboard navigation | = | Medium-Low | 4 |
