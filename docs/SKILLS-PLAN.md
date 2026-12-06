@@ -35,7 +35,7 @@ macOS is out of scope.
 | D14 | `cpp-build` | CMake, gcc/clang vs MSVC, vcpkg/conan, linker errors | C | Medium | 1 |
 | D15 | `release-packaging` | semver, changelog; tarball, deb/rpm, AppImage, MSI, winget/scoop manifests | C | Medium (MSI, winget manifests: Low) | 1 |
 | D16 | `code-quality` | review checklist, safe refactoring at scale (ripgrep, ast-grep), audits (cargo/npm/pip-audit) | = | Medium | 1 |
-| D17 | `android-development` | SDK command-line tools and `sdkmanager`, Gradle/AGP and JDK versions, `adb` (devices, logcat, install, shell), emulator (headless, KVM, snapshots), building and signing APKs/AABs, Compose UI tests and Espresso, common build errors | C | Medium (Gradle/AGP version churn, headless emulator: Low) | 0 |
+| D17 | `android-development` ✅ 2026-12-06 | SDK command-line tools and `sdkmanager`, Gradle/AGP and JDK versions, `adb` (devices, logcat, install, shell), emulator (headless, KVM, snapshots), building and signing APKs/AABs, Compose UI tests and Espresso, common build errors | C | Medium (Gradle/AGP version churn, headless emulator: Low) | 0 |
 
 ## Design, UI and media
 
