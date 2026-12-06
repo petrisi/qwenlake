@@ -3,6 +3,7 @@
 mod app;
 mod editor;
 mod markdown;
+mod paste;
 pub mod picker;
 pub mod quota;
 pub mod voice;
@@ -123,6 +124,14 @@ pub async fn run(
         terminal.draw(|f| app.draw(f))?;
         tokio::select! {
             ev = term_events.next() => match ev {
+                // No bracketed paste on Windows: pastes arrive as a burst of keys (see paste.rs).
+                #[cfg(windows)]
+                Some(Ok(ev)) => {
+                    for ev in paste::read_burst(ev, &mut term_events).await? {
+                        app.on_term(ev);
+                    }
+                }
+                #[cfg(not(windows))]
                 Some(Ok(ev)) => app.on_term(ev),
                 Some(Err(e)) => return Err(e.into()),
                 None => break,
