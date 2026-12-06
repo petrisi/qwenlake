@@ -159,16 +159,19 @@ pub struct App {
     approval_shown: Option<Instant>,
 }
 
+/// Keys that insert a newline, as advertised. Windows reports Shift with Enter through the console
+/// API (no keyboard protocol needed), and Windows Terminal binds Alt+Enter to fullscreen.
+pub const NEWLINE_KEYS: &str = if cfg!(windows) { "Shift+Enter, Ctrl+J or \\+Enter" } else { "Alt+Enter, Ctrl+J or \\+Enter" };
+
 impl App {
     pub fn new(cmd: UnboundedSender<Command>, model: String, provider: String) -> Self {
         Self {
             cmd,
-            items: vec![Item::Notice(
-                "Welcome to qwenlake. Enter sends · Alt+Enter, Ctrl+J or \\+Enter newline · Esc cancels · \
+            items: vec![Item::Notice(format!(
+                "Welcome to qwenlake. Enter sends · {NEWLINE_KEYS} newline · Esc cancels · \
                  type while the agent works to queue messages · !cmd runs a shell command · Alt+↑/↓ browse tool calls · \
                  F2 side pane · /compact · /help"
-                    .into(),
-            )],
+            ))],
             tools: HashMap::new(),
             tool_order: vec![],
             editor: Editor::new(),
@@ -1654,11 +1657,28 @@ fn image_paths(text: &str) -> Vec<String> {
             let p = if t.starts_with("~/") { dirs::home_dir().map(|h| h.join(&t[2..]).display().to_string()).unwrap_or(t.clone()) } else { t.clone() };
             let abs = std::fs::canonicalize(&p).ok().filter(|p| p.is_file());
             if let Some(a) = abs {
-                out.push(a.display().to_string());
+                out.push(plain_path(a).display().to_string());
             }
         }
     }
     out
+}
+
+/// `canonicalize` on Windows returns verbatim paths (`\\?\C:\…`, `\\?\UNC\server\share\…`); give the
+/// ordinary form for display, the model and other programs. Unchanged elsewhere.
+fn plain_path(p: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = p.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}").into();
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return rest.into();
+        }
+    }
+    p
 }
 
 fn summarize_args(args: &str) -> String {
@@ -1958,6 +1978,12 @@ mod tests {
 
     #[test]
     fn attachments_from_at_path_and_paste() {
+        #[cfg(windows)]
+        {
+            assert_eq!(plain_path(r"\\?\C:\a\b.png".into()), std::path::PathBuf::from(r"C:\a\b.png"));
+            assert_eq!(plain_path(r"\\?\UNC\srv\share\b.png".into()), std::path::PathBuf::from(r"\\srv\share\b.png"));
+            assert_eq!(plain_path(r"\\?\Volume{x}\b.png".into()), std::path::PathBuf::from(r"\\?\Volume{x}\b.png"));
+        }
         let img = std::env::temp_dir().join(format!("ql-attach-{}.png", std::process::id()));
         image::RgbImage::from_pixel(8, 8, image::Rgb([0, 200, 0])).save(&img).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1970,7 +1996,8 @@ mod tests {
         match rx.try_recv().unwrap() {
             Command::SubmitWithImages(t, imgs) => {
                 assert_eq!(t, "what is in this picture?");
-                assert_eq!(imgs, vec![std::fs::canonicalize(&img).unwrap().display().to_string()]);
+                assert_eq!(imgs, vec![plain_path(std::fs::canonicalize(&img).unwrap()).display().to_string()]);
+                assert!(!imgs[0].starts_with(r"\\?\"), "{}", imgs[0]);
             }
             other => panic!("unexpected {other:?}"),
         }
