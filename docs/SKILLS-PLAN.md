@@ -107,7 +107,7 @@ the tool skills.
 | D11 `databases` | `postgresql` (psql, roles, pg_dump/restore, upgrades, tuning), `mysql-mariadb`, `sqlite` | each has deep, separate administration |
 | S11 `web-servers` | `nginx`, `caddy`, `iis` | config languages and failure modes are unrelated |
 | S8 `backup-restore` | `restic` as its own skill (repos, forget/prune policies, locks, restore tests); general skill for strategy, rsync, robocopy | restic has depth and is cross-platform |
-| U7 `media-processing` | essentially `ffmpeg`; name it `ffmpeg` (filters, codecs, hardware encoding) | the tool is the topic |
+| U7 `media-processing` | essentially `ffmpeg`; decided 2026-12-06: kept as `media-processing` (task wording retrieves better), ffmpeg in description and tags | the tool is the topic |
 | S14 `kubernetes` | `kubectl` and `helm` could split later | keep together until it grows |
 | U1 `ui-testing` | **approved 2026-12-06**: hub `ui-testing` (strategy, routing) + `desktop-ui-automation` (AT-SPI, UI Automation) + `tui-testing` (tmux, pexpect, VHS) + `playwright` (web; Node/TypeScript first, Python equivalents). Order: desktop → tui → playwright → hub | three unrelated tool worlds |
 
