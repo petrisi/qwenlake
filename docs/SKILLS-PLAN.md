@@ -47,7 +47,7 @@ macOS is out of scope.
 | U4 | `diagrams` | Mermaid, Graphviz (PlantUML optional) → SVG/PNG, check rendering with vision | = | Medium (rendering toolchain: Low) | 1 |
 | U5 | `frontend-design` | layout, typography, color and contrast, design tokens; HTML/CSS prototypes; vision critique | = | Medium | 1 |
 | U6 | `accessibility-audit` | axe, Lighthouse, contrast checks, keyboard navigation | = | Medium-Low | 4 |
-| U7 | `media-processing` | ffmpeg: convert, trim, extract audio, GIFs, thumbnails; audio normalization | C | Medium (flags error-prone) | 0 |
+| U7 | `media-processing` ✅ 2026-12-06 | ffmpeg: convert, trim, extract audio, GIFs, thumbnails; audio normalization | C | Medium (flags error-prone) | 0 |
 | U8 | `documents` | pandoc; PDFs (pdftotext, qpdf, merge/split); LibreOffice headless conversion | C | Medium | 2 |
 | U9 | `data-wrangling` | jq/yq, CSV with duckdb or miller, log parsing | = | Medium-High | 0 |
 
