@@ -74,7 +74,14 @@ impl Provider for MockProvider {
             // Safeguard tests: commands the checker flags but that are harmless even if run
             // (a non-existent folder; a program that does not exist).
             let guarded = if last_user.contains("guard-confirm") {
-                Some(format!("rm -rf /tmp/qwenlake-guard-test-nonexistent-{}", std::process::id()))
+                let pid = std::process::id();
+                // PowerShell has no `rm -rf`, and an ignored error still makes `$?` false: end with
+                // `exit 0` so a missing folder succeeds, as `rm -rf` does.
+                Some(if cfg!(windows) {
+                    format!(r"Remove-Item -Recurse -Force -ErrorAction Ignore D:\qwenlake-guard-test-nonexistent-{pid}; exit 0")
+                } else {
+                    format!("rm -rf /tmp/qwenlake-guard-test-nonexistent-{pid}")
+                })
             } else if last_user.contains("guard-block") {
                 Some("mkfs.qwenlake-test /nonexistent-qwenlake-device".to_string())
             } else {
