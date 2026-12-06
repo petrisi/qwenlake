@@ -543,6 +543,15 @@ impl App {
                             }
                         }
                     }
+                    // With mouse capture on, the terminal sends right-clicks here instead of pasting
+                    // (Windows Terminal's right-click paste), so paste the clipboard text ourselves.
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text())
+                            && !text.is_empty()
+                        {
+                            self.on_term(TermEvent::Paste(text.replace("\r\n", "\n")));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -691,7 +700,7 @@ impl App {
             }
             KeyCode::PageUp => self.conv_scroll += (self.rects.conv.height as usize).max(2) - 1,
             KeyCode::PageDown => self.conv_scroll = self.conv_scroll.saturating_sub((self.rects.conv.height as usize).max(2) - 1),
-            KeyCode::Char(c) if !ctrl => self.editor.insert_char(c),
+            KeyCode::Char(c) if is_text_key(c, k.modifiers) => self.editor.insert_char(c),
             _ => {}
         }
     }
@@ -1642,6 +1651,12 @@ fn skill_result_summary(out: &str) -> String {
     } else {
         out.lines().next().unwrap_or("").to_string()
     }
+}
+
+/// Whether a character key types text. Ctrl+letter keys are commands, but Windows reports AltGr
+/// (`@ \ { } [ ] $ €` on most European layouts) as Ctrl+Alt: those carry the produced character.
+pub(crate) fn is_text_key(c: char, m: KeyModifiers) -> bool {
+    !m.contains(KeyModifiers::CONTROL) || (m.contains(KeyModifiers::ALT) && !c.is_ascii_alphabetic())
 }
 
 /// Existing image files referenced in text: `@path`, bare or quoted paths, `file://` URIs.

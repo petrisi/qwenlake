@@ -4,7 +4,8 @@
 //!
 //!   cargo run -p ql-tui --example events [-- <log file>]      (F10 quits)
 //!
-//! The log (default `qwenlake-events.log` in the temp folder) gets one line per event.
+//! The log (default `qwenlake-events.log` in the temp folder) gets one line per event. It records
+//! everything typed or pasted in full, so don't paste secrets while it runs, and delete the log after.
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEventKind,
     KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
