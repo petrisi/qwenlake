@@ -19,60 +19,79 @@ macOS is out of scope.
 
 | # | Skill | Covers | OS | Model knowledge (est.) | Priority |
 |---|---|---|---|---|---|
-| D1 | `git-workflow` | branches, rebase, conflicts, bisect, stash, worktrees, undoing mistakes, history rewrite (secrets) | = | High | |
-| D2 | `github` | `gh`: PRs, reviews, issues, Actions logs and failures, releases | = | High | |
-| D3 | `debugging` | reproduce → isolate → bisect, logs, debuggers (gdb/lldb; VS debugger / WinDbg basics) | C | Medium (procedure discipline; Windows debuggers Low) | |
-| D4 | `testing` | test loop, writing good tests, coverage, flaky tests, per-language test commands | = | High | |
-| D5 | `python-dev` | uv/venv (activation differs per OS), pytest, ruff, packaging | C | High (uv: Medium) | |
-| D6 | `node-web-dev` | npm/pnpm, TypeScript, Vite, ESLint, dependency upgrades | = | High | |
-| D7 | `rust-dev` | cargo, clippy, features, cross-compiling, MSVC vs GNU toolchains, common build errors | C | High (cross/toolchains: Medium) | |
-| D8 | `containers` | docker/podman, compose, images, volumes, cleanup; Docker Desktop + WSL2 on Windows | C | High (Windows specifics: Medium) | |
-| D9 | `http-api-testing` | curl / Invoke-RestMethod, REST and GraphQL, auth headers, inspecting responses | C | High | |
-| D10 | `shell-scripting` | robust bash (`set -euo pipefail`, quoting); PowerShell (errors, objects, pipelines) | C | High (PowerShell edge cases: Medium) | |
-| D11 | `databases` | sqlite, psql, mysql: queries, migrations, backup/restore, slow queries | = | High | |
-| D12 | `ci-github-actions` | writing workflows, caching, matrices, debugging failed runs | = | High | |
-| D13 | `dotnet-dev` | C#/.NET SDK, NuGet, Windows-centric builds | C | High | |
-| D14 | `cpp-build` | CMake, gcc/clang vs MSVC, vcpkg/conan, linker errors | C | Medium | |
-| D15 | `release-packaging` | semver, changelog; tarball, deb/rpm, AppImage, MSI, winget/scoop manifests | C | Medium (MSI, winget manifests: Low) | |
-| D16 | `code-quality` | review checklist, safe refactoring at scale (ripgrep, ast-grep), audits (cargo/npm/pip-audit) | = | Medium | |
+| D1 | `git-workflow` | branches, rebase, conflicts, bisect, stash, worktrees, undoing mistakes, history rewrite (secrets) | = | High | 2 |
+| D2 | `github` | `gh`: PRs, reviews, issues, Actions logs and failures, releases | = | High | 2 |
+| D3 | `debugging` | reproduce → isolate → bisect, logs, debuggers (gdb/lldb; VS debugger / WinDbg basics) | C | Medium (procedure discipline; Windows debuggers Low) | 1 |
+| D4 | `testing` | test loop, writing good tests, coverage, flaky tests, per-language test commands | = | High | 2 |
+| D5 | `python-dev` | uv/venv (activation differs per OS), pytest, ruff, packaging | C | High (uv: Medium) | 2 |
+| D6 | `node-web-dev` | npm/pnpm, TypeScript, Vite, ESLint, dependency upgrades | = | High | 2 |
+| D7 | `rust-dev` | cargo, clippy, features, cross-compiling, MSVC vs GNU toolchains, common build errors | C | High (cross/toolchains: Medium) | 2 |
+| D8 | `containers` | docker/podman, compose, images, volumes, cleanup; Docker Desktop + WSL2 on Windows | C | High (Windows specifics: Medium) | 2 |
+| D9 | `http-api-testing` | curl / Invoke-RestMethod, REST and GraphQL, auth headers, inspecting responses | C | High | 2 |
+| D10 | `shell-scripting` | robust bash (`set -euo pipefail`, quoting); PowerShell (errors, objects, pipelines) | C | High (PowerShell edge cases: Medium) | 2 |
+| D11 | `databases` | sqlite, psql, mysql: queries, migrations, backup/restore, slow queries | = | High | 1 |
+| D12 | `ci-github-actions` | writing workflows, caching, matrices, debugging failed runs | = | High | 1 |
+| D13 | `dotnet-dev` | C#/.NET SDK, NuGet, Windows-centric builds | C | High | 1 |
+| D14 | `cpp-build` | CMake, gcc/clang vs MSVC, vcpkg/conan, linker errors | C | Medium | 1 |
+| D15 | `release-packaging` | semver, changelog; tarball, deb/rpm, AppImage, MSI, winget/scoop manifests | C | Medium (MSI, winget manifests: Low) | 1 |
+| D16 | `code-quality` | review checklist, safe refactoring at scale (ripgrep, ast-grep), audits (cargo/npm/pip-audit) | = | Medium | 1 |
 
 ## Design, UI and media
 
 | # | Skill | Covers | OS | Model knowledge (est.) | Priority |
 |---|---|---|---|---|---|
-| U1 | `ui-testing` | web: Playwright flows, screenshots, baseline compare • desktop: AT-SPI, xdotool/ydotool (Linux), UI Automation via pwsh/pywinauto (Windows) • TUI: tmux capture-pane, ConPTY notes • verify screenshots with the vision model | C | Low (desktop/TUI: Very low) | |
-| U2 | `screen-capture` | screenshots and recordings: grim, gnome-screenshot, scrot (Wayland vs X11) • pwsh + .NET, Snipping Tool (Windows); for checks and bug reports | C | Low | |
-| U3 | `image-management` | ImageMagick/libvips: resize, convert, optimize, crop, contact sheets; EXIF (exiftool); rename by date; duplicates; organizing photo folders | C | Medium-Low (batch workflows, IM6 vs IM7, EXIF) | |
-| U4 | `diagrams` | Mermaid, Graphviz (PlantUML optional) → SVG/PNG, check rendering with vision | = | Medium (rendering toolchain: Low) | |
-| U5 | `frontend-design` | layout, typography, color and contrast, design tokens; HTML/CSS prototypes; vision critique | = | Medium | |
-| U6 | `accessibility-audit` | axe, Lighthouse, contrast checks, keyboard navigation | = | Medium-Low | |
-| U7 | `media-processing` | ffmpeg: convert, trim, extract audio, GIFs, thumbnails; audio normalization | C | Medium (flags error-prone) | |
-| U8 | `documents` | pandoc; PDFs (pdftotext, qpdf, merge/split); LibreOffice headless conversion | C | Medium | |
-| U9 | `data-wrangling` | jq/yq, CSV with duckdb or miller, log parsing | = | Medium-High | |
+| U1 | `ui-testing` | web: Playwright flows, screenshots, baseline compare • desktop: AT-SPI, xdotool/ydotool (Linux), UI Automation via pwsh/pywinauto (Windows) • TUI: tmux capture-pane, ConPTY notes • verify screenshots with the vision model | C | Low (desktop/TUI: Very low) | 0 |
+| U2 | `screen-capture` | screenshots and recordings: grim, gnome-screenshot, scrot (Wayland vs X11) • pwsh + .NET, Snipping Tool (Windows); for checks and bug reports | C | Low | 0 |
+| U3 | `image-management` | ImageMagick/libvips: resize, convert, optimize, crop, contact sheets; EXIF (exiftool); rename by date; duplicates; organizing photo folders | C | Medium-Low (batch workflows, IM6 vs IM7, EXIF) | 0 |
+| U4 | `diagrams` | Mermaid, Graphviz (PlantUML optional) → SVG/PNG, check rendering with vision | = | Medium (rendering toolchain: Low) | 1 |
+| U5 | `frontend-design` | layout, typography, color and contrast, design tokens; HTML/CSS prototypes; vision critique | = | Medium | 1 |
+| U6 | `accessibility-audit` | axe, Lighthouse, contrast checks, keyboard navigation | = | Medium-Low | 4 |
+| U7 | `media-processing` | ffmpeg: convert, trim, extract audio, GIFs, thumbnails; audio normalization | C | Medium (flags error-prone) | 0 |
+| U8 | `documents` | pandoc; PDFs (pdftotext, qpdf, merge/split); LibreOffice headless conversion | C | Medium | 2 |
+| U9 | `data-wrangling` | jq/yq, CSV with duckdb or miller, log parsing | = | Medium-High | 0 |
 
 ## Systems management
 
 | # | Skill | Covers | OS | Model knowledge (est.) | Priority |
 |---|---|---|---|---|---|
-| S1 | `system-triage` | "slow/broken/full": CPU, memory, disk, processes, recent errors • top/ps/journalctl/dmesg vs Get-Process/Get-Counter/Get-WinEvent | C | Medium (procedure; Windows: Medium-Low) | |
-| S2 | `service-management` | systemd units and timers, cron • Windows Services, sc.exe, Task Scheduler | C | Medium-High (Task Scheduler: Medium) | |
-| S3 | `package-management` | apt/dnf/pacman/flatpak/snap • winget/scoop/choco; find, pin, remove, hold | C | High (winget: Medium) | |
-| S4 | `networking` | addresses, routes, DNS, ports, connectivity, proxies, firewall rules • ip/ss/dig/nftables/ufw vs Get-NetIPConfiguration/Test-NetConnection/Resolve-DnsName/Defender Firewall | C | Medium-High (Windows: Medium) | |
-| S5 | `ssh-remote` | keys, config, ProxyJump, tunnels, rsync/scp, agent; OpenSSH client/server on Windows | C | High (Windows OpenSSH: Medium) | |
-| S6 | `storage-disks` | partitions, mounts/fstab, SMART, LVM/ZFS basics, cleanup • Get-Disk/Get-Volume, chkdsk, Storage Sense | C | Medium | |
-| S7 | `logs` | journald, /var/log, logrotate • Event Log queries and export | C | Medium | |
-| S8 | `backup-restore` | restic (both OSes), rsync/borg • robocopy, File History, VSS notes | C | Medium | |
-| S9 | `users-permissions` | users, groups, sudo, chmod/ACLs • local users, icacls, UAC | C | Medium (icacls/ACLs: Low) | |
-| S10 | `certificates-tls` | openssl, certbot/ACME, inspecting chains • Windows cert store (certutil, Cert:) | C | Medium | |
-| S11 | `web-servers` | nginx, Caddy, reverse proxy, TLS • IIS basics | C | High (IIS: Medium) | |
-| S12 | `security-hardening` | updates, fail2ban, SSH hardening • Windows Update, Defender | C | Medium | |
-| S13 | `virtualization` | KVM/libvirt, VirtualBox • Hyper-V | C | Medium-Low | |
-| S14 | `kubernetes` | kubectl, helm, debugging pods | = | High | |
-| S15 | `dotfiles-environment` | PATH and persistent environment variables, shell profiles (differ a lot per OS) | C | Medium (Windows persistence: Low) | |
-| S16 | `windows-registry` | reading/editing safely, export/backup, common keys | W | Medium | |
-| S17 | `wsl` | install, distros, networking, files across boundaries, systemd in WSL | W | Medium | |
-| S18 | `windows-update-and-drivers` | update state, pending reboots, driver inventory and rollback | W | Low | |
-| S19 | `linux-desktop` | Wayland vs X11, GNOME/KDE settings via CLI, autostart, display/input issues | L | Low-Medium | |
+| S1 | `system-triage` | "slow/broken/full": CPU, memory, disk, processes, recent errors • top/ps/journalctl/dmesg vs Get-Process/Get-Counter/Get-WinEvent | C | Medium (procedure; Windows: Medium-Low) | 1 |
+| S2 | `service-management` | systemd units and timers, cron • Windows Services, sc.exe, Task Scheduler | C | Medium-High (Task Scheduler: Medium) | 2 |
+| S3 | `package-management` | apt/dnf/pacman/flatpak/snap • winget/scoop/choco; find, pin, remove, hold | C | High (winget: Medium) | 2 |
+| S4 | `networking` | addresses, routes, DNS, ports, connectivity, proxies, firewall rules • ip/ss/dig/nftables/ufw vs Get-NetIPConfiguration/Test-NetConnection/Resolve-DnsName/Defender Firewall | C | Medium-High (Windows: Medium) | 2 |
+| S5 | `ssh-remote` | keys, config, ProxyJump, tunnels, rsync/scp, agent; OpenSSH client/server on Windows | C | High (Windows OpenSSH: Medium) | 1 |
+| S6 | `storage-disks` | partitions, mounts/fstab, SMART, LVM/ZFS basics, cleanup • Get-Disk/Get-Volume, chkdsk, Storage Sense | C | Medium | 1 |
+| S7 | `logs` | journald, /var/log, logrotate • Event Log queries and export | C | Medium | 1 |
+| S8 | `backup-restore` | restic (both OSes), rsync/borg • robocopy, File History, VSS notes | C | Medium | 1 |
+| S9 | `users-permissions` | users, groups, sudo, chmod/ACLs • local users, icacls, UAC | C | Medium (icacls/ACLs: Low) | 1 |
+| S10 | `certificates-tls` | openssl, certbot/ACME, inspecting chains • Windows cert store (certutil, Cert:) | C | Medium | 1 |
+| S11 | `web-servers` | nginx, Caddy, reverse proxy, TLS • IIS basics | C | High (IIS: Medium) | 1 |
+| S12 | `security-hardening` | updates, fail2ban, SSH hardening • Windows Update, Defender | C | Medium | 1 |
+| S13 | `virtualization` | KVM/libvirt (virsh, virt-install), VirtualBox (VBoxManage), VMware Workstation (vmrun, vmrest; Linux and Windows hosts) • Hyper-V, VMware Workstation alongside Hyper-V/WSL2 (Windows Hypervisor Platform) | C | Medium-Low (VMware CLI: Low) | 1 |
+| S14 | `kubernetes` | kubectl, helm, debugging pods | = | High | 2 |
+| S15 | `dotfiles-environment` | PATH and persistent environment variables, shell profiles (differ a lot per OS) | C | Medium (Windows persistence: Low) | 3 |
+| S16 | `windows-registry` | reading/editing safely, export/backup, common keys | W | Medium | 1 |
+| S17 | `wsl` | install, distros, networking, files across boundaries, systemd in WSL | W | Medium | 2 |
+| S18 | `windows-update-and-drivers` | update state, pending reboots, driver inventory and rollback | W | Low | 1 |
+| S20 | `lxd` | LXD (production use): instances (containers and VMs), images and remotes, profiles, config keys and devices, storage pools and volumes, networks (bridge, OVN, macvlan), projects, snapshots, backup/export, clustering, migration; snap channels and upgrades; differences to Incus | L | Medium-Low (config keys and device options: Low) | |
+| S19 | `linux-desktop` | Wayland vs X11, GNOME/KDE settings via CLI, autostart, display/input issues | L | Low-Medium | 1 |
+
+## Order and focus (2026-12-06)
+
+- Priority 0 order: U2 `screen-capture` → U1 `ui-testing` → U3 `image-management` →
+  U7 `media-processing` → U9 `data-wrangling`.
+- One skill at a time: outline proposed → user adjusts focus → research and write → test → user
+  review → next skill.
+- Windows lighter in first passes: Linux part deep and tested; Windows file brief (key commands,
+  pitfalls), marked unverified, expanded in the Windows pass. Windows-only skills (S16, S18) wait
+  for the Windows pass.
+
+## Test environments (development and testing only, not a qwenlake runtime dependency)
+
+- Podman (rootless, apt): tool-level skills in throwaway containers; UI tests against headless
+  displays (Xvfb, headless Wayland compositor) inside containers.
+- Incus (apt, Apache-2.0): full-OS system containers and KVM VMs for systems skills (systemd,
+  packages, users, firewall, networking, desktop sessions, disks). Installed when the first
+  systems skill starts; ephemeral instances. Removal: `apt purge incus` + `/var/lib/incus`.
 
 ## Existing built-in skills (in the binary; not part of this plan)
 
