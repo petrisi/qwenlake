@@ -108,6 +108,7 @@ the tool skills.
 | S8 `backup-restore` | `restic` as its own skill (repos, forget/prune policies, locks, restore tests); general skill for strategy, rsync, robocopy | restic has depth and is cross-platform |
 | U7 `media-processing` | essentially `ffmpeg`; name it `ffmpeg` (filters, codecs, hardware encoding) | the tool is the topic |
 | S14 `kubernetes` | `kubectl` and `helm` could split later | keep together until it grows |
+| U1 `ui-testing` | **approved 2026-12-06**: hub `ui-testing` (strategy, routing) + `desktop-ui-automation` (AT-SPI, UI Automation) + `tui-testing` (tmux, pexpect, VHS) + `playwright` (web; Node/TypeScript first, Python equivalents). Order: desktop → tui → playwright → hub | three unrelated tool worlds |
 
 Not worth splitting: `package-management` (per-distro sections fit platform files), `networking`,
 `ssh-remote`, `git-workflow`.
