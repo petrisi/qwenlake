@@ -271,7 +271,7 @@ fn list_files(dir: &Path) -> Vec<String> {
         for e in entries {
             let p = e.path();
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || out.len() >= 100 {
+            if name.starts_with('.') || name == "__pycache__" || name.ends_with(".pyc") || out.len() >= 100 {
                 continue;
             }
             if p.is_dir() && depth < 3 {
