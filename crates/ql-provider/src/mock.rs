@@ -25,7 +25,15 @@ impl Provider for MockProvider {
         let delay = self.delay;
         tokio::spawn(async move {
             let last = req.messages.last().cloned();
-            let last_user = req.messages.iter().rev().find(|m| m.role == Role::User).map(|m| m.content.clone()).unwrap_or_default();
+            // qwenlake's own hints (skills, history) arrive as user messages; the mock reacts to what
+            // the user typed.
+            let last_user = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::User && !m.content.starts_with("[qwenlake hint"))
+                .map(|m| m.content.clone())
+                .unwrap_or_default();
             let users: Vec<String> = req
                 .messages
                 .iter()

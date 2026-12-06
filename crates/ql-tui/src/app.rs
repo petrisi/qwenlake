@@ -1603,7 +1603,8 @@ impl App {
         let quota = if running > 0 { format!("⚙ {running} job{} · {quota}", if running == 1 { "" } else { "s" }) } else { quota };
         // The left side up to the state must stay readable; drop right-side details (session id,
         // token counts, quota) as the terminal gets narrower. The quit hint is never dropped.
-        let essential: usize = left.iter().take(4).map(|s| s.content.chars().count()).sum::<usize>() + 1;
+        // name, model, provider, state, night tag, context meter
+        let essential: usize = left.iter().take(6).map(|s| s.content.chars().count()).sum::<usize>() + 1;
         let avail = (area.width as usize).saturating_sub(essential);
         let tokens = format!("in {} (cached {}) · out {}", fmt_k(u.prompt_tokens), fmt_k(u.cached_tokens), fmt_k(u.completion_tokens));
         let quota_only = quota.trim_end_matches(" · ").to_string();
