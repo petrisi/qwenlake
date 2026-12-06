@@ -72,7 +72,7 @@ macOS is out of scope.
 | S16 | `windows-registry` | reading/editing safely, export/backup, common keys | W | Medium | 1 |
 | S17 | `wsl` | install, distros, networking, files across boundaries, systemd in WSL | W | Medium | 2 |
 | S18 | `windows-update-and-drivers` | update state, pending reboots, driver inventory and rollback | W | Low | 1 |
-| S20 | `lxd` | LXD (production use): instances (containers and VMs), images and remotes, profiles, config keys and devices, storage pools and volumes, networks (bridge, OVN, macvlan), projects, snapshots, backup/export, clustering, migration; snap channels and upgrades; differences to Incus | L | Medium-Low (config keys and device options: Low) | |
+| S20 | `lxd` | LXD (general, not tied to one setup): instances (containers and VMs), images and remotes, profiles, config keys and devices, storage pools and volumes, networks (bridge, OVN, macvlan), projects, snapshots, backup/export, clustering, migration; snap channels and upgrades; differences to Incus | L | Medium-Low (config keys and device options: Low) | |
 | S19 | `linux-desktop` | Wayland vs X11, GNOME/KDE settings via CLI, autostart, display/input issues | L | Low-Medium | 1 |
 
 ## Order and focus (2026-12-06)
@@ -92,6 +92,25 @@ macOS is out of scope.
 - Incus (apt, Apache-2.0): full-OS system containers and KVM VMs for systems skills (systemd,
   packages, users, firewall, networking, desktop sessions, disks). Installed when the first
   systems skill starts; ephemeral instances. Removal: `apt purge incus` + `/var/lib/incus`.
+
+## Split candidates (proposed 2026-12-06; user decides)
+
+Broad topics where one tool has enough depth (many commands, config keys, failure modes) to be its
+own skill. A general skill can stay as the entry point ("which tool, how to choose") and point to
+the tool skills.
+
+| Topic | Proposed tool skills | Why |
+|---|---|---|
+| S13 `virtualization` | `kvm-libvirt` (virsh, virt-install, networks, storage pools), `virtualbox` (VBoxManage), `vmware-workstation` (vmrun, vmrest, Hyper-V coexistence), `hyper-v` (PowerShell Hyper-V module) | each CLI is large and unrelated; users typically use one |
+| D8 `containers` | `podman` (rootless, quadlets/systemd, pods), `docker` (engine, compose, Desktop), `incus` next to S20 `lxd` | rootless/systemd integration differs a lot; system containers are a different model |
+| D11 `databases` | `postgresql` (psql, roles, pg_dump/restore, upgrades, tuning), `mysql-mariadb`, `sqlite` | each has deep, separate administration |
+| S11 `web-servers` | `nginx`, `caddy`, `iis` | config languages and failure modes are unrelated |
+| S8 `backup-restore` | `restic` as its own skill (repos, forget/prune policies, locks, restore tests); general skill for strategy, rsync, robocopy | restic has depth and is cross-platform |
+| U7 `media-processing` | essentially `ffmpeg`; name it `ffmpeg` (filters, codecs, hardware encoding) | the tool is the topic |
+| S14 `kubernetes` | `kubectl` and `helm` could split later | keep together until it grows |
+
+Not worth splitting: `package-management` (per-distro sections fit platform files), `networking`,
+`ssh-remote`, `git-workflow`.
 
 ## Existing built-in skills (in the binary; not part of this plan)
 
