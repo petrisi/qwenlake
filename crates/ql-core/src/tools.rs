@@ -243,18 +243,22 @@ async fn run_shell(
                 output.push_str(&format!("\n[timed out after {} s]\n", timeout.as_secs())); break None; }
         }
     };
-    // After a kill, don't wait forever for output: a detached grandchild may keep the pipe open.
-    let killed = !matches!(status, Some(_));
+    // The command has ended (or was stopped). Background processes it started (`server &`,
+    // `Xvfb &`) inherit its stdout/stderr and keep the pipe open, so never wait for the end of
+    // output: allow a short grace period, then return and tell the agent what is still running.
+    let mut lingering = false;
+    let deadline = tokio::time::Instant::now() + LINGER_GRACE;
     for r in readers {
-        if killed {
-            let _ = tokio::time::timeout(Duration::from_secs(2), r).await;
-        } else {
-            let _ = r.await;
+        if tokio::time::timeout_at(deadline, r).await.is_err() {
+            lingering = true;
         }
     }
     while let Ok(l) = lrx.try_recv() {
         let _ = progress.send(l.clone());
         output.push_str(&l);
+    }
+    if lingering {
+        output.push_str(&lingering_note(pid));
     }
     let output = truncate_middle(&output, MAX_OUTPUT_CHARS);
     match status {
@@ -275,6 +279,44 @@ async fn pump(r: impl AsyncRead + Unpin, tx: mpsc::UnboundedSender<String>) {
             break;
         }
     }
+}
+
+/// How long to wait for remaining output after the command's main process has ended.
+const LINGER_GRACE: Duration = Duration::from_secs(2);
+
+/// Processes of the command's process group that are still running (unix: /proc scan).
+#[cfg(target_os = "linux")]
+pub fn group_members(pgid: u32) -> Vec<(u32, String)> {
+    let mut out = vec![];
+    let Ok(rd) = std::fs::read_dir("/proc") else { return out };
+    for e in rd.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+        // pid (comm) state ppid pgrp …; comm may contain spaces, so parse after the last ')'.
+        let fields: Vec<&str> = stat.rsplit_once(')').map(|(_, r)| r.split_whitespace().collect()).unwrap_or_default();
+        if fields.get(2).and_then(|g| g.parse::<u32>().ok()) == Some(pgid) {
+            let cmd = std::fs::read(e.path().join("cmdline")).map(|b| String::from_utf8_lossy(&b).replace('\0', " ").trim().to_string()).unwrap_or_default();
+            out.push((pid, cmd));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn lingering_note(pid: Option<u32>) -> String {
+    #[cfg(target_os = "linux")]
+    let procs: Vec<String> = pid.map(group_members).unwrap_or_default().into_iter().map(|(p, c)| format!("  {p} {}", c.chars().take(120).collect::<String>())).collect();
+    #[cfg(not(target_os = "linux"))]
+    let procs: Vec<String> = {
+        let _ = pid;
+        vec![]
+    };
+    let list = if procs.is_empty() { String::new() } else { format!(":\n{}", procs.join("\n")) };
+    format!(
+        "\n[note: the command finished, but background process(es) it started are still running and keep its \
+         output open{list}\nTheir later output is not shown. Redirect the output of background processes \
+         (e.g. `cmd >/tmp/cmd.log 2>&1 &`) and stop them when done (`kill <pid>`), unless they should keep running.]"
+    )
 }
 
 #[cfg(unix)]
@@ -357,6 +399,20 @@ mod tests {
         let out = execute("shell", r#"{"command":"setsid sleep 8 & sleep 30 | cat"}"#, ShellKind::Bash, cancel, tx).await;
         assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
         assert!(out.output.contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn background_process_does_not_block_the_shell() {
+        // `sleep 30 &` keeps stdout open after the shell exits; the tool must return anyway.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let t = std::time::Instant::now();
+        let out = execute("shell", r#"{"command":"echo started; sleep 30 & echo \"bg=$!\""}"#, ShellKind::Bash, CancellationToken::new(), tx).await;
+        assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
+        assert!(!out.is_error && out.output.contains("started") && out.output.contains("exit code: 0"), "{}", out.output);
+        assert!(out.output.contains("still running") && out.output.contains("sleep 30"), "{}", out.output);
+        if let Some(pid) = out.output.split("bg=").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|p| p.parse::<i32>().ok()) {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
     }
 
     #[test]
