@@ -101,7 +101,8 @@ pub fn execute(lib: &Library, arguments: &str, loaded: &[Loaded], qvec: Option<&
             let mut out = format!("Skills matching \"{q}\" (best first):\n");
             for (h, s) in hits {
                 let mark = if is_loaded(&s.name) { " [loaded]" } else { "" };
-                out.push_str(&format!("\n- {}{mark} ({}, ~{} tokens): {}\n", s.name, s.layer.label(), s.tokens(), s.description));
+                let avail = if s.missing.is_empty() { String::new() } else { format!(" [{}]", s.availability()) };
+                out.push_str(&format!("\n- {}{mark} ({}, ~{} tokens){avail}: {}\n", s.name, s.layer.label(), s.tokens(), s.description));
                 if !h.snippet.trim().is_empty() {
                     let sec = if h.section.is_empty() { String::new() } else { format!("§ {} — ", h.section) };
                     out.push_str(&format!("  match: {sec}{}\n", h.snippet.trim()));
@@ -114,7 +115,8 @@ pub fn execute(lib: &Library, arguments: &str, loaded: &[Loaded], qvec: Option<&
             for s in lib.skills.iter().take(200) {
                 let d: String = s.description.chars().take(110).collect();
                 let mark = if is_loaded(&s.name) { " [loaded]" } else { "" };
-                out.push_str(&format!("- {}{mark}: {d}\n", s.name));
+                let avail = if s.missing.is_empty() { String::new() } else { format!(" [{}]", s.availability()) };
+                out.push_str(&format!("- {}{mark}{avail}: {d}\n", s.name));
             }
             if lib.skills.len() > 200 {
                 out.push_str("… (use search for the rest)\n");
@@ -148,7 +150,8 @@ pub fn execute(lib: &Library, arguments: &str, loaded: &[Loaded], qvec: Option<&
 
 /// Short listing of always-available skills for the system prompt (built-in, project, pinned).
 pub fn prompt_section(lib: &Library) -> String {
-    let featured: Vec<_> = lib.skills.iter().filter(|s| s.pinned() || s.layer != ql_skills::Layer::User).take(25).collect();
+    // Built-in and project skills are listed; user and pack libraries are found through search.
+    let featured: Vec<_> = lib.skills.iter().filter(|s| s.pinned() || matches!(s.layer, ql_skills::Layer::Builtin | ql_skills::Layer::Project)).take(25).collect();
     let mut s = format!(
         "\n\nSkills: the `skill` tool searches a library of {} skills (procedures, CLI usage, domain knowledge). \
          For anything specialized, search before improvising. Load what you need, unload it when done.",

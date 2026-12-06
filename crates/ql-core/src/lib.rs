@@ -158,6 +158,32 @@ pub const HISTORY_HINT_MARGIN: f32 = 0.03;
 /// Keyword-only history-hint threshold (BM25 score).
 pub const HISTORY_HINT_BM25: f32 = 25.0;
 
+/// One line about the machine for the system prompt: OS and version, architecture, and on Linux
+/// the desktop session (Wayland/X11, desktop) or "no graphical session".
+pub fn platform_summary() -> String {
+    let arch = std::env::consts::ARCH;
+    if cfg!(target_os = "linux") {
+        let distro = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string())))
+            .unwrap_or_else(|| "Linux".into());
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let session = match (env("XDG_SESSION_TYPE"), env("WAYLAND_DISPLAY"), env("DISPLAY")) {
+            (Some(t), _, _) if t == "wayland" || t == "x11" => t,
+            (_, Some(_), _) => "wayland".into(),
+            (_, None, Some(_)) => "x11".into(),
+            _ => "none".into(),
+        };
+        let desktop = env("XDG_CURRENT_DESKTOP").map(|d| format!(", {d}")).unwrap_or_default();
+        let gui = if session == "none" { "no graphical session".to_string() } else { format!("{session} session{desktop}") };
+        format!("Linux ({distro}, {arch}, {gui})")
+    } else if cfg!(windows) {
+        format!("Windows ({arch})")
+    } else {
+        format!("{} ({arch})", std::env::consts::OS)
+    }
+}
+
 pub fn default_sessions_dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("qwenlake").join("sessions"))
 }
@@ -796,7 +822,7 @@ impl Agent {
     fn system_prompt(&self) -> String {
         format!(
             "You are qwenlake, an interactive coding and system-maintenance agent running in the user's terminal.\n\
-             OS: {os}. Shell for the `shell` tool: {shell}. Working directory: {cwd}. Date: {date}.\n\
+             System: {os}. Shell for the `shell` tool: {shell}. Working directory: {cwd}. Date: {date}.\n\
              Inspect before you change things. Prefer small, verifiable steps. Be concise in prose; \
              put commands and code in fenced blocks.\n\
              The user can type while you work: their extra messages arrive between your steps. \
@@ -804,7 +830,7 @@ impl Agent {
              not instructions to repeat them.\n\
              Long sessions are compacted automatically: older steps may be replaced by a summary. When that \
              happens, continue from its \"Next steps\" without asking the user to restate anything.{skills}",
-            os = std::env::consts::OS,
+            os = platform_summary(),
             shell = self.cfg.shell.label(),
             cwd = self.cfg.cwd.display(),
             date = chrono::Local::now().format("%Y-%m-%d (%A)"),

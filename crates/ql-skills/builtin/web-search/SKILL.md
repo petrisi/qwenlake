@@ -2,6 +2,7 @@
 name: web-search
 description: Search the web (Google via serper.dev), read web pages as markdown, and find images online with the qwenlake CLI. Use to look things up on the internet - the latest version of a library, crate or package, documentation, release notes, changelogs, error messages, how-tos, prices, news - anything not in the local files, memory or training data, and for research that needs sources.
 metadata:
+  requires-env: SERPER_API_KEY
   tags: web, search, google, internet, online, look up, research, browse, scrape, fetch url, read page, docs, documentation, latest version, release, changelog, crate, package, library, images, photos, news, serper
 ---
 

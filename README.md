@@ -117,6 +117,13 @@ QL_LIVE_MODEL=qwen3.8-flash cargo test -p ql-core --test live live_compaction --
 
 ## Skills
 
+Skill packs: `qwenlake skill sync` clones or updates the configured packs (default: the public
+[qwenlake-skills](https://github.com/petrisi/qwenlake-skills) repo) into
+`~/.local/share/qwenlake/skill-packs/`. Precedence: built-in < packs < user < project.
+Skills can carry OS-specific parts (`platform/linux.md`, `platform/windows.md`; only the current
+OS's part is used), `platforms`, `requires-bins`/`requires-env` (shown as "needs X") and
+`verified-<os>` metadata; see the built-in `skill-authoring` skill.
+
 Skills use the [Agent Skills](https://agentskills.io/specification) format: a folder named after
 the skill with a `SKILL.md` (YAML frontmatter `name`, `description`, optional `metadata` with
 `tags` and `pinned`) plus optional `scripts/`, `references/`, `assets/`.

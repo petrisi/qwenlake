@@ -13,7 +13,8 @@ pub const SAMPLE: &str = r#"# qwenlake configuration
 # max_concurrency = 3            # in-flight model requests (Token Plan Standard: 3-4)
 # compact_at = 160000            # auto-compact at this many context tokens (capped at 75% of the model window)
 # keep_recent_tokens = 20000     # recent context kept verbatim after compaction
-# skill_dirs = ["~/src/qwenlake-skills"]   # user skill libraries (default: <config dir>/skills)
+# skill_dirs = ["~/src/my-skills"]         # user skill libraries (default: <config dir>/skills)
+# skill_packs = ["https://github.com/petrisi/qwenlake-skills"]   # git skill packs (`qwenlake skill sync`)
 # skill_hints = true             # suggest matching skills to the agent when a turn starts
 # skill_hint_min_score = 8.0    # search score needed for a hint
 # knowledge_dir = "~/src/qwenlake-knowledge"   # digests + learnings (git repo recommended)
@@ -53,6 +54,8 @@ pub struct Config {
     pub compact_at: Option<u64>,
     pub keep_recent_tokens: Option<u64>,
     pub skill_dirs: Option<Vec<String>>,
+    /// Git URLs of skill packs (`qwenlake skill sync`); default: the qwenlake-skills repo.
+    pub skill_packs: Option<Vec<String>>,
     pub skill_hints: Option<bool>,
     pub skill_hint_min_score: Option<f32>,
     pub knowledge_dir: Option<String>,
@@ -88,9 +91,31 @@ pub fn expand_home(p: &str) -> PathBuf {
     }
 }
 
-/// Skill library roots: user libraries, then the project's `.qwenlake/skills`.
+pub const DEFAULT_SKILL_PACK: &str = "https://github.com/petrisi/qwenlake-skills";
+
+/// Configured skill packs: (git URL, local folder under `<data dir>/qwenlake/skill-packs`).
+pub fn skill_packs(cfg: &Config) -> Vec<(String, PathBuf)> {
+    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("qwenlake").join("skill-packs");
+    cfg.skill_packs
+        .clone()
+        .unwrap_or_else(|| vec![DEFAULT_SKILL_PACK.to_string()])
+        .into_iter()
+        .map(|url| {
+            let name = url.trim_end_matches('/').trim_end_matches(".git").rsplit(['/', ':']).next().unwrap_or("pack").to_string();
+            (url, base.join(name))
+        })
+        .collect()
+}
+
+/// Skill library roots, lowest precedence first: synced packs, user libraries, the project's
+/// `.qwenlake/skills`.
 pub fn skill_roots(cfg: &Config, cwd: &std::path::Path) -> Vec<(ql_skills::Layer, PathBuf)> {
     let mut roots = vec![];
+    for (_, dir) in skill_packs(cfg) {
+        if dir.is_dir() {
+            roots.push((ql_skills::Layer::Pack, dir));
+        }
+    }
     let user: Vec<PathBuf> = match &cfg.skill_dirs {
         Some(v) => v.iter().map(|d| expand_home(d)).collect(),
         None => config_dir().map(|d| d.join("skills")).into_iter().collect(),

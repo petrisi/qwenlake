@@ -16,7 +16,9 @@ the skill name, containing `SKILL.md` and optional `scripts/`, `references/`, `a
 Run `qwenlake skill paths` to see the library locations, highest precedence last:
 
 - built-in (inside the binary, read-only; copy with `qwenlake skill eject <name>` to customize)
-- user library: personal skills, usually a git repository (e.g. `qwenlake-skills`)
+- packs: shared skill repositories synced with `qwenlake skill sync` (default: the public
+  `qwenlake-skills` pack; config `skill_packs`)
+- user library: personal skills, usually a git repository
 - project: `.qwenlake/skills/` in the current project (project-specific procedures)
 
 A skill with the same name in a higher layer replaces the lower one.
@@ -43,10 +45,34 @@ Rules (validated by `qwenlake skill validate <dir>`):
   must equal the folder name.
 - `description`: 1-1024 chars. Say **what** the skill does and **when** to use it, with the words
   a user or agent would search for. This is what search and the agent see first.
-- `metadata`: string values only (quote numbers: `version: "1.0"`). qwenlake reads `tags`
-  (comma-separated) and `pinned: "true"` (always listed to the agent).
+- `metadata`: string values only (quote numbers: `version: "1.0"`). qwenlake reads:
+  - `tags`: comma-separated search keywords; `pinned: "true"`: always listed to the agent.
+  - `platforms`: OSes the skill supports (`linux, windows`); hidden elsewhere. Omit for all.
+  - `requires-bins`: executables needed, comma-separated; `a|b` = either (`magick|convert`).
+    `requires-bins-linux` / `requires-bins-windows` for OS-specific ones. `requires-env`:
+    environment variables (keys) needed. Unmet requirements show as "needs X" in search and on load.
+  - `verified-linux` / `verified-windows`: date the skill was tested on that OS, or `no`. When any
+    `verified-*` key is present and the current OS's is missing or `no`, the agent is told to
+    check commands before relying on them.
 - Optional: `license`, `compatibility` (environment needs, e.g. "Linux, requires nfs-utils"),
   `allowed-tools`.
+
+## OS differences
+
+For topics that differ per OS, keep concepts, procedure and safety in SKILL.md and put the
+OS-specific commands in `platform/linux.md` and `platform/windows.md`. qwenlake appends the
+current OS's file to the skill when it is loaded and searched; the other file is never shown.
+Start each platform file with `##` headings (they become sections). Topics that exist on one OS
+only (WSL, the Windows registry) are separate skills with `platforms: windows` (or `linux`).
+macOS is not supported.
+
+```
+service-management/
+  SKILL.md            # concepts, procedure, safety, verification
+  platform/linux.md   # systemd, journalctl, cron
+  platform/windows.md # Get-Service, sc.exe, Task Scheduler
+  scripts/            # optional helpers: .sh and .ps1 pairs
+```
 
 ## Writing a good body
 

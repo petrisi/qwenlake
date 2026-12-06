@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Layer {
     Builtin,
+    /// Skill packs synced from git (`qwenlake skill sync`).
+    Pack,
     User,
     Project,
 }
@@ -21,6 +23,7 @@ impl Layer {
     pub fn label(&self) -> &'static str {
         match self {
             Layer::Builtin => "built-in",
+            Layer::Pack => "pack",
             Layer::User => "user",
             Layer::Project => "project",
         }
@@ -52,9 +55,54 @@ pub struct Skill {
     pub layer: Layer,
     /// Skill folder on disk (None for built-in skills).
     pub dir: Option<PathBuf>,
-    /// Bundled files relative to `dir` (excluding SKILL.md).
+    /// Bundled files relative to `dir` (excluding SKILL.md and `platform/`).
     pub files: Vec<String>,
     pub problems: Vec<String>,
+    /// Requirements not met here (`requires-bins`, `requires-env`), e.g. "magick|convert", "SERPER_API_KEY".
+    pub missing: Vec<String>,
+    /// The skill tracks verification per OS and is not verified on this one.
+    pub unverified: bool,
+}
+
+/// Current OS as used in skill metadata and platform files: linux, windows, macos.
+pub fn os() -> &'static str {
+    std::env::consts::OS
+}
+
+fn list(meta: &BTreeMap<String, String>, key: &str) -> Vec<String> {
+    meta.get(key).map(|v| v.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
+}
+
+/// Is an executable on PATH (Windows: also with PATHEXT extensions)?
+pub fn on_path(bin: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into()).split(';').map(|e| e.to_lowercase()).chain([String::new()]).collect()
+    } else {
+        vec![String::new()]
+    };
+    std::env::split_paths(&path).any(|d| exts.iter().any(|e| d.join(format!("{bin}{e}")).is_file()))
+}
+
+/// Unmet requirements: `requires-bins` / `requires-env` plus their `-<os>` variants (comma lists;
+/// `a|b` = either is enough).
+pub fn missing_requirements(meta: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out = vec![];
+    for key in ["requires-bins".to_string(), format!("requires-bins-{}", os())] {
+        for alt in list(meta, &key) {
+            if !alt.split('|').any(|b| on_path(b.trim())) {
+                out.push(alt);
+            }
+        }
+    }
+    for key in ["requires-env".to_string(), format!("requires-env-{}", os())] {
+        for var in meta.get(&key).map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>()).unwrap_or_default() {
+            if std::env::var(&var).map(|v| v.trim().is_empty()).unwrap_or(true) {
+                out.push(var);
+            }
+        }
+    }
+    out
 }
 
 impl Skill {
@@ -67,13 +115,39 @@ impl Skill {
     pub fn pinned(&self) -> bool {
         self.metadata.get("pinned").is_some_and(|v| v == "true")
     }
+    /// OSes the skill supports (empty = all).
+    pub fn platforms(&self) -> Vec<String> {
+        list(&self.metadata, "platforms")
+    }
+    pub fn for_this_os(&self) -> bool {
+        let p = self.platforms();
+        p.is_empty() || p.iter().any(|x| x == os())
+    }
+    /// Short status for listings: "needs magick|convert, exiftool".
+    pub fn availability(&self) -> String {
+        if self.missing.is_empty() { String::new() } else { format!("needs {} (not available here)", self.missing.join(", ")) }
+    }
     /// Text returned to the model when the skill is loaded.
     pub fn render_for_model(&self) -> String {
         let loc = match &self.dir {
             Some(d) => format!(" dir=\"{}\"", d.display()),
             None => String::new(),
         };
-        let mut s = format!("<skill name=\"{}\" layer=\"{}\"{loc}>\n{}\n</skill>\n", self.name, self.layer.label(), self.body.trim());
+        let mut notes = String::new();
+        if !self.missing.is_empty() {
+            notes.push_str(&format!(
+                "Note: requirements not met on this machine: {}. Tell the user what is missing and how to install or set it (see the skill) before relying on it.\n",
+                self.missing.join(", ")
+            ));
+        }
+        if self.unverified {
+            notes.push_str(&format!(
+                "Note: this skill's {} instructions have not been verified on a real {} system yet. Check commands (e.g. --help, -WhatIf, dry runs) before relying on them.\n",
+                os(),
+                os()
+            ));
+        }
+        let mut s = format!("<skill name=\"{}\" layer=\"{}\"{loc}>\n{notes}{}\n</skill>\n", self.name, self.layer.label(), self.body.trim());
         if let (Some(d), false) = (&self.dir, self.files.is_empty()) {
             s.push_str(&format!(
                 "Bundled files (paths in the skill are relative to {}): {}\n",
@@ -151,18 +225,41 @@ fn yaml_to_string(v: &serde_yaml_ng::Value) -> String {
 pub fn from_text(text: &str, layer: Layer, dir: Option<PathBuf>) -> Result<Skill, ParseError> {
     let (fm, body) = parse(text)?;
     let dir_name = dir.as_ref().and_then(|d| d.file_name()).map(|s| s.to_string_lossy().to_string());
-    let problems = validate(&fm, &body, dir_name.as_deref());
-    let files = dir.as_ref().map(|d| list_files(d)).unwrap_or_default();
+    let mut problems = validate(&fm, &body, dir_name.as_deref());
+    let files: Vec<String> = dir.as_ref().map(|d| list_files(d)).unwrap_or_default().into_iter().filter(|f| !f.starts_with("platform/")).collect();
+    let metadata: BTreeMap<String, String> = fm.metadata.iter().map(|(k, v)| (k.clone(), yaml_to_string(v))).collect();
+    // Platform file for this OS is part of the skill text; other OSes' files are never shown.
+    let mut body = body;
+    if let Some(d) = &dir {
+        let pdir = d.join("platform");
+        if pdir.is_dir() {
+            let declared = list(&metadata, "platforms");
+            let expected: Vec<String> = if declared.is_empty() { vec!["linux".into(), "windows".into()] } else { declared };
+            for o in &expected {
+                if !pdir.join(format!("{o}.md")).is_file() {
+                    problems.push(format!("platform/{o}.md is missing"));
+                }
+            }
+            if let Ok(t) = std::fs::read_to_string(pdir.join(format!("{}.md", os()))) {
+                body = format!("{}\n\n{}\n", body.trim_end(), t.trim());
+            }
+        }
+    }
+    let unverified = metadata.keys().any(|k| k.starts_with("verified-"))
+        && metadata.get(&format!("verified-{}", os())).is_none_or(|v| v.trim().is_empty() || v.trim().eq_ignore_ascii_case("no"));
+    let missing = missing_requirements(&metadata);
     Ok(Skill {
         name: fm.name.clone(),
         description: fm.description.trim().to_string(),
         compatibility: fm.compatibility.clone(),
-        metadata: fm.metadata.iter().map(|(k, v)| (k.clone(), yaml_to_string(v))).collect(),
+        metadata,
         body,
         layer,
         dir,
         files,
         problems,
+        missing,
+        unverified,
     })
 }
 
@@ -230,11 +327,12 @@ fn fingerprint(roots: &[(Layer, PathBuf)]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for (_, root) in roots {
         for dir in discover(root) {
-            let f = dir.join("SKILL.md");
-            f.hash(&mut h);
-            if let Ok(m) = std::fs::metadata(&f) {
-                m.len().hash(&mut h);
-                m.modified().ok().hash(&mut h);
+            for f in [dir.join("SKILL.md"), dir.join("platform").join(format!("{}.md", os()))] {
+                f.hash(&mut h);
+                if let Ok(m) = std::fs::metadata(&f) {
+                    m.len().hash(&mut h);
+                    m.modified().ok().hash(&mut h);
+                }
             }
         }
     }
@@ -250,6 +348,8 @@ pub struct Library {
     pub shadowed: Vec<Skill>,
     /// Folders that could not be loaded, with the reason.
     pub errors: Vec<(PathBuf, String)>,
+    /// Skills for other OSes (`platforms`), not offered here.
+    pub other_os: Vec<String>,
     index: SearchIndex,
     dense: Option<ql_search::hybrid::VectorIndex>,
 }
@@ -285,6 +385,8 @@ impl Library {
                 }
             }
         }
+        let other_os: Vec<String> = all.iter().filter(|s| !s.for_this_os()).map(|s| s.name.clone()).collect();
+        all.retain(|s| s.for_this_os());
         // Precedence: higher layer wins; within a layer, the first root listed wins.
         all.sort_by(|a, b| b.layer.cmp(&a.layer));
         let mut skills: Vec<Skill> = vec![];
@@ -307,7 +409,7 @@ impl Library {
             }
         }
         let _ = index.commit();
-        Library { builtin, roots: roots.to_vec(), fingerprint: fingerprint(roots), skills, shadowed, errors, index, dense: None }
+        Library { builtin, roots: roots.to_vec(), fingerprint: fingerprint(roots), skills, shadowed, errors, other_os, index, dense: None }
     }
 
     /// Texts to embed: one header chunk (name, description, tags) and one per section.
@@ -480,5 +582,44 @@ mod tests {
         assert_eq!(hits[0].1.name, "nfs-debug");
         assert!(nfs.render_for_model().contains("Bundled files"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn platform_files_requirements_and_verification() {
+        let root = std::env::temp_dir().join(format!("ql-plat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |name: &str, meta: &str, files: &[(&str, &str)]| {
+            let d = root.join(name);
+            std::fs::create_dir_all(d.join("platform")).unwrap();
+            std::fs::write(d.join("SKILL.md"), format!("---\nname: {name}\ndescription: Test skill {name} for platform handling.\nmetadata:\n{meta}---\n# {name}\n\n## Concepts\nShared text.\n")).unwrap();
+            for (f, t) in files {
+                std::fs::write(d.join(f), t).unwrap();
+            }
+        };
+        let this = os();
+        let other = if this == "windows" { "linux" } else { "windows" };
+        mk(
+            "shots",
+            &format!("  platforms: linux, windows\n  requires-bins: sh|cmd, qwenlake-test-missing-tool\n  requires-env: QL_TEST_MISSING_ENV_VAR\n  verified-{this}: no\n"),
+            &[(&format!("platform/{this}.md"), "## On this OS\nUse native-tool-here."), (&format!("platform/{other}.md"), "## Other\nOTHER-OS-ONLY-COMMAND")],
+        );
+        mk("elsewhere", &format!("  platforms: {other}\n"), &[(&format!("platform/{other}.md"), "x")]);
+        mk("halfdone", "  tags: x\n", &[(&format!("platform/{this}.md"), "y")]);
+        let lib = Library::load(&[], &[(Layer::Pack, root.clone())]);
+        let s = lib.get("shots").unwrap();
+        assert!(s.body.contains("native-tool-here") && !s.body.contains("OTHER-OS-ONLY-COMMAND"));
+        assert!(!s.files.iter().any(|f| f.starts_with("platform/")));
+        assert_eq!(s.missing, vec!["qwenlake-test-missing-tool", "QL_TEST_MISSING_ENV_VAR"]);
+        assert!(s.unverified);
+        let r = s.render_for_model();
+        assert!(r.contains("requirements not met") && r.contains("not been verified"));
+        assert!(lib.get("elsewhere").is_none() && lib.other_os == vec!["elsewhere"]);
+        assert!(lib.get("halfdone").unwrap().problems.iter().any(|p| p.contains(&format!("platform/{other}.md is missing"))));
+        // the platform text is searchable; other-OS text is not
+        assert_eq!(lib.search("native-tool-here", 3).first().map(|(_, s)| s.name.as_str()), Some("shots"));
+        assert!(lib.search("OTHER-OS-ONLY-COMMAND", 3).iter().all(|(_, s)| s.name != "shots"));
+        // a skill without verified-* keys is not flagged
+        assert!(!lib.get("halfdone").unwrap().unverified);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

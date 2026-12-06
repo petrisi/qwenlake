@@ -24,6 +24,8 @@ pub enum SkillCmd {
     Validate { paths: Vec<PathBuf> },
     /// Show library locations (lowest precedence first).
     Paths,
+    /// Clone or update the configured skill packs (git).
+    Sync,
     /// Copy a built-in skill into the user library for customization.
     Eject { name: String },
 }
@@ -69,12 +71,40 @@ fn library(cfg: &Config) -> anyhow::Result<Library> {
 
 pub fn run(cmd: SkillCmd, cfg: &Config) -> anyhow::Result<()> {
     match cmd {
+        SkillCmd::Sync => {
+            let packs = config::skill_packs(cfg);
+            if packs.is_empty() {
+                println!("No skill packs configured (skill_packs in config.toml).");
+            }
+            for (url, dir) in packs {
+                let r = if dir.join(".git").exists() {
+                    std::process::Command::new("git").arg("-C").arg(&dir).args(["pull", "--ff-only", "-q"]).status()
+                } else {
+                    std::fs::create_dir_all(dir.parent().unwrap())?;
+                    std::process::Command::new("git").args(["clone", "-q", "--depth", "1", &url]).arg(&dir).status()
+                };
+                match r {
+                    Ok(st) if st.success() => {
+                        let n = ql_skills::discover(&dir).len();
+                        let rev = std::process::Command::new("git").arg("-C").arg(&dir).args(["log", "-1", "--format=%h %cs"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+                        println!("{url}: {n} skills ({rev}) in {}", dir.display());
+                    }
+                    Ok(st) => println!("{url}: git failed ({st})"),
+                    Err(e) => println!("{url}: git not available ({e})"),
+                }
+            }
+            Ok(())
+        }
         SkillCmd::List => {
             let lib = library(cfg)?;
             for s in &lib.skills {
                 let d: String = s.description.chars().take(90).collect();
                 let warn = if s.problems.is_empty() { "" } else { " ⚠" };
-                println!("{:<28} {:<8} {:>6} tok{warn}  {d}", s.name, s.layer.label(), s.tokens());
+                let avail = if s.missing.is_empty() { String::new() } else { format!(" [{}]", s.availability()) };
+                println!("{:<28} {:<8} {:>6} tok{warn}{avail}  {d}", s.name, s.layer.label(), s.tokens());
+            }
+            if !lib.other_os.is_empty() {
+                println!("({} skill(s) for other OSes hidden: {})", lib.other_os.len(), lib.other_os.join(", "));
             }
             for (p, e) in &lib.errors {
                 println!("error: {}: {e}", p.display());

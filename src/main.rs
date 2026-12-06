@@ -205,6 +205,7 @@ async fn main() -> anyhow::Result<()> {
         Some(Cmd::Doctor { probe, models }) => {
             let p = s.provider()?;
             println!("qwenlake: {}", env!("QWENLAKE_VERSION"));
+            println!("system:   {}", ql_core::platform_summary());
             println!("endpoint: {}", s.base_url());
             println!(
                 "web:      {}",
