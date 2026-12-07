@@ -218,12 +218,21 @@ pub fn learn(cmd: LearnCmd, cfg: &Config) -> anyhow::Result<()> {
                 None => None,
             };
             if existing.is_none() && !force {
-                if let Ok(m) = open(&p) {
-                    let similar = m.similar_learnings(&fact, &subjects, 6.0);
+                let known: Vec<files::Learning> = files::learning_files(&p.knowledge).iter().filter_map(|f| files::read_learning(f)).collect();
+                let facts: Vec<String> = known.iter().map(|l| l.fact.clone()).collect();
+                // Meaning (embeddings) when the model is installed, else word overlap.
+                let vectors = crate::embedcfg::installed(cfg).and_then(|e| {
+                    let texts: Vec<String> = std::iter::once(&fact).chain(facts.iter()).map(|t| ql_memory::dedup::clean(t)).collect();
+                    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+                    ql_embed::embed_cached(&e, &refs).ok()
+                });
+                let similar = ql_memory::dedup::find_similar(&fact, &facts, vectors.as_ref().map(|v| (v[0].as_slice(), &v[1..])));
+                {
                     if !similar.is_empty() {
                         println!("Similar learning(s) already exist:");
-                        for s in similar.iter().take(3) {
-                            println!("- {} ({}): {}", s.id, s.subjects.join(", "), s.fact.replace('\n', " "));
+                        for (i, score) in similar.iter().take(3) {
+                            let l = &known[*i];
+                            println!("- {} ({}; similarity {score:.2}): {}", l.meta.id, l.meta.subjects.join(", "), l.fact.replace('\n', " "));
                         }
                         println!("Use --update <id> to replace one, or --force to add a separate learning.");
                         std::process::exit(2);

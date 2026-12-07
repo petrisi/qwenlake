@@ -55,6 +55,12 @@ pub enum EvalCmd {
         #[arg(long)]
         verbose: bool,
     },
+    /// Learning-dedup eval: pairs of facts labelled duplicate or distinct.
+    Dedup {
+        /// Pair set (TOML: [[pair]] a, b, dup).
+        #[arg(long, default_value = "eval/dedup/pairs.toml")]
+        set: PathBuf,
+    },
     /// History-hint eval: a knowledge folder (digests + learnings) and a TOML query set.
     History {
         /// Knowledge folder to search (default: the built-in synthetic corpus).
@@ -219,6 +225,7 @@ pub fn eval(what: EvalCmd, cfg: &Config) -> anyhow::Result<()> {
         EvalCmd::Skills { library, set, verbose, compare } => (library, set, verbose, compare),
         EvalCmd::History { corpus, set, bm25, verbose } => return crate::historycmd::eval(corpus, set, bm25, verbose, cfg),
         EvalCmd::Hints { set, verbose } => return eval_hints(&set, verbose, cfg),
+        EvalCmd::Dedup { set } => return eval_dedup(&set, cfg),
     };
     if let Some(embedder) = compare {
         return compare_modes(&library, &set, &embedder);
@@ -455,6 +462,57 @@ fn eval_hints(set: &std::path::Path, verbose: bool, cfg: &Config) -> anyhow::Res
             row += &format!("  m{mg:.2} {}/{}/{}", r.0, r.2, r.3);
         }
         println!("{row}");
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct DedupPair {
+    a: String,
+    b: String,
+    dup: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct DedupSet {
+    pair: Vec<DedupPair>,
+}
+
+/// `qwenlake eval dedup`: word overlap and embedding similarity per labelled pair, and thresholds.
+fn eval_dedup(set: &std::path::Path, cfg: &Config) -> anyhow::Result<()> {
+    use ql_memory::dedup;
+    let s: DedupSet = toml::from_str(&std::fs::read_to_string(set).map_err(|e| anyhow::anyhow!("{}: {e}", set.display()))?)?;
+    let emb = crate::embedcfg::installed(cfg);
+    let cos: Vec<Option<f32>> = match &emb {
+        Some(e) => {
+            let texts: Vec<String> = s.pair.iter().flat_map(|p| [dedup::clean(&p.a), dedup::clean(&p.b)]).collect();
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let v = ql_embed::embed_cached(e, &refs).map_err(|e| anyhow::anyhow!(e))?;
+            v.chunks(2).map(|c| Some(dedup::cosine(&c[0], &c[1]))).collect()
+        }
+        None => vec![None; s.pair.len()],
+    };
+    let jac: Vec<f32> = s.pair.iter().map(|p| dedup::jaccard(&p.a, &p.b)).collect();
+    println!("{} pairs ({} duplicates) · embedding model: {}", s.pair.len(), s.pair.iter().filter(|p| p.dup).count(), if emb.is_some() { "yes" } else { "no" });
+    println!("  dup   jaccard  cosine  pair");
+    for (i, p) in s.pair.iter().enumerate() {
+        println!("  {:<5} {:>7.2}  {:>6}  {}", p.dup, jac[i], cos[i].map(|c| format!("{c:.3}")).unwrap_or("-".into()), p.a.chars().take(70).collect::<String>());
+    }
+    let report = |name: &str, score: &dyn Fn(usize) -> Option<f32>, ts: &[f32], current: f32| {
+        println!("\n{name}: threshold → duplicates caught / false alarms");
+        for &t in ts {
+            let (mut hit, mut fa) = (0, 0);
+            for (i, p) in s.pair.iter().enumerate() {
+                if score(i).is_some_and(|v| v >= t) {
+                    if p.dup { hit += 1 } else { fa += 1 }
+                }
+            }
+            println!("  {t:.2}{} {hit}/{} caught, {fa} false", if (t - current).abs() < 1e-6 { " (current)" } else { "" }, s.pair.iter().filter(|p| p.dup).count());
+        }
+    };
+    report("jaccard", &|i| Some(jac[i]), &[0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.6], dedup::JACCARD_MIN);
+    if emb.is_some() {
+        report("cosine", &|i| cos[i], &[0.80, 0.84, 0.86, 0.88, 0.90, 0.92, 0.94], dedup::COSINE_MIN);
     }
     Ok(())
 }
