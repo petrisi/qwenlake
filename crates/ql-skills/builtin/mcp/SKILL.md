@@ -43,7 +43,7 @@ denied it. Long output is saved to a file (the path is printed); images are save
   tool and arguments). **a** allows that server for the rest of the session. If the user denies,
   don't retry or work around it: ask what they want instead.
 - `qwenlake mcp trust <server>` makes calls stop asking; it asks the user first. Only suggest it;
-  never edit `mcp-trust.json` or the user's `mcp.json` yourself.
+  never edit `mcp-trust.json` yourself.
 - Tool definitions are remembered at first approved use. If a server changes a tool's
   description or arguments, the next use asks the user with a diff, also for trusted servers.
 - Outside a qwenlake session (no prompt available) untrusted servers are refused. The user can
@@ -64,8 +64,11 @@ Fields: `command`, `args`, `env`, `cwd` (stdio); `type: "http"`, `url`, `headers
 HTTP); `timeout` (seconds per call); `inheritEnv` (names of variables a stdio server may also
 see from qwenlake's environment, e.g. `["HTTPS_PROXY", "NO_PROXY"]` behind a proxy). `${VAR}` takes a value from the environment (use it for
 tokens: `"headers": {"Authorization": "Bearer ${MY_TOKEN}"}`; never write a token into the file).
-Show the user the entry and let them add it: writing that file asks for confirmation, because a
-stdio server is a program that runs on their machine. A stdio server starts with a minimal
+**Ask the user before you add, change or remove an entry in `mcp.json`**: show them the entry
+and wait for their OK, then write it (or they add it themselves). Don't write it while the question
+is still open, and ask again for each later change (e.g. switching a server from stdio to http).
+Writing the file also asks for confirmation, because a stdio server is a program that runs on
+their machine. A stdio server starts with a minimal
 environment (no API keys of qwenlake) plus its `env`.
 
 ## Blender (mcp-for-blender, community; not by the Blender Foundation)
