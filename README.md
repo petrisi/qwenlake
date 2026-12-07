@@ -30,7 +30,12 @@ qwenlake --version                                      # 0.1.0 (commit, date); 
 ```
 
 `cargo install` on Windows copies only `qwenlake.exe`; it then uses the VC++ runtime and
-`DirectML.dll` installed in Windows (present on current Windows 11).
+`DirectML.dll` installed in Windows. Current Windows 11 has a recent one; **Windows 10 has an
+older (2021) one** in System32 than the bundled ONNX Runtime was built against. On Windows 10
+build the zip's folder instead: `cargo build --release --locked`, then
+`pwsh .github/scripts/package-windows.ps1 -Name local`, copy the resulting folder
+`dist\qwenlake-local-x86_64-windows` to a folder of its own (e.g. `%LOCALAPPDATA%\Programs\qwenlake`;
+not a shared `bin` with other programs, since it carries VC++ runtime DLLs) and put that on your PATH.
 
 Releases: push a tag `vX.Y.Z` → `.github/workflows/release.yml` builds, tests and publishes both
 tarballs and the Windows zip (`.github/scripts/package-windows.ps1`, also runnable locally after
@@ -74,6 +79,32 @@ sessions_dir, max_concurrency, compact_at, keep_recent_tokens). Model registry o
 overrides apply 22:00–08:00 UTC+8).
 
 Session logs (JSONL) go to `~/.local/share/qwenlake/sessions/` (`--no-save` to disable).
+
+## File locations
+
+Paths in this README are the Linux ones. On Windows:
+
+| What | Linux | Windows |
+|---|---|---|
+| Config: `config.toml`, `models.toml`, `registry.toml`, `mcp.json`, `mcp-trust.json`, user `skills/` | `~/.config/qwenlake` | `%APPDATA%\qwenlake` |
+| Data: `sessions/`, `skill-packs/`, `models/`, `artifacts/`, `knowledge/` | `~/.local/share/qwenlake` | `%LOCALAPPDATA%\qwenlake` |
+| Caches: `embeddings/`, `history-index/` | `~/.cache/qwenlake` | `%LOCALAPPDATA%\qwenlake` (same folder as data) |
+
+`qwenlake config`, `qwenlake skill paths` and `qwenlake history paths` print the actual locations.
+
+## Keeping up to date
+
+1. Close every running qwenlake (on Windows `qwenlake.exe` is locked while it runs), then replace
+   the binary: a newer release, or `git pull` and rebuild as in Install.
+2. `qwenlake skill sync`: update the skill packs.
+3. `qwenlake models update`: the published model registry. Occasionally `qwenlake models refresh`
+   to see new models in the QwenCloud catalog.
+4. `qwenlake models status`: if it reports a missing or changed local search model, run
+   `qwenlake models install`.
+5. `qwenlake doctor`: connectivity and the configured model.
+
+Config files are kept across updates; new options get defaults, so there is no migration step.
+`qwenlake config` only writes a sample when none exists.
 
 ## Keys
 
