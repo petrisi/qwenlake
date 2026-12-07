@@ -49,7 +49,7 @@ macOS is out of scope.
 | U6 | `accessibility-audit` | axe, Lighthouse, contrast checks, keyboard navigation | = | Medium-Low | 4 |
 | U7 | `media-processing` ✅ 2026-12-06 | ffmpeg: convert, trim, extract audio, GIFs, thumbnails; audio normalization | C | Medium (flags error-prone) | 0 |
 | U8 | `documents` | pandoc; PDFs (pdftotext, qpdf, merge/split); LibreOffice headless conversion | C | Medium | 2 |
-| U9 | `data-wrangling` | jq/yq, CSV with duckdb or miller, log parsing | = | Medium-High | 0 |
+| U9 | `data-wrangling` ✅ 2026-12-07 | jq/yq, CSV with duckdb or miller, log parsing | = | Medium-High | 0 |
 
 ## Systems management
 
