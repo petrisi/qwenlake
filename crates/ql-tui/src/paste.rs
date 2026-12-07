@@ -9,6 +9,7 @@
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
 /// The text a key press types inside a paste, or `None` if it is not a text key.
+#[cfg_attr(not(windows), allow(dead_code))] // used by read_burst (Windows only) and the tests
 fn paste_text(code: KeyCode, m: KeyModifiers) -> Option<char> {
     match code {
         KeyCode::Char(c) if crate::app::is_text_key(c, m) => Some(c),
@@ -21,6 +22,7 @@ fn paste_text(code: KeyCode, m: KeyModifiers) -> Option<char> {
 /// Folds events that arrived together into one paste when they are two or more text key presses
 /// (key releases ignored). A non-key event can only come last; it is kept after the paste.
 /// Anything else is returned unchanged.
+#[cfg_attr(not(windows), allow(dead_code))] // used by read_burst (Windows only) and the tests
 pub fn fold(events: Vec<Event>) -> Vec<Event> {
     let mut text = String::new();
     let mut presses = 0;
