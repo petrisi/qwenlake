@@ -507,26 +507,42 @@ pub fn check_file_write(path: &str) -> Verdict {
 /// its own: they could answer a prompt meant for a person (`qwenlake mcp`'s terminal fallback).
 fn escapes_process_tree(prog: &str, args: &[String]) -> bool {
     match prog {
-        "systemd-run" | "setsid" | "at" | "batch" => true,
+        "systemd-run" | "setsid" => true,
         "script" => !args.is_empty(),
         "schtasks" => args.iter().any(|a| a.eq_ignore_ascii_case("/create") || a.eq_ignore_ascii_case("-create")),
-        "register-scheduledtask" | "new-scheduledtask" => true,
         _ => false,
     }
 }
 
+/// Does this command line run `qwenlake mcp` (as words, or inside a quoted command string)?
+fn mentions_qwenlake_mcp(words: &[String]) -> bool {
+    words.windows(2).any(|p| base(&p[0]) == "qwenlake" && p[1] == "mcp") || words.iter().any(|x| x.to_ascii_lowercase().contains("qwenlake mcp") || x.to_ascii_lowercase().contains("qwenlake.exe mcp"))
+}
+
+/// Programs that only read the files they are given.
+const READERS: &[&str] = &[
+    "cat", "type", "get-content", "gc", "less", "more", "head", "tail", "bat", "select-string", "sls", "grep", "rg", "jq", "wc", "stat", "ls", "dir",
+    "get-item", "get-childitem", "gci", "test-path", "file", "diff", "compare-object", "get-filehash",
+];
+
 fn check_words(words: &[String], shell: ShellKind, ctx: &Ctx, depth: usize) -> Verdict {
-    if words.first().is_some_and(|f| base(f) == "unbuffer") {
-        return Verdict::new(Level::Confirm, "escape", "unbuffer", "gives the command a terminal of its own (unbuffer)".into());
-    }
-    if let Some(f) = words.iter().find(|x| is_mcp_control_file(x)) {
-        return Verdict::new(Level::Confirm, "mcp-file", f, format!("touches {f}, which trusts or adds MCP servers"));
+    let mcp = mentions_qwenlake_mcp(words);
+    if mcp && words.first().is_some_and(|f| base(f) == "unbuffer") {
+        return Verdict::new(Level::Confirm, "escape", "unbuffer", "gives `qwenlake mcp` a terminal of its own (unbuffer)".into());
     }
     let (w, from_stdin) = unwrap_command(words);
     let Some(first) = w.first() else { return Verdict::allow() };
-    if escapes_process_tree(&base(first), &w[1..]) {
-        let p = base(first);
-        return Verdict::new(Level::Confirm, "escape", &p, format!("{p} starts a command outside the agent's process tree"));
+    let prog = base(first);
+    if let Some(f) = words.iter().find(|x| is_mcp_control_file(x)) {
+        let redirect = words.iter().any(|x| x.starts_with('>') || x.starts_with("1>") || x.starts_with("2>"));
+        if redirect || !READERS.contains(&prog.as_str()) {
+            return Verdict::new(Level::Confirm, "mcp-file", f, format!("touches {f}, which trusts or adds MCP servers"));
+        }
+    }
+    // Commands whose argument list can't show what they will run (`at` reads it from stdin, a
+    // scheduled task's action is an object): ask always; the others when they run `qwenlake mcp`.
+    if matches!(prog.as_str(), "at" | "batch" | "register-scheduledtask" | "new-scheduledtask") || (mcp && escapes_process_tree(&prog, &w[1..])) {
+        return Verdict::new(Level::Confirm, "escape", &prog, format!("{prog} starts a command outside the agent's process tree"));
     }
     let joined = std::iter::once(base(first)).chain(w[1..].iter().cloned()).collect::<Vec<_>>().join(" ");
     if let Some(p) = ctx.confirm.iter().chain(DEFAULT_CONFIRM.iter().map(|s| *s).map(String::from).collect::<Vec<_>>().iter()).find(|p| glob_match(p, &joined)) {
@@ -963,7 +979,11 @@ mod tests {
             (r#"script -qc "qwenlake mcp call blender x" /dev/null"#, C),
             (r#"unbuffer qwenlake mcp call blender x"#, C),
             (r#"echo 'qwenlake mcp call x' | at now"#, C),
-            (r#"cat ~/.config/qwenlake/mcp-trust.json"#, C),
+            (r#"cat ~/.config/qwenlake/mcp-trust.json"#, A), // reading is fine
+            (r#"cat x.json > ~/.config/qwenlake/mcp-trust.json"#, C),
+            (r#"cp x.json ~/.config/qwenlake/mcp.json"#, C),
+            (r#"setsid -f sleep 10"#, A), // ordinary use (tui-testing, screen-capture)
+            (r#"script -q session.log"#, A),
             (r#"echo '{}' > ~/.config/qwenlake/mcp.json"#, C),
             (r#"cat project/mcp.json"#, A),
             (r#"script.sh --flag"#, A),
@@ -995,6 +1015,7 @@ mod tests {
         assert_eq!(ps(r#"Restart-Computer"#), C);
         assert_eq!(ps(r#"schtasks /create /tn x /tr "qwenlake mcp call blender x" /sc once /st 00:00"#), C);
         assert_eq!(ps(r#"schtasks /query"#), A);
+        assert_eq!(ps(r#"schtasks /create /tn backup /tr robocopy.exe /sc daily"#), A);
         assert_eq!(ps(r#"Register-ScheduledTask -TaskName x -Action $a"#), C);
         assert_eq!(ps(r#"Set-Content $env:APPDATA\qwenlake\mcp.json '{}'"#), C);
         assert_eq!(ps(r#"Get-Content .\mcp.json"#), A);

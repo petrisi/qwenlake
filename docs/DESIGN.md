@@ -96,8 +96,10 @@ Autodesk Fusion Data/Compute) is not done yet.
   prompt: an agent can give a command a terminal of its own and type the answer (`script`,
   `setsid -f`, detached processes re-parented to systemd or orphaned), so a person approves only in
   the qwenlake UI (`!qwenlake mcp …` at the prompt goes through it too).
-- **Trust** is keyed on the server's identity (hash of transport, command, args, cwd, env and
-  header names, URL): a changed command under the same name is untrusted again. The trust file's
+- **Trust** is keyed on the server's identity: a hash of transport, command, args, cwd, env and
+  headers, URL and `inheritEnv`, as written in mcp.json before `${VAR}` substitution. A changed
+  command or a changed literal value (PYTHONPATH, NODE_OPTIONS) is a new, untrusted server;
+  secrets kept as `${TOKEN}` references can rotate without re-approval. The trust file's
   location ignores $HOME/$XDG_* (Unix: user database), so an environment override can't point it
   at a forged file. `qwenlake mcp trust` asks too.
 - **Pinning**: tool definitions are stored at first approved use; a changed definition needs
@@ -106,9 +108,11 @@ Autodesk Fusion Data/Compute) is not done yet.
   folder, binaries are saved as files. stdio servers get a minimal environment (no qwenlake API
   keys) and run in a job object / process group that is killed on disconnect.
 - **Safeguard rules (defence in depth, not a guarantee)**: shell commands that touch
-  `mcp-trust.json` or the config's `mcp.json`, and the write/edit tools on them, ask first; so do
-  commands that leave the agent's process tree or fake a terminal (`systemd-run`, `setsid`,
-  `script`, `unbuffer`, `at`, `schtasks /create`, `Register-ScheduledTask`).
+  `mcp-trust.json` or the config's `mcp.json` (except plain reads), and the write/edit tools on
+  them (path resolved against the agent's folder), ask first; so do `systemd-run`, `setsid`,
+  `script`, `unbuffer` and `schtasks /create` when the command line runs `qwenlake mcp`, and
+  `at`/`batch`/`Register-ScheduledTask` always (their command isn't visible). The prompt shows
+  the server identity's short hash next to the requester's wording.
 - **Threat model, plainly**: an agent with a same-user shell can always do the same things by
   other means (Python writing the trust file, its own program speaking MCP to the server). This
   boundary stops ordinary, accidental and prompt-injected use of untrusted servers through

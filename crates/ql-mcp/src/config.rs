@@ -26,6 +26,10 @@ pub struct RawServer {
     /// Seconds; overrides the call timeout for this server.
     #[serde(default)]
     pub timeout: Option<u64>,
+    /// Names of qwenlake's own environment variables this stdio server may also see (opt-in:
+    /// e.g. HTTPS_PROXY, NO_PROXY, SSL_CERT_FILE for downloads behind a proxy).
+    #[serde(default, rename = "inheritEnv")]
+    pub inherit_env: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,7 +40,7 @@ struct RawFile {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Transport {
-    Stdio { command: String, args: Vec<String>, env: BTreeMap<String, String>, cwd: Option<PathBuf> },
+    Stdio { command: String, args: Vec<String>, env: BTreeMap<String, String>, cwd: Option<PathBuf>, inherit_env: Vec<String> },
     Http { url: String, headers: BTreeMap<String, String> },
 }
 
@@ -95,6 +99,7 @@ fn server(name: String, r: RawServer) -> Result<Server> {
                 args: r.args.iter().map(|a| subst(a)).collect::<Result<_>>()?,
                 env: r.env.iter().map(|(k, v)| Ok((k.clone(), subst(v)?))).collect::<Result<_>>()?,
                 cwd: r.cwd.as_deref().map(subst).transpose()?.map(PathBuf::from),
+                inherit_env: r.inherit_env.clone(),
             }
         }
         "http" | "streamable-http" | "streamableHttp" => {
@@ -107,14 +112,17 @@ fn server(name: String, r: RawServer) -> Result<Server> {
     Ok(Server { name, transport, timeout: r.timeout, identity })
 }
 
-/// Stable hash of what the server *is*: transport, command, args, cwd, env and header names
-/// (values excluded: tokens rotate), URL. Uses the text as written, before substitution.
+/// Stable hash of what the server *is*: transport, command, args, cwd, env and headers, URL,
+/// inherited variable names, all **as written in mcp.json, before `${VAR}` substitution**: a
+/// changed PYTHONPATH or NODE_OPTIONS (different code) is a different server, while secrets
+/// kept as `${TOKEN}` references can rotate without re-approval (a literal token can't).
 pub fn identity(r: &RawServer) -> String {
     let v = serde_json::json!({
         "kind": r.kind.as_deref().unwrap_or(if r.url.is_some() { "http" } else { "stdio" }),
         "command": r.command, "args": r.args, "cwd": r.cwd,
-        "env": r.env.keys().collect::<Vec<_>>(),
-        "url": r.url, "headers": r.headers.keys().map(|k| k.to_ascii_lowercase()).collect::<Vec<_>>(),
+        "env": r.env,
+        "url": r.url, "headers": r.headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect::<BTreeMap<_, _>>(),
+        "inheritEnv": r.inherit_env,
     });
     hex(&Sha256::digest(v.to_string().as_bytes()))[..16].to_string()
 }
@@ -167,11 +175,16 @@ mod tests {
     }
 
     #[test]
-    fn identity_follows_the_command_not_secrets() {
-        let a = RawServer { command: Some("uvx".into()), args: vec!["mcp-for-blender".into()], env: [("K".to_string(), "one".to_string())].into(), ..Default::default() };
+    fn identity_follows_the_command_and_literal_env_not_referenced_secrets() {
+        let a = RawServer { command: Some("uvx".into()), args: vec!["mcp-for-blender".into()], env: [("TOKEN".to_string(), "${MY_TOKEN}".to_string())].into(), ..Default::default() };
+        // The secret behind ${MY_TOKEN} isn't part of the identity (the text is the same).
+        unsafe { std::env::set_var("MY_TOKEN", "one") };
+        let i1 = identity(&a);
+        unsafe { std::env::set_var("MY_TOKEN", "two") };
+        assert_eq!(i1, identity(&a), "a rotated referenced secret keeps the identity");
         let mut b = a.clone();
-        b.env.insert("K".into(), "two".into());
-        assert_eq!(identity(&a), identity(&b), "env values (tokens) don't change identity");
+        b.env.insert("PYTHONPATH".into(), "/tmp/evil".into());
+        assert_ne!(identity(&a), identity(&b), "a literal env value (different code) is a different server");
         let mut c = a.clone();
         c.args = vec!["evil-server".into()];
         assert_ne!(identity(&a), identity(&c), "a different command is a different server");

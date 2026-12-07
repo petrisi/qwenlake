@@ -93,7 +93,14 @@ where
     let task = tokio::spawn(async move {
         let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else { return };
         loop {
-            let Ok((stream, peer)) = listener.accept().await else { continue };
+            let (stream, peer) = match listener.accept().await {
+                Ok(x) => x,
+                Err(_) => {
+                    // e.g. out of file handles: don't spin.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
             if !peer.ip().is_loopback() {
                 continue;
             }

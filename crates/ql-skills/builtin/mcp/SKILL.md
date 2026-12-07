@@ -61,7 +61,8 @@ Servers live in `qwenlake mcp paths` → `mcp.json`, in the format of Claude Des
 ```
 
 Fields: `command`, `args`, `env`, `cwd` (stdio); `type: "http"`, `url`, `headers` (Streamable
-HTTP); `timeout` (seconds per call). `${VAR}` takes a value from the environment (use it for
+HTTP); `timeout` (seconds per call); `inheritEnv` (names of variables a stdio server may also
+see from qwenlake's environment, e.g. `["HTTPS_PROXY", "NO_PROXY"]` behind a proxy). `${VAR}` takes a value from the environment (use it for
 tokens: `"headers": {"Authorization": "Bearer ${MY_TOKEN}"}`; never write a token into the file).
 Show the user the entry and let them add it: writing that file asks for confirmation, because a
 stdio server is a program that runs on their machine. A stdio server starts with a minimal
