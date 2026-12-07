@@ -352,7 +352,7 @@ as such. Pastes arrive as a burst of key presses, which `ql-tui/src/paste.rs` fo
 come as Ctrl+Alt and are typed as text. Voice tested by the user: F4 dictation and F6 work. Known limitation,
 low priority by the user's decision: an emoji chosen in the Win+. picker does not arrive (Enter in the picker
 does nothing in qwenlake; the same picker works in a plain PowerShell prompt). Quit no longer waits up to
-2 minutes for the history index when memory is off (it never opens then) (runtime shutdown timeout 1 s; PR #5). All 10
+2 minutes for the history index when memory is off (it never opens then; runtime shutdown timeout 1 s; PR #5). All 10
 starter-pack skills verified on Windows (qwenlake-skills PRs #1–#11).
 
 Essential skills: plan, OS handling and decisions in `docs/SKILLS-PLAN.md` (priorities set by the user).
