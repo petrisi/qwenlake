@@ -1371,8 +1371,11 @@ impl Agent {
                 let path = serde_json::from_str::<serde_json::Value>(&call.arguments).ok().and_then(|a| a["path"].as_str().map(String::from)).unwrap_or_default();
                 // Tools resolve relative paths against the core's folder: check the same path.
                 let full = if std::path::Path::new(&path).is_absolute() { PathBuf::from(&path) } else { self.cfg.cwd.join(&path) };
-                let v = safety::check_file_write(&full.display().to_string());
-                if self.cfg.safety.is_some() && v.level != safety::Level::Allow {
+                let v = match &self.cfg.safety {
+                    Some(sc) => safety::check_file_write(&full, sc.mode, &self.cfg.cwd),
+                    None => safety::Verdict::allow(),
+                };
+                if v.level != safety::Level::Allow {
                     match self.confirm(&format!("{} {path}", call.name), v).await {
                         Guard::Run => {}
                         Guard::Refused(msg) => {
