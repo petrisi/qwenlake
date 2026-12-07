@@ -73,7 +73,7 @@ macOS is out of scope.
 | S16 | `windows-registry` | reading/editing safely, export/backup, common keys | W | Medium | 1 |
 | S17 | `wsl` | install, distros, networking, files across boundaries, systemd in WSL | W | Medium | 2 |
 | S18 | `windows-update-and-drivers` | update state, pending reboots, driver inventory and rollback | W | Low | 1 |
-| S20 | `lxd` | LXD (general, not tied to one setup): instances (containers and VMs), images and remotes, profiles, config keys and devices, storage pools and volumes, networks (bridge, OVN, macvlan), projects, snapshots, backup/export, clustering, migration; snap channels and upgrades; differences to Incus | L | Medium-Low (config keys and device options: Low) | |
+| S20 | `lxd` ✅ 2026-12-07 | LXD (general, not tied to one setup): instances (containers and VMs), images and remotes, profiles, config keys and devices, storage pools and volumes, networks (bridge, OVN, macvlan), projects, snapshots, backup/export, clustering, migration; snap channels and upgrades; differences to Incus | L | Medium-Low (config keys and device options: Low) | |
 | S19 | `linux-desktop` ✅ 2026-12-07 | Wayland vs X11, GNOME/KDE settings via CLI, autostart, display/input issues | L | Low-Medium | 1 |
 
 ## Order and focus (2026-12-06)
