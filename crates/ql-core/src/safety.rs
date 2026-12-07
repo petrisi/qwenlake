@@ -612,6 +612,20 @@ const READERS: &[&str] = &[
 ];
 
 fn check_words(words: &[String], shell: ShellKind, ctx: &Ctx, depth: usize) -> Verdict {
+    // Bash compound commands: commands are split at `;`, so the parts of `if c; then X; fi` or
+    // `for v in …; do X; done` start with a keyword. Check what follows it as the command (else
+    // `then rm -rf /` would pass as an unknown program `then`). A `for`/`case` header runs nothing.
+    if shell == ShellKind::Bash
+        && let Some(f) = words.first()
+    {
+        match f.as_str() {
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "time" => {
+                return check_words(&words[1..], shell, ctx, depth);
+            }
+            "for" | "select" | "fi" | "done" | "esac" => return Verdict::allow(),
+            _ => {}
+        }
+    }
     let mcp = mentions_qwenlake_mcp(words);
     if mcp && words.first().is_some_and(|f| base(f) == "unbuffer") {
         return Verdict::new(Level::Confirm, "escape", "unbuffer", "gives `qwenlake mcp` a terminal of its own (unbuffer)".into());
@@ -1038,6 +1052,17 @@ mod tests {
             (r#"rm -rf ~"#, B),
             (r#"rm -rf ~/"#, B),
             (r#"rm -rf ~/*"#, B),
+            // --- inside compound commands (if/then, loops): checked like the bare command
+            (r#"if true; then rm -rf /; fi"#, B),
+            (r#"if [ -d /tmp/x ] && [ ! -L /tmp/x ]; then rm -rf /tmp/x && echo removed; fi"#, C),
+            (r#"if [ -d build ]; then rm -rf build; fi"#, A),
+            (r#"if [ -f a ]; then echo yes; else rm -rf ~; fi"#, B),
+            (r#"for d in /tmp/a /tmp/b; do rm -rf "$d"; done"#, C),
+            (r#"for f in *.log; do echo "$f"; done"#, A),
+            (r#"while true; do rm -rf /tmp/x; break; done"#, C),
+            (r#"until false; do rm -rf /; done"#, B),
+            (r#"! rm -rf /"#, B),
+            (r#"time rm -rf /tmp/x"#, C),
             (r#"rm -rf $HOME"#, B),
             (r#"rm -rf "$HOME/""#, B),
             (r#"rm -rf ${HOME}/*"#, B),
