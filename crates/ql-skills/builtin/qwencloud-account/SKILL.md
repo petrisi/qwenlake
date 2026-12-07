@@ -32,9 +32,9 @@ npm install -g @qwencloud/qwencloud-cli
 If npm reports a permission error, do not use sudo on your own: tell the user, and suggest a
 user-level npm prefix (`npm config set prefix ~/.npm-global` and add `~/.npm-global/bin` to PATH)
 or let them install it themselves. On Windows global packages already go to the user's
-`%APPDATA%
-pm` (on PATH after the Node.js install), so permission errors are rare there: if
-`qwencloud` isn't found after installing, a new terminal or that folder on PATH fixes it. Afterwards check with `qwencloud version`.
+`%APPDATA%\npm` (on PATH after the Node.js install), so permission errors are rare there: if
+`qwencloud` isn't found after installing, a new terminal or that folder on PATH fixes it.
+Afterwards check with `qwencloud version`.
 
 ## 3. Authentication
 
