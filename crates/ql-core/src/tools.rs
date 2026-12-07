@@ -170,24 +170,16 @@ pub async fn execute(
                     None => err(format!("{path}: not a readable image")),
                 };
             }
-            let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
-            let limit = args["limit"].as_u64().unwrap_or(2000) as usize;
-            match tokio::fs::read(&full).await {
-                Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes);
-                    let total = text.lines().count();
-                    let mut out: String = text
-                        .lines()
-                        .enumerate()
-                        .skip(offset - 1)
-                        .take(limit)
-                        .map(|(i, l)| format!("{:>6}\t{}\n", i + 1, l))
-                        .collect();
-                    if offset - 1 + limit < total {
-                        out.push_str(&format!("[… {} more lines; total {total}]\n", total - (offset - 1 + limit)));
-                    }
-                    ToolOutcome { output: truncate_middle(&out, MAX_OUTPUT_CHARS), is_error: false, diff: None, images: vec![] }
-                }
+            let offset = usize::try_from(args["offset"].as_u64().unwrap_or(1).max(1)).unwrap_or(usize::MAX);
+            let limit = match args["limit"].as_u64() {
+                Some(0) => return err("`limit` must be at least 1 (it is the number of lines to show; default 2000)".into()),
+                Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+                None => 2000,
+            };
+            let shown = path.to_string();
+            match tokio::task::spawn_blocking(move || crate::fileops::read_lines(std::path::Path::new(&full), &shown, offset, limit)).await {
+                Ok(Ok(out)) => ToolOutcome { output: truncate_middle(&out, MAX_OUTPUT_CHARS), is_error: false, diff: None, images: vec![] },
+                Ok(Err(e)) => err(e),
                 Err(e) => err(format!("{path}: {e}")),
             }
         }

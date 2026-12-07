@@ -23,7 +23,7 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    fn allow() -> Self {
+    pub fn allow() -> Self {
         Verdict { level: Level::Allow, reason: String::new(), key: String::new() }
     }
     fn new(level: Level, rule: &str, target: &str, reason: String) -> Self {
@@ -495,12 +495,33 @@ pub fn is_mcp_control_file(path: &str) -> bool {
     name.starts_with("mcp-trust.json") || (name == "mcp.json" && parent == "qwenlake")
 }
 
-/// The write/edit tools: confirm before changing the MCP control files.
-pub fn check_file_write(path: &str) -> Verdict {
-    if is_mcp_control_file(path) {
-        return Verdict::new(Level::Confirm, "mcp-file", path, format!("changes {path}, which trusts or adds MCP servers"));
+/// The write/edit tools: confirm before changing the MCP control files, and in strict mode
+/// before overwriting an existing file outside the project folder and qwenlake's own config
+/// folder (creating new files doesn't ask).
+pub fn check_file_write(path: &Path, mode: Mode, cwd: &Path) -> Verdict {
+    let shown = path.display().to_string();
+    if is_mcp_control_file(&shown) {
+        return Verdict::new(Level::Confirm, "mcp-file", &shown, format!("changes {shown}, which trusts or adds MCP servers"));
+    }
+    if mode == Mode::Strict && path.exists() {
+        let config = dirs::config_dir().map(|d| d.join("qwenlake"));
+        if !is_within(path, cwd) && !config.is_some_and(|c| is_within(path, &c)) {
+            return Verdict::new(Level::Confirm, "overwrite-outside", &shown, format!("overwrites {shown}, outside the project folder (strict mode)"));
+        }
     }
     Verdict::allow()
+}
+
+/// Is `path` inside `dir`? Symlinks resolved where the paths exist; case-insensitive on Windows.
+fn is_within(path: &Path, dir: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| normalize(p));
+    let (p, d) = (real(path), real(dir));
+    if cfg!(windows) {
+        let low = |p: &Path| PathBuf::from(p.display().to_string().to_lowercase());
+        low(&p).starts_with(low(&d))
+    } else {
+        p.starts_with(&d)
+    }
 }
 
 /// Programs that start a command outside the agent's process tree, or give it a terminal of
@@ -1023,11 +1044,42 @@ mod tests {
 
     #[test]
     fn mcp_control_files_for_the_write_tools() {
-        assert_eq!(check_file_write(r"C:\Users\u\AppData\Roaming\qwenlake\mcp-trust.json").level, Level::Confirm);
-        assert_eq!(check_file_write("/home/u/.config/qwenlake/mcp.json").level, Level::Confirm);
-        assert_eq!(check_file_write("/home/u/proj/mcp.json").level, Level::Allow);
-        assert_eq!(check_file_write("/home/u/proj/.vscode/mcp.json").level, Level::Allow);
-        assert_eq!(check_file_write("notes.md").level, Level::Allow);
+        let w = |p: &str| check_file_write(Path::new(p), Mode::Standard, Path::new("/home/u/proj")).level;
+        assert_eq!(w(r"C:\Users\u\AppData\Roaming\qwenlake\mcp-trust.json"), Level::Confirm);
+        assert_eq!(w("/home/u/.config/qwenlake/mcp.json"), Level::Confirm);
+        assert_eq!(w("/home/u/proj/mcp.json"), Level::Allow);
+        assert_eq!(w("/home/u/proj/.vscode/mcp.json"), Level::Allow);
+        assert_eq!(w("notes.md"), Level::Allow);
+    }
+
+    #[test]
+    fn strict_mode_asks_before_overwriting_outside_the_project() {
+        let root = std::env::temp_dir().join(format!("ql-strict-{}", crate::log::new_id()));
+        let (proj, other) = (root.join("proj"), root.join("other"));
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let (inside, outside) = (proj.join("a.txt"), other.join("b.txt"));
+        std::fs::write(&inside, "x").unwrap();
+        std::fs::write(&outside, "x").unwrap();
+        let w = |p: &Path, m: Mode| check_file_write(p, m, &proj).level;
+        assert_eq!(w(&outside, Mode::Strict), Level::Confirm);
+        assert_eq!(w(&outside, Mode::Standard), Level::Allow);
+        assert_eq!(w(&inside, Mode::Strict), Level::Allow);
+        // `..` doesn't hide an outside file
+        assert_eq!(w(&proj.join("..").join("other").join("b.txt"), Mode::Strict), Level::Confirm);
+        // creating a new file outside doesn't ask
+        assert_eq!(w(&other.join("new.txt"), Mode::Strict), Level::Allow);
+        // qwenlake's own config folder is exempt
+        if let Some(cfg) = dirs::config_dir().map(|d| d.join("qwenlake")) {
+            assert!(is_within(&cfg.join("config.toml"), &cfg));
+        }
+        // a symlink inside the project pointing outside counts as outside
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, proj.join("link.txt")).unwrap();
+            assert_eq!(w(&proj.join("link.txt"), Mode::Strict), Level::Confirm);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
