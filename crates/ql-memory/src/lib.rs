@@ -3,6 +3,7 @@
 //! Files are the source of truth (sessions: local JSONL; digests + learnings: the knowledge
 //! folder, usually a git repo). The search index is a local cache rebuilt incrementally.
 
+pub mod dedup;
 pub mod files;
 pub mod project;
 pub mod proposals;
@@ -526,13 +527,6 @@ impl Memory {
         (sessions, learnings)
     }
 
-    /// Learnings similar to `fact` that share a subject (dedup check before adding).
-    pub fn similar_learnings(&self, fact: &str, subjects: &[String], min_score: f32) -> Vec<LearningHit> {
-        let q = format!("{} {}", subjects.join(" "), fact);
-        let (_, l) = self.search(&q, &SearchOpts { limit: 5, ..Default::default() });
-        let subj: Vec<String> = subjects.iter().map(|s| s.to_lowercase()).collect();
-        l.into_iter().filter(|h| h.score >= min_score && h.subjects.iter().any(|s| subj.contains(&s.to_lowercase()))).collect()
-    }
 }
 
 /// Sessions whose log grew since their digest (or that have none), oldest activity excluded
@@ -671,8 +665,6 @@ mod tests {
         // needs-digest: s1 covered, s2 not
         let need = sessions_needing_digest(&paths, None, std::time::Duration::ZERO, 2);
         assert_eq!(need.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["s2"]);
-        let sim = m.similar_learnings("exports are in /etc/exports.d", &["nfs".into()], 1.0);
-        assert_eq!(sim.len(), 1);
         drop(m);
         let _ = std::fs::remove_dir_all(&root);
     }

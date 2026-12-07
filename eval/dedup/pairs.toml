@@ -1,0 +1,83 @@
+# Learning-dedup eval: pairs of facts, dup = true when the second only restates the first.
+# Distinct pairs deliberately share subjects and boilerplate (versions, dates, host names),
+# which made the old keyword check report them as similar. Run: qwenlake eval dedup
+
+# --- restatements (should be flagged)
+[[pair]]
+a = "The shell tool's output is capped at 30000 characters, keeping the head and the tail."
+b = "Shell output in qwenlake is truncated at 30000 characters (head and tail kept)."
+dup = true
+[[pair]]
+a = "qwenlake 0.1.0: QWENLAKE_SESSION_ID is process-global, so after a subagent runs the parent shell sees the subagent's session id (verified 2026-12-06 on devbox)."
+b = "Bug in qwenlake 0.1.0, seen 2026-12-06 on devbox: subagents overwrite QWENLAKE_SESSION_ID for the whole process; the parent then reports the last subagent's id."
+dup = true
+[[pair]]
+a = "Snap Chromium headless --screenshot exits 0 even when it cannot write the file (e.g. into a hidden directory)."
+b = "Headless Chromium from snap returns exit code 0 although the screenshot write failed, for example in a dot-folder."
+dup = true
+[[pair]]
+a = "nas01: the nightly backup job runs at 02:30 and keeps 14 snapshots."
+b = "Backups on nas01 run every night at 02:30; 14 snapshots are retained."
+dup = true
+[[pair]]
+a = "Godot 4.7.2 is installed at ~/.local/bin/godot and is on PATH."
+b = "~/.local/bin/godot is Godot 4.7.2 (on PATH)."
+dup = true
+[[pair]]
+a = "SERPER_API_KEY is not set here, so web search fails; use curl for known URLs."
+b = "Web search does not work on this machine because SERPER_API_KEY is missing; fetch known pages with curl instead."
+dup = true
+[[pair]]
+a = "The router's DHCP range is 192.168.1.100-199; static leases live in /etc/dnsmasq.d/static.conf."
+b = "DHCP on the router hands out 192.168.1.100-199, and static leases are configured in /etc/dnsmasq.d/static.conf."
+dup = true
+[[pair]]
+a = "On Ubuntu 26.04 the apt yq package is the Python wrapper (kislyuk), not mikefarah's Go yq."
+b = "Ubuntu 26.04's yq from apt is kislyuk's Python yq rather than the Go one by mikefarah."
+dup = true
+
+# --- distinct facts with shared subject and boilerplate (should not be flagged)
+[[pair]]
+a = "qwenlake 0.1.0 (b78618c), verified 2026-12-06 on devbox: QWENLAKE_SESSION_ID and QWENLAKE_ARTIFACTS are process-global; after a subagent runs, parent shell calls inherit the subagent's session id."
+b = "qwenlake 0.1.0 exposes QWENLAKE_API_KEY in the environment of every shell tool call (seen via env on devbox 2026-12-06); any executed code can read it."
+dup = false
+[[pair]]
+a = "qwenlake 0.1.0 (b78618c), verified 2026-12-06 on devbox: QWENLAKE_SESSION_ID and QWENLAKE_ARTIFACTS are process-global; after a subagent runs, parent shell calls inherit the subagent's session id."
+b = "qwenlake shell tool semantics (0.1.0, tested 2026-12-06): each call is a fresh bash; cwd resets and exports do not persist; timeouts kill the process and return partial output."
+dup = false
+[[pair]]
+a = "qwenlake 0.1.0 exposes QWENLAKE_API_KEY in the environment of every shell tool call (seen via env on devbox 2026-12-06); any executed code can read it."
+b = "qwenlake shell tool semantics (0.1.0, tested 2026-12-06): each call is a fresh bash; cwd resets and exports do not persist; timeouts kill the process and return partial output."
+dup = false
+[[pair]]
+a = "Subagents cannot spawn further subagents; the agent tool is absent inside them."
+b = "Background jobs report completion with the exit code and the last lines of the log."
+dup = false
+[[pair]]
+a = "devbox: the NVMe unsafe-shutdown count comes from the battery running flat, not from crashes (verified 2026-12-06)."
+b = "devbox: Wi-Fi 'homenet' was marked metered, which made unattended-upgrades skip updates (verified 2026-12-06)."
+dup = false
+[[pair]]
+a = "devbox: ufw ALLOW-ANY rules on the wired interface were removed on 2026-12-06 at the user's request."
+b = "devbox: the NVMe unsafe-shutdown count comes from the battery running flat, not from crashes (verified 2026-12-06)."
+dup = false
+[[pair]]
+a = "nas01: the nightly backup job runs at 02:30 and keeps 14 snapshots."
+b = "nas01: SMART reports 3 reallocated sectors on disk 2; replace it at the next maintenance window."
+dup = false
+[[pair]]
+a = "The router's DHCP range is 192.168.1.100-199; static leases live in /etc/dnsmasq.d/static.conf."
+b = "The router forwards port 443 to 192.168.1.20 (the reverse proxy); the rule is named web-in."
+dup = false
+[[pair]]
+a = "Snap Chromium headless --screenshot exits 0 even when it cannot write the file (e.g. into a hidden directory)."
+b = "Snap Chromium cannot read files from hidden directories in the home folder; copy them elsewhere first."
+dup = false
+[[pair]]
+a = "On Ubuntu 26.04 the apt yq package is the Python wrapper (kislyuk), not mikefarah's Go yq."
+b = "On Ubuntu 26.04 the apt adb (34.x) is older than the SDK's platform-tools (37.x)."
+dup = false
+[[pair]]
+a = "Godot 4.7.2 is installed at ~/.local/bin/godot and is on PATH."
+b = "Godot 4.8 was still a release candidate in December 2026; use 4.7.2 for builds."
+dup = false

@@ -174,6 +174,12 @@ skill must also beat the closest of ~23 generic task sentences by 0.02 cosine:
 | held-out set, old | 9 / 10 | 0 (1 wrong skill) | 4 / 12 | 22 |
 | held-out set, new | 7 / 10 | 2 (1 wrong skill) | 0 / 12 | 9 |
 
+The duplicate check of `learn add` is tuned with `qwenlake eval dedup` (`eval/dedup/pairs.toml`:
+restatements and distinct facts sharing subject and boilerplate). It compares the facts' meaning
+(embedding cosine ≥ 0.89) after removing dates, versions and hashes, or word overlap (≥ 0.30)
+without the model; subjects aren't compared. On 75 same-subject pairs from a real store: 1 false
+alarm; the old keyword check flagged distinct facts that shared only boilerplate.
+
 History hints are tuned with `qwenlake eval history` (synthetic corpus in `eval/history`: 40 digests,
 12 learnings, 50 positive and 16 negative opening messages, including near-duplicate topics):
 
