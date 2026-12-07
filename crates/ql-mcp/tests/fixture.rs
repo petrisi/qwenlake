@@ -112,3 +112,23 @@ async fn unreachable_server_has_a_helpful_error() {
     let e = connect(&s, t).await.err().expect("must fail").to_string();
     assert!(e.contains("fusion") && (e.contains("not reachable") || e.contains("did not answer")) && e.contains("is Fusion running"), "{e}");
 }
+
+#[tokio::test]
+async fn server_log_goes_to_a_file_and_its_tail_into_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("QWENLAKE_ARTIFACTS", dir.path()) };
+    // a working server: its stderr lands in <artifacts>/mcp-<name>.log
+    let c = connect(&stdio(&[]), Timeouts::default()).await.unwrap();
+    c.tools().await.unwrap();
+    c.close().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let log = std::fs::read_to_string(dir.path().join("mcp-fixture.log")).unwrap();
+    assert!(log.contains("INFO starting stdio server"), "{log}");
+    // a server that dies at start: the error carries the last lines of its log
+    let mut s = stdio(&[]);
+    if let Transport::Stdio { args, .. } = &mut s.transport {
+        *args = vec!["crash".into()];
+    }
+    let e = connect(&s, Timeouts { connect: Duration::from_secs(10), ..Default::default() }).await.err().expect("must fail").to_string();
+    assert!(e.contains("not reachable") && e.contains("port 9876 refused") && e.contains("mcp-fixture.log"), "{e}");
+}

@@ -72,6 +72,10 @@ impl ServerHandler for Fixture {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
+        Some("crash") => {
+            eprintln!("fixture: config error, port 9876 refused (crashing on purpose)");
+            std::process::exit(3);
+        }
         Some("http") => {
             use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager};
             let service = StreamableHttpService::new(|| Ok(Fixture), Arc::new(LocalSessionManager::default()), StreamableHttpServerConfig::default());
@@ -82,6 +86,7 @@ async fn main() -> anyhow::Result<()> {
             axum::serve(listener, axum::Router::new().nest_service("/mcp", service)).await?;
         }
         _ => {
+            eprintln!("fixture: INFO starting stdio server");
             let running = Fixture.serve(rmcp::transport::stdio()).await?;
             running.waiting().await?;
         }

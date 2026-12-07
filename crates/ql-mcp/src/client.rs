@@ -25,6 +25,8 @@ pub struct Connection {
     service: Option<RunningService<RoleClient, ()>>,
     pub server: Server,
     t: Timeouts,
+    /// stdio: where the server's stderr (its log) goes; its tail is shown when something fails.
+    log: Option<std::path::PathBuf>,
     /// Unix: the stdio server's process group, signalled on drop even when its leader has
     /// already exited (a server that exits on EOF leaves its children in the group).
     #[cfg(unix)]
@@ -82,8 +84,31 @@ fn hint(server: &Server) -> String {
     }
 }
 
+/// The server's log file: `<artifacts>/mcp-<server>.log`, replaced at every connect.
+fn log_path(server: &Server) -> std::path::PathBuf {
+    let dir = std::env::var_os("QWENLAKE_ARTIFACTS").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let safe: String = server.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    dir.join(format!("mcp-{safe}.log"))
+}
+
+/// The last lines of the server's log, for an error message ("" when there is nothing).
+pub fn log_tail(log: Option<&std::path::Path>, lines: usize) -> String {
+    let Some(p) = log else { return String::new() };
+    let Ok(text) = std::fs::read_to_string(p) else { return String::new() };
+    let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if all.is_empty() {
+        return String::new();
+    }
+    let tail = &all[all.len().saturating_sub(lines)..];
+    format!("
+last lines of the server's log ({}):
+{}", p.display(), tail.join("
+"))
+}
+
 pub async fn connect(server: &Server, t: Timeouts) -> Result<Connection> {
     let name = &server.name;
+    let log = matches!(server.transport, Transport::Stdio { .. }).then(|| log_path(server));
     let fut = async {
         match &server.transport {
             Transport::Stdio { command, args, env, cwd, inherit_env } => {
@@ -101,8 +126,19 @@ pub async fn connect(server: &Server, t: Timeouts) -> Result<Connection> {
                 #[cfg(unix)]
                 wrap.wrap(process_wrap::tokio::ProcessGroup::leader());
                 wrap.wrap(process_wrap::tokio::KillOnDrop);
-                // Server stderr (logs) goes to ours, so failures are visible but not mixed into results.
-                let (transport, _stderr) = rmcp::transport::TokioChildProcess::builder(wrap).stderr(std::process::Stdio::inherit()).spawn()?;
+                // Server stderr (its log) goes to a file, not into the agent's output; the tail is
+                // shown when connecting or a call fails.
+                let (transport, stderr) = rmcp::transport::TokioChildProcess::builder(wrap).stderr(std::process::Stdio::piped()).spawn()?;
+                if let (Some(mut err), Some(path)) = (stderr, log.clone()) {
+                    tokio::spawn(async move {
+                        if let Some(d) = path.parent() {
+                            let _ = tokio::fs::create_dir_all(d).await;
+                        }
+                        if let Ok(mut f) = tokio::fs::File::create(&path).await {
+                            let _ = tokio::io::copy(&mut err, &mut f).await;
+                        }
+                    });
+                }
                 // The leader's pid is the group id (ProcessGroup::leader()).
                 let pgid = transport.id().map(|p| p as i32);
                 let r = ().serve(transport).await;
@@ -129,11 +165,14 @@ pub async fn connect(server: &Server, t: Timeouts) -> Result<Connection> {
     };
     match tokio::time::timeout(t.connect, fut).await {
         #[cfg(unix)]
-        Ok(Ok((service, pgid))) => Ok(Connection { service: Some(service), server: server.clone(), t, pgid }),
+        Ok(Ok((service, pgid))) => Ok(Connection { service: Some(service), server: server.clone(), t, log, pgid }),
         #[cfg(not(unix))]
-        Ok(Ok((service, _pgid))) => Ok(Connection { service: Some(service), server: server.clone(), t }),
-        Ok(Err(e)) => bail!("MCP server '{name}' not reachable ({}): {e}{}", server.describe(), hint(server)),
-        Err(_) => bail!("MCP server '{name}' did not answer within {} s while connecting ({}){}", t.connect.as_secs(), server.describe(), hint(server)),
+        Ok(Ok((service, _pgid))) => Ok(Connection { service: Some(service), server: server.clone(), t, log }),
+        Ok(Err(e)) => {
+            tokio::time::sleep(Duration::from_millis(200)).await; // let the log copy catch up
+            bail!("MCP server '{name}' not reachable ({}): {e}{}{}", server.describe(), hint(server), log_tail(log.as_deref(), 15))
+        }
+        Err(_) => bail!("MCP server '{name}' did not answer within {} s while connecting ({}){}{}", t.connect.as_secs(), server.describe(), hint(server), log_tail(log.as_deref(), 15)),
     }
 }
 
@@ -161,8 +200,8 @@ impl Connection {
     async fn timed<T>(&self, what: &str, d: Duration, f: impl std::future::Future<Output = Result<T, rmcp::ServiceError>>) -> Result<T> {
         match tokio::time::timeout(d, f).await {
             Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => bail!("MCP server '{}' failed during {what}: {e}", self.server.name),
-            Err(_) => bail!("MCP server '{}' did not answer within {} s during {what}", self.server.name, d.as_secs()),
+            Ok(Err(e)) => bail!("MCP server '{}' failed during {what}: {e}{}", self.server.name, log_tail(self.log.as_deref(), 15)),
+            Err(_) => bail!("MCP server '{}' did not answer within {} s during {what}{}", self.server.name, d.as_secs(), log_tail(self.log.as_deref(), 15)),
         }
     }
 
