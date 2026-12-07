@@ -154,6 +154,12 @@ pub async fn connect_with_log_dir(server: &Server, t: Timeouts, log_dir: &std::p
                 }
                 #[cfg(unix)]
                 wrap.wrap(process_wrap::tokio::ProcessGroup::leader());
+                // If qwenlake dies without cleaning up (killed, crashed), the kernel sends the
+                // server SIGTERM (it is started from a runtime worker thread, which lives as long as
+                // qwenlake's runtime). Its own children see their stdin close, as on other Unixes;
+                // on Windows the job object (kill on close) ends them all.
+                #[cfg(target_os = "linux")]
+                wrap.wrap(process_wrap::tokio::PropagateThreadDeath::default());
                 wrap.wrap(process_wrap::tokio::KillOnDrop);
                 // Server stderr (its log) goes to a file, not into the agent's output; the tail is
                 // shown when connecting or a call fails.
@@ -228,6 +234,16 @@ impl Connection {
             Ok(Err(e)) => bail!("MCP server '{}' failed during {what}: {e}{}", self.server.name, log_tail(self.log.as_deref(), 15)),
             Err(_) => bail!("MCP server '{}' did not answer within {} s during {what}{}", self.server.name, d.as_secs(), log_tail(self.log.as_deref(), 15)),
         }
+    }
+
+    /// The server process still answers (its transport is open).
+    pub fn is_alive(&self) -> bool {
+        self.service.as_ref().is_some_and(|s| !s.is_closed() && !s.is_transport_closed())
+    }
+
+    /// The stdio server's log file.
+    pub fn log(&self) -> Option<&std::path::Path> {
+        self.log.as_deref()
     }
 
     pub fn server_info(&self) -> serde_json::Value {

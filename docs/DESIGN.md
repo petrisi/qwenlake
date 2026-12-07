@@ -90,7 +90,7 @@ Autodesk Fusion Data/Compute) is not done yet.
 - **Approval** (owner's decision: every call until the server is trusted). Enforced in
   `qwenlake mcp` itself, not by matching command text: each agent core with a UI starts a local
   approval endpoint (127.0.0.1, random port, 32-byte token compared in constant time, one request
-  per connection, 64 KiB limit) and passes `QWENLAKE_APPROVAL`/`QWENLAKE_APPROVAL_TOKEN` to its
+  per connection, 1 MiB limit) and passes `QWENLAKE_APPROVAL`/`QWENLAKE_APPROVAL_TOKEN` to its
   commands; the CLI asks through it and the TUI shows the normal y/a/n prompt ("a" = this server
   for the session). Without an endpoint, untrusted servers are refused. There is no terminal
   prompt: an agent can give a command a terminal of its own and type the answer (`script`,
@@ -117,6 +117,24 @@ Autodesk Fusion Data/Compute) is not done yet.
   other means (Python writing the trust file, its own program speaking MCP to the server). This
   boundary stops ordinary, accidental and prompt-injected use of untrusted servers through
   `qwenlake mcp`; it does not stop a determined agent.
+- **Session-held servers** [implemented 2026-12-07, owner's decision: stdio only, subagents
+  share]. An entry with `"lifetime": "session"` is held by the session instead of started per
+  command, for stateful servers (CAD, REPLs) whose state would die with each process. One pool
+  per session (`ql_mcp::session::Pool`, created by the main agent core, passed to subagents,
+  shut down when the main core ends). `qwenlake mcp` sends such operations over the approval
+  channel as an `op` request; the session runs the gate, pinning and the operation itself and
+  sends back the result (at most 16 MiB). The gate must run session-side: the token is in every
+  shell child's environment, so a forwarded "already approved" call would let any child skip
+  it; the approval prompt's summary is built from the operation, not from requester text. The
+  session reads only the default mcp.json (a CLI `--config` can't reach session servers).
+  Operations on one server are serialised. A changed entry restarts the server (with a note); a
+  server that died is reported as lost state, never restarted silently mid-task;
+  `qwenlake mcp stop` resets one. Outside a session these entries are refused. Cleanup when
+  qwenlake is killed: Windows, the job object (kill on close) ends the server and its
+  children; Linux, the kernel's parent-death signal ends the server (process-wrap
+  `PropagateThreadDeath`); other Unixes rely on the server exiting when its stdin closes.
+  Processes a Unix server starts itself are cleaned up on a normal session end (process group)
+  but not after a hard kill.
 
 ## 5. Core loop and context [proposed — agenda item 1]
 

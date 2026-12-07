@@ -1779,6 +1779,7 @@ mod tests {
             max_steps: None,
             role_prompt: None,
             shared_embedder: None,
+            mcp_pool: None,
             safety: None,
             approvals: None,
             metadata: Default::default(),

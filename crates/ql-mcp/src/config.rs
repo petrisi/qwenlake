@@ -30,6 +30,10 @@ pub struct RawServer {
     /// e.g. HTTPS_PROXY, NO_PROXY, SSL_CERT_FILE for downloads behind a proxy).
     #[serde(default, rename = "inheritEnv")]
     pub inherit_env: Vec<String>,
+    /// `"session"`: the running qwenlake session starts the server once and keeps it for the
+    /// whole session (state survives between calls); default `"call"`: one process per call.
+    #[serde(default)]
+    pub lifetime: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,6 +55,8 @@ pub struct Server {
     pub timeout: Option<u64>,
     /// Identity before `${VAR}` substitution (secrets don't change trust, the command does).
     pub identity: String,
+    /// Held by the qwenlake session (`"lifetime": "session"`), not started per call.
+    pub session: bool,
 }
 
 impl Server {
@@ -109,7 +115,13 @@ fn server(name: String, r: RawServer) -> Result<Server> {
         "sse" => bail!("server '{name}': the old HTTP+SSE transport is not supported; use the server's Streamable HTTP URL"),
         other => bail!("server '{name}': unknown type '{other}'"),
     };
-    Ok(Server { name, transport, timeout: r.timeout, identity })
+    let session = match r.lifetime.as_deref() {
+        None | Some("call") => false,
+        Some("session") if matches!(transport, Transport::Stdio { .. }) => true,
+        Some("session") => bail!("server '{name}': \"lifetime\": \"session\" is for stdio servers only"),
+        Some(other) => bail!("server '{name}': unknown lifetime '{other}' (use \"session\" or \"call\")"),
+    };
+    Ok(Server { name, transport, timeout: r.timeout, identity, session })
 }
 
 /// Stable hash of what the server *is*: transport, command, args, cwd, env and headers, URL,
@@ -198,5 +210,22 @@ mod tests {
         std::fs::write(&p, r#"{"mcpServers": {"x": {"type": "sse", "url": "http://h/sse"}}}"#).unwrap();
         assert!(load(&p).unwrap_err().to_string().contains("not supported"));
         assert!(load(&dir.path().join("none.json")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_lifetime_is_for_stdio_only() {
+        let s = parse(r#"{"mcpServers": {"cad": {"command": "build123d-mcp", "lifetime": "session"}, "plain": {"command": "x"}}}"#);
+        assert!(s.iter().find(|x| x.name == "cad").unwrap().session);
+        assert!(!s.iter().find(|x| x.name == "plain").unwrap().session);
+        // The lifetime is how qwenlake runs it, not what it is: trust and pins stay valid.
+        let a = RawServer { command: Some("x".into()), ..Default::default() };
+        let b = RawServer { lifetime: Some("session".into()), ..a.clone() };
+        assert_eq!(identity(&a), identity(&b));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("mcp.json");
+        std::fs::write(&p, r#"{"mcpServers": {"x": {"type": "http", "url": "http://h/mcp", "lifetime": "session"}}}"#).unwrap();
+        assert!(load(&p).unwrap_err().to_string().contains("stdio servers only"));
+        std::fs::write(&p, r#"{"mcpServers": {"x": {"command": "x", "lifetime": "forever"}}}"#).unwrap();
+        assert!(load(&p).unwrap_err().to_string().contains("unknown lifetime"));
     }
 }
