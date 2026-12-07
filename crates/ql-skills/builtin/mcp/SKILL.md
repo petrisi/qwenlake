@@ -91,6 +91,9 @@ only; ask the user before adding it, like any change to `mcp.json`):
 - `qwenlake mcp stop <server>` drops the state; the next call starts it fresh. If the server
   exits or crashes, the call says its state is lost: rebuild it, don't assume it is there.
 - `qwenlake mcp servers` shows `[session (running)]` for one that runs now.
+- The first call can be slow (the server starts; heavy ones such as CAD kernels can take minutes
+  on first use on Windows). Give it a longer shell timeout. A call whose command timed out may
+  still finish in the session: read the state back before repeating a change.
 - Don't use a background job plus an HTTP port for this instead: the job dies with the session
   while mcp.json keeps pointing at its port, and that port has no authentication.
 

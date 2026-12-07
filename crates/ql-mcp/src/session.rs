@@ -14,6 +14,9 @@ use std::sync::Arc;
 
 type Notify = Arc<dyn Fn(String) + Send + Sync>;
 
+/// How long a session-held server may take to start and answer `initialize`.
+pub const SESSION_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 struct Held {
     identity: String,
     conn: Connection,
@@ -127,6 +130,9 @@ impl Pool {
             if let Some(d) = op.call_timeout(&s) {
                 t.call = d;
             }
+            // Started once per session, so allow a slow first start: heavy Python servers took
+            // 42 s on a cold Windows start (antivirus scanning a new environment).
+            t.connect = SESSION_CONNECT_TIMEOUT;
             let conn = client::connect_with_log_dir(&s, t, &self.log_dir).await?;
             self.note(&mut notes, format!("started MCP server '{}' for this session ({}); it keeps its state until the session ends or `qwenlake mcp stop {}`", s.name, s.describe(), s.name));
             *guard = Some(Held { identity: s.identity.clone(), conn });

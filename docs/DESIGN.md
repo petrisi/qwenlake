@@ -134,7 +134,12 @@ Autodesk Fusion Data/Compute) is not done yet.
   children; Linux, the kernel's parent-death signal ends the server (process-wrap
   `PropagateThreadDeath`); other Unixes rely on the server exiting when its stdin closes.
   Processes a Unix server starts itself are cleaned up on a normal session end (process group)
-  but not after a hard kill.
+  but not after a hard kill (build123d-mcp's multiprocessing helpers exited on their own 35-60 s
+  later). Session-held servers get a 120 s connect timeout (started once; a cold Windows start
+  of build123d-mcp took 42 s). An operation keeps running in the session if the requesting
+  `qwenlake mcp` is killed (e.g. by the shell timeout), so its effect can land after the command
+  reported a timeout. Sandbox test 2026-12-07 with build123d-mcp 0.3.91 (Ubuntu 26.04 and
+  Windows 11): state kept across calls, stop/restart, cleanup on quit and on a hard kill.
 
 ## 5. Core loop and context [proposed — agenda item 1]
 
