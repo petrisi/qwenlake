@@ -116,19 +116,28 @@ async fn unreachable_server_has_a_helpful_error() {
 #[tokio::test]
 async fn server_log_goes_to_a_file_and_its_tail_into_errors() {
     let dir = tempfile::tempdir().unwrap();
-    unsafe { std::env::set_var("QWENLAKE_ARTIFACTS", dir.path()) };
-    // a working server: its stderr lands in <artifacts>/mcp-<name>.log
-    let c = connect(&stdio(&[]), Timeouts::default()).await.unwrap();
+    // a working server: its stderr lands in <dir>/mcp-<name>-<pid>.log
+    let c = ql_mcp::client::connect_with_log_dir(&stdio(&[]), Timeouts::default(), dir.path()).await.unwrap();
     c.tools().await.unwrap();
     c.close().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let log = std::fs::read_to_string(dir.path().join("mcp-fixture.log")).unwrap();
+    let log = std::fs::read_to_string(dir.path().join(format!("mcp-fixture-{}.log", std::process::id()))).unwrap();
     assert!(log.contains("INFO starting stdio server"), "{log}");
-    // a server that dies at start: the error carries the last lines of its log
+    // a second connection in the same process gets its own file, never truncating the first
     let mut s = stdio(&[]);
     if let Transport::Stdio { args, .. } = &mut s.transport {
         *args = vec!["crash".into()];
     }
-    let e = connect(&s, Timeouts { connect: Duration::from_secs(10), ..Default::default() }).await.err().expect("must fail").to_string();
-    assert!(e.contains("not reachable") && e.contains("port 9876 refused") && e.contains("mcp-fixture.log"), "{e}");
+    let e = ql_mcp::client::connect_with_log_dir(&s, Timeouts { connect: Duration::from_secs(10), ..Default::default() }, dir.path()).await.err().expect("must fail").to_string();
+    assert!(e.contains("not reachable") && e.contains("port 9876 refused") && e.contains(&format!("mcp-fixture-{}-1.log", std::process::id())), "{e}");
+    assert!(std::fs::read_to_string(dir.path().join(format!("mcp-fixture-{}.log", std::process::id()))).unwrap().contains("INFO starting"));
+}
+
+#[test]
+fn log_files_are_new_files_in_a_private_folder() {
+    // outside a session: per-user folder, not the shared temp folder
+    unsafe { std::env::remove_var("QWENLAKE_ARTIFACTS") };
+    let d = ql_mcp::client::default_log_dir();
+    assert_ne!(d, std::env::temp_dir());
+    assert!(d.ends_with(std::path::Path::new("qwenlake").join("artifacts").join("mcp")), "{}", d.display());
 }

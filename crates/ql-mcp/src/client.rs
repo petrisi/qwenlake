@@ -84,11 +84,34 @@ fn hint(server: &Server) -> String {
     }
 }
 
-/// The server's log file: `<artifacts>/mcp-<server>.log`, replaced at every connect.
-fn log_path(server: &Server) -> std::path::PathBuf {
-    let dir = std::env::var_os("QWENLAKE_ARTIFACTS").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+/// Where server logs go: the session's artifacts folder, or (outside a session) a per-user
+/// folder, never the shared temp folder.
+pub fn default_log_dir() -> std::path::PathBuf {
+    match std::env::var_os("QWENLAKE_ARTIFACTS") {
+        Some(d) => std::path::PathBuf::from(d),
+        None => dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("qwenlake").join("artifacts").join("mcp"),
+    }
+}
+
+/// A new log file `mcp-<server>-<pid>.log` in `dir` (0700 on Unix), opened with create_new so an
+/// existing file or link is never followed or truncated; another name if that one exists.
+fn open_log(dir: &std::path::Path, server: &Server) -> Option<(std::path::PathBuf, std::fs::File)> {
+    std::fs::create_dir_all(dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
     let safe: String = server.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    dir.join(format!("mcp-{safe}.log"))
+    let pid = std::process::id();
+    for n in 0..20 {
+        let name = if n == 0 { format!("mcp-{safe}-{pid}.log") } else { format!("mcp-{safe}-{pid}-{n}.log") };
+        let path = dir.join(name);
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            return Some((path, f));
+        }
+    }
+    None
 }
 
 /// The last lines of the server's log, for an error message ("" when there is nothing).
@@ -107,8 +130,14 @@ last lines of the server's log ({}):
 }
 
 pub async fn connect(server: &Server, t: Timeouts) -> Result<Connection> {
+    connect_with_log_dir(server, t, &default_log_dir()).await
+}
+
+pub async fn connect_with_log_dir(server: &Server, t: Timeouts, log_dir: &std::path::Path) -> Result<Connection> {
     let name = &server.name;
-    let log = matches!(server.transport, Transport::Stdio { .. }).then(|| log_path(server));
+    let opened = if matches!(server.transport, Transport::Stdio { .. }) { open_log(log_dir, server) } else { None };
+    let log = opened.as_ref().map(|(p, _)| p.clone());
+    let log_file = opened.map(|(_, f)| f);
     let fut = async {
         match &server.transport {
             Transport::Stdio { command, args, env, cwd, inherit_env } => {
@@ -129,14 +158,10 @@ pub async fn connect(server: &Server, t: Timeouts) -> Result<Connection> {
                 // Server stderr (its log) goes to a file, not into the agent's output; the tail is
                 // shown when connecting or a call fails.
                 let (transport, stderr) = rmcp::transport::TokioChildProcess::builder(wrap).stderr(std::process::Stdio::piped()).spawn()?;
-                if let (Some(mut err), Some(path)) = (stderr, log.clone()) {
+                if let (Some(mut err), Some(file)) = (stderr, log_file) {
                     tokio::spawn(async move {
-                        if let Some(d) = path.parent() {
-                            let _ = tokio::fs::create_dir_all(d).await;
-                        }
-                        if let Ok(mut f) = tokio::fs::File::create(&path).await {
-                            let _ = tokio::io::copy(&mut err, &mut f).await;
-                        }
+                        let mut f = tokio::fs::File::from_std(file);
+                        let _ = tokio::io::copy(&mut err, &mut f).await;
                     });
                 }
                 // The leader's pid is the group id (ProcessGroup::leader()).
