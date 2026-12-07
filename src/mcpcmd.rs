@@ -142,7 +142,7 @@ async fn run_in(cmd: McpCmd, cfg_path: PathBuf, trust_path: PathBuf) -> Result<i
             } else {
                 let mut out = String::new();
                 for t in &shown {
-                    let d = t["description"].as_str().unwrap_or("").lines().next().unwrap_or("");
+                    let d = t["description"].as_str().unwrap_or("").lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
                     let ro = if t["annotations"]["readOnlyHint"] == true { " [read-only]" } else if t["annotations"]["destructiveHint"] == true { " [destructive]" } else { "" };
                     out.push_str(&format!("{}{ro}: {}\n", t["name"].as_str().unwrap_or("?"), d.chars().take(160).collect::<String>()));
                 }
@@ -364,8 +364,12 @@ fn render_result(r: &Value) -> Result<String> {
             out.push('\n');
         }
     }
-    if !r["structuredContent"].is_null() {
-        out.push_str(&format!("structured content:\n{}\n", serde_json::to_string_pretty(&r["structuredContent"])?));
+    let sc = &r["structuredContent"];
+    // Many servers put the same text in both (FastMCP: {"result": "<the text>"}): show it once.
+    let text: String = blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
+    let repeats_text = sc.as_object().is_some_and(|o| o.len() == 1 && o.values().next().and_then(Value::as_str).is_some_and(|v| v.trim() == text.trim()));
+    if !sc.is_null() && !repeats_text {
+        out.push_str(&format!("structured content:\n{}\n", serde_json::to_string_pretty(sc)?));
     }
     Ok(out.trim_end().to_string())
 }
@@ -483,5 +487,8 @@ mod tests {
         let r = serde_json::json!({"content": [{"type": "text", "text": "hello"}], "isError": true, "structuredContent": {"n": 1}});
         let s = render_result(&r).unwrap();
         assert!(s.starts_with("TOOL ERROR:") && s.contains("hello") && s.contains("\"n\": 1"), "{s}");
+        // FastMCP-style duplicate: {"result": <same text>} is not printed twice
+        let r = serde_json::json!({"content": [{"type": "text", "text": "Scene 'Scene' | 3 objects\n"}], "structuredContent": {"result": "Scene 'Scene' | 3 objects\n"}});
+        assert_eq!(render_result(&r).unwrap(), "Scene 'Scene' | 3 objects");
     }
 }

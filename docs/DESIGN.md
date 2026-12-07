@@ -78,6 +78,38 @@ Fixed toolset: `shell`, `read`, `edit`, `write`, `skill`, `agent`. Everything el
 TTS, ASR, history, learnings, registry refresh, skill authoring) is a **built-in skill** (embedded in
 the binary, overridable, ejectable) that drives `qwenlake` subcommands through `shell`.
 
+### 4.1 MCP servers as a CLI [implemented 2026-12-07]
+
+MCP servers are used through the `mcp` built-in skill and `qwenlake mcp` (crate `ql-mcp`, on the
+official Rust SDK `rmcp`), not as permanent tools: each command connects, lists/calls, and
+disconnects, so no server's tool list sits in the context. Servers come from `mcpServers` in
+`<config>/qwenlake/mcp.json` (Claude Desktop / VS Code format, `${VAR}` substitution); stdio and
+Streamable HTTP; spec 2026-07-28 with fallback to older servers. OAuth (cloud servers such as
+Autodesk Fusion Data/Compute) is not done yet.
+
+- **Approval** (owner's decision: every call until the server is trusted). Enforced in
+  `qwenlake mcp` itself, not by matching command text: each agent core with a UI starts a local
+  approval endpoint (127.0.0.1, random port, 32-byte token compared in constant time, one request
+  per connection, 64 KiB limit) and passes `QWENLAKE_APPROVAL`/`QWENLAKE_APPROVAL_TOKEN` to its
+  commands; the CLI asks through it and the TUI shows the normal y/a/n prompt ("a" = this server
+  for the session). Without an endpoint, untrusted servers are refused, except for a person at a
+  real terminal with no qwenlake process among the ancestors.
+- **Trust** is keyed on the server's identity (hash of transport, command, args, cwd, env and
+  header names, URL): a changed command under the same name is untrusted again. The trust file's
+  location ignores $HOME/$XDG_* (Unix: user database), so an environment override can't point it
+  at a forged file. `qwenlake mcp trust` asks too.
+- **Pinning**: tool definitions are stored at first approved use; a changed definition needs
+  approval with a diff, also for trusted servers (tool poisoning).
+- **Output** is framed as data from an external program, large output spills to the artifacts
+  folder, binaries are saved as files. stdio servers get a minimal environment (no qwenlake API
+  keys) and run in a job object / process group that is killed on disconnect.
+- **Safeguard rules (defence in depth, not a guarantee)**: shell commands that touch
+  `mcp-trust.json` or the config's `mcp.json`, and the write/edit tools on them, ask first; so do
+  commands that leave the agent's process tree or fake a terminal (`systemd-run`, `setsid`,
+  `script`, `unbuffer`, `at`, `schtasks /create`, `Register-ScheduledTask`). An agent with a shell
+  can still reach a server by other means (its own program speaking MCP); the approval protects
+  against accidental and injected use through `qwenlake mcp`, not against a hostile agent.
+
 ## 5. Core loop and context [proposed — agenda item 1]
 
 ### 5.1 Session log (source of truth)
@@ -211,6 +243,7 @@ crates/ql-core       session log, projection, turn loop, queue, tools, subagents
 crates/ql-tui        ratatui UI
 crates/ql-search     (M2) index + search
 crates/ql-media      (M3/M4) images, audio
+crates/ql-mcp        MCP client for `qwenlake mcp` (rmcp), approval channel, trust/pins
 src/main.rs          binary `qwenlake`: TUI + subcommands
 ```
 
