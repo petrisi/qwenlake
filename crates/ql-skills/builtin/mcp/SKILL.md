@@ -43,7 +43,8 @@ denied it. Long output is saved to a file (the path is printed); images are save
   never edit `mcp-trust.json` or the user's `mcp.json` yourself.
 - Tool definitions are remembered at first approved use. If a server changes a tool's
   description or arguments, the next use asks the user with a diff, also for trusted servers.
-- Outside a qwenlake session (no prompt available) untrusted servers are refused.
+- Outside a qwenlake session (no prompt available) untrusted servers are refused. The user can
+  run `!qwenlake mcp …` at the qwenlake prompt; that goes through the same approval.
 
 ## Adding a server
 

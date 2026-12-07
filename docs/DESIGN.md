@@ -92,8 +92,10 @@ Autodesk Fusion Data/Compute) is not done yet.
   approval endpoint (127.0.0.1, random port, 32-byte token compared in constant time, one request
   per connection, 64 KiB limit) and passes `QWENLAKE_APPROVAL`/`QWENLAKE_APPROVAL_TOKEN` to its
   commands; the CLI asks through it and the TUI shows the normal y/a/n prompt ("a" = this server
-  for the session). Without an endpoint, untrusted servers are refused, except for a person at a
-  real terminal with no qwenlake process among the ancestors.
+  for the session). Without an endpoint, untrusted servers are refused. There is no terminal
+  prompt: an agent can give a command a terminal of its own and type the answer (`script`,
+  `setsid -f`, detached processes re-parented to systemd or orphaned), so a person approves only in
+  the qwenlake UI (`!qwenlake mcp …` at the prompt goes through it too).
 - **Trust** is keyed on the server's identity (hash of transport, command, args, cwd, env and
   header names, URL): a changed command under the same name is untrusted again. The trust file's
   location ignores $HOME/$XDG_* (Unix: user database), so an environment override can't point it
@@ -106,9 +108,11 @@ Autodesk Fusion Data/Compute) is not done yet.
 - **Safeguard rules (defence in depth, not a guarantee)**: shell commands that touch
   `mcp-trust.json` or the config's `mcp.json`, and the write/edit tools on them, ask first; so do
   commands that leave the agent's process tree or fake a terminal (`systemd-run`, `setsid`,
-  `script`, `unbuffer`, `at`, `schtasks /create`, `Register-ScheduledTask`). An agent with a shell
-  can still reach a server by other means (its own program speaking MCP); the approval protects
-  against accidental and injected use through `qwenlake mcp`, not against a hostile agent.
+  `script`, `unbuffer`, `at`, `schtasks /create`, `Register-ScheduledTask`).
+- **Threat model, plainly**: an agent with a same-user shell can always do the same things by
+  other means (Python writing the trust file, its own program speaking MCP to the server). This
+  boundary stops ordinary, accidental and prompt-injected use of untrusted servers through
+  `qwenlake mcp`; it does not stop a determined agent.
 
 ## 5. Core loop and context [proposed — agenda item 1]
 
