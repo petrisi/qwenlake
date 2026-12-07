@@ -350,8 +350,13 @@ Prototypes:
   key from `~/.bashrc` anyway, so removing it only prevents accidental exposure. Option if wanted:
   drop the keys from child environments; `qwenlake` subcommands started by the agent (e.g. `tts`,
   image generation) get the key from the parent through a per-session local channel; suggest a
-  0600 key file or the desktop keyring instead of `~/.bashrc`. Session logs and learnings are
-  already redacted (`ql-memory/src/redact.rs`).
+  0600 key file or the desktop keyring instead of `~/.bashrc`. Note that **session logs are not
+  redacted** (corrected 2026-12-07, harness review A3): the JSONL log keeps what was typed and
+  every command and its output verbatim, so a key printed by `env` ends up there. Only what is
+  derived from the logs is masked (`ql-memory/src/redact.rs`): digests, learnings and the
+  history index. Keeping the keys in the environment therefore relies on the session folder
+  staying private: on Windows `%LOCALAPPDATA%` is the user's own; on Linux the files get the
+  umask's permissions (often readable by other local users).
 
 QwenCloud CLI integration done 2026-12-05:
 built-in `qwencloud-account` skill (own content adapted from QwenCloud/qwencloud-ai, Apache-2.0), quota in
