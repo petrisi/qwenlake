@@ -115,9 +115,11 @@ Paths in this README are the Linux ones. `qwenlake config`, `qwenlake skill path
 ### Keeping up to date
 
 1. Update qwenlake: a new release, or `git pull` and rebuild as above. On Windows a running
-   `qwenlake.exe` can't be overwritten, but it can be renamed: rename it (e.g. `qwenlake.old.exe`),
-   install the new one, and delete the old file once the open sessions are closed. Open sessions
-   keep the old version until restarted.
+   qwenlake's files can't be overwritten, but they can be renamed: rename every locked file
+   (`qwenlake.exe`, and in the release folder also `DirectML.dll` and the four VC++ DLLs, e.g. to
+   `*.old`), put the new ones in place, and delete the old files once the open sessions are
+   closed. Open sessions keep the old version until restarted. In PowerShell, in that folder:
+   `Get-ChildItem qwenlake.exe, *.dll | Rename-Item -NewName { "$($_.Name).old" }`.
 2. `qwenlake skill sync`: update the skill packs.
 3. `qwenlake models update`: the published model registry (`models refresh` compares it with
    what the providers list now).
