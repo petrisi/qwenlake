@@ -21,7 +21,8 @@ your PATH: keep the DLLs next to `qwenlake.exe` (the VC++ runtime and the Direct
 ONNX Runtime was built against). The shell tool uses PowerShell 7 (`winget install Microsoft.PowerShell`).
 
 From source (Rust stable, edition 2024; on Linux `libasound2-dev` for the audio variant; on Windows
-the MSVC toolchain, i.e. Visual Studio Build Tools with the C++ workload):
+the MSVC toolchain from **Visual Studio 2022** Build Tools (MSVC 14.4x; CI and the release use the
+windows-2025 runner) with the C++ workload):
 
 ```sh
 cargo install --path . --locked                         # full build into ~/.cargo/bin
@@ -29,8 +30,33 @@ cargo install --path . --locked --no-default-features   # without audio devices 
 qwenlake --version                                      # 0.1.0 (commit, date); --version adds target and profile
 ```
 
+Visual Studio 2019 (MSVC 14.29) can't link it: the prebuilt ONNX Runtime needs a newer STL, and
+the build ends in about a hundred `LNK2019`/`LNK2001` errors from `libort_sys` such as
+`unresolved external symbol __std_find_trivial_1` or `__std_minmax_element_8`. Install the VS 2022
+Build Tools with the C++ workload (`winget install Microsoft.VisualStudio.2022.BuildTools --override
+"--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`); Rust uses the
+newest Visual Studio that has the C++ tools, so VS 2019 can stay. A VS 2022 *without* the C++
+workload doesn't count: the build quietly uses VS 2019 and fails as above. Check with
+`vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property
+installationPath` (in `%ProgramFiles(x86)%\Microsoft Visual Studio\Installer`). To add the tools
+to an existing VS 2022: `setup.exe modify --installPath <VS 2022 folder> --add
+Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.26100 --passive`
+(`setup.exe` is in the same Installer folder).
+
 `cargo install` on Windows copies only `qwenlake.exe`; it then uses the VC++ runtime and
-`DirectML.dll` installed in Windows (present on current Windows 11).
+`DirectML.dll` installed in Windows. Current Windows 11 has a recent enough DirectML; **Windows 10
+may not** (its `System32\DirectML.dll` can be older than the one ONNX Runtime was built against;
+from 2021 on one tested Windows 10). On Windows 10, or
+to be independent of what Windows has, build the release folder instead:
+
+```powershell
+cargo build --release --locked
+pwsh .github/scripts/package-windows.ps1 -Name local   # → dist\qwenlake-local-x86_64-windows\ (+ .zip)
+```
+
+Copy that folder somewhere of its own (e.g. `%LOCALAPPDATA%\Programs\qwenlake`) and put it on PATH.
+Don't unpack it into a shared bin folder: the VC++ DLLs next to `qwenlake.exe` would also be loaded
+by unrelated programs there.
 
 Releases: push a tag `vX.Y.Z` → `.github/workflows/release.yml` builds, tests and publishes both
 tarballs and the Windows zip (`.github/scripts/package-windows.ps1`, also runnable locally after
@@ -74,6 +100,31 @@ sessions_dir, max_concurrency, compact_at, keep_recent_tokens). Model registry o
 overrides apply 22:00–08:00 UTC+8).
 
 Session logs (JSONL) go to `~/.local/share/qwenlake/sessions/` (`--no-save` to disable).
+
+### File locations
+
+Paths in this README are the Linux ones. `qwenlake config`, `qwenlake skill paths` and
+`qwenlake history paths` print the actual paths on any system.
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| config (`config.toml`, `models.toml`, `registry.toml`, `mcp.json`, `mcp-trust.json`, `skills\`) | `~/.config/qwenlake` | `%APPDATA%\qwenlake` | `~/Library/Application Support/qwenlake` |
+| data (`sessions`, `skill-packs`, `models`, `artifacts`, `knowledge`) | `~/.local/share/qwenlake` | `%LOCALAPPDATA%\qwenlake` | `~/Library/Application Support/qwenlake` |
+| cache (`embeddings`, `history-index`) | `~/.cache/qwenlake` | `%LOCALAPPDATA%\qwenlake` (same folder as data) | `~/Library/Caches/qwenlake` |
+
+### Keeping up to date
+
+1. Update qwenlake: a new release, or `git pull` and rebuild as above. On Windows a running
+   `qwenlake.exe` can't be overwritten, but it can be renamed: rename it (e.g. `qwenlake.old.exe`),
+   install the new one, and delete the old file once the open sessions are closed. Open sessions
+   keep the old version until restarted.
+2. `qwenlake skill sync`: update the skill packs.
+3. `qwenlake models update`: the published model registry (`models refresh` compares it with
+   what the providers list now).
+4. `qwenlake models status`: after an update that changes the embedding model it shows it as
+   missing; then `qwenlake models install`.
+5. `qwenlake doctor`: version, system, endpoint and a quick request to the default model
+   (`--probe` tests every model).
 
 ## Keys
 
