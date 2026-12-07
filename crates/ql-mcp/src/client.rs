@@ -73,7 +73,7 @@ pub fn minimal_env(configured: &std::collections::BTreeMap<String, String>) -> V
 fn hint(server: &Server) -> String {
     let d = server.describe().to_ascii_lowercase();
     if d.contains("27182") || server.name.to_ascii_lowercase().contains("fusion") {
-        " (is Fusion running, with Preferences > General > API > Fusion MCP Server enabled?)".into()
+        " (is Fusion running with its MCP server enabled in Preferences, and is the URL http://127.0.0.1:<port>/mcp?)".into()
     } else if d.contains("blender") || server.name.to_ascii_lowercase().contains("blender") {
         " (is Blender running with the MCP add-on enabled and its server started?)".into()
     } else {
