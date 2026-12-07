@@ -270,7 +270,7 @@ async fn gate(s: &config::Server, trust_path: &std::path::Path, summary: &str) -
     if trust::TrustFile::load(trust_path)?.is_trusted(&s.name, &s.identity) {
         return Ok(true);
     }
-    let reason = format!("MCP server '{}' is not trusted ({}); a = allow it for this session", s.name, s.describe());
+    let reason = format!("MCP server '{}' is not trusted ({})", s.name, s.describe());
     approved(summary, &reason, &format!("mcp:{}", s.identity), true).await
 }
 
@@ -278,7 +278,9 @@ async fn gate(s: &config::Server, trust_path: &std::path::Path, summary: &str) -
 /// an agent can give a command a terminal of its own and type the answer — `script`, `setsid`,
 /// detached processes — so a person approves only in the qwenlake UI, where an agent can't type.)
 async fn approved(summary: &str, reason: &str, key: &str, session_ok: bool) -> Result<bool> {
-    match approval::ask(summary, reason, if session_ok { key } else { "" }).await {
+    // The "a" hint belongs to the prompt only (not to the refusal below).
+    let prompt_reason = if session_ok { format!("{reason}; a = allow it for this session") } else { reason.to_string() };
+    match approval::ask(summary, &prompt_reason, if session_ok { key } else { "" }).await {
         Some(answer) => match answer? {
             approval::Answer::Once | approval::Answer::Session => Ok(true),
             approval::Answer::Deny => {
@@ -476,7 +478,7 @@ mod tests {
             std::env::remove_var(approval::ENV_TOKEN);
         }
         let e = run(call("echo", "{}")).await.unwrap_err().to_string();
-        assert!(e.contains("not trusted") && e.contains("No approval is possible here") && e.contains("!qwenlake mcp trust"), "{e}");
+        assert!(e.contains("not trusted") && e.contains("No approval is possible here") && e.contains("!qwenlake mcp trust") && !e.contains("a = allow"), "{e}");
     }
 
     #[test]
