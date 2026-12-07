@@ -208,7 +208,10 @@ impl SearchIndex {
         qp.set_field_boost(f.desc, 2.5);
         qp.set_field_boost(f.section, 1.5);
         // Free text only: strip query syntax so user input can't produce parse errors or field queries.
+        // A leading '-' would make a word an exclusion ("tail -f" = "tail, NOT f"): drop it, keep
+        // hyphens inside words (data-wrangling).
         let cleaned: String = query.chars().map(|c| if c.is_alphanumeric() || " _-./@#".contains(c) { c } else { ' ' }).collect();
+        let cleaned: String = cleaned.split_whitespace().map(|w| w.trim_start_matches('-')).collect::<Vec<_>>().join(" ");
         if cleaned.trim().is_empty() {
             return Ok(vec![]);
         }
@@ -317,6 +320,21 @@ mod tests {
         assert!(h[0].snippet.contains("«exports»"));
         // query syntax is neutralized
         assert!(ix.search("title:(foo AND \"bar", None, 3).is_ok());
+    }
+
+    #[test]
+    fn command_flags_in_queries_do_not_exclude_documents() {
+        let mut ix = SearchIndex::in_memory().unwrap();
+        add(&mut ix, "unix", "coreutils", "Unix commands on Windows: tail -f, rm -rf", "Follow a log: tail -f f; delete: rm -rf d");
+        add(&mut ix, "logs", "log-analysis", "Read log files", "Count errors in a log file");
+        ix.commit().unwrap();
+        // "-f" and "-rf" used to be parsed as NOT f / NOT rf, removing the document that has them.
+        let h = ix.search("tail -f a log file", None, 3).unwrap();
+        assert!(h.iter().any(|x| x.parent == "unix"), "{:?}", h.iter().map(|x| &x.parent).collect::<Vec<_>>());
+        assert_eq!(ix.search("rm -rf a folder", None, 3).unwrap()[0].parent, "unix");
+        assert_eq!(ix.search("--", None, 3).unwrap().len(), 0);
+        // hyphens inside words still work
+        assert_eq!(ix.search("log-analysis", None, 3).unwrap()[0].parent, "logs");
     }
 
     #[test]
