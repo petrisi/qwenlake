@@ -196,14 +196,24 @@ impl Settings {
 /// Session logs keep everything verbatim (commands, output, anything a command printed), so
 /// qwenlake's data and cache folders are kept private to the user on Unix: `0700` on the
 /// `qwenlake` folder itself makes everything below it (sessions, artifacts, knowledge, history
-/// index) unreachable for other local users, whatever the umask made the files. Only existing
-/// folders are changed; Windows' per-user folders are private already.
+/// index) unreachable for other local users, whatever the umask made the files. A missing folder
+/// is created 0700; Windows' per-user folders are private already.
 fn private_data_dirs() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::DirBuilderExt;
         for base in [dirs::data_local_dir(), dirs::cache_dir()].into_iter().flatten() {
             let d = base.join("qwenlake");
+            if !d.exists() {
+                // First run: create it private (its parents with the usual mode), so nothing
+                // written before the next start is readable by others.
+                if let Some(parent) = d.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::DirBuilder::new().mode(0o700).create(&d);
+                continue;
+            }
             // Only the owner may change the mode: a folder that isn't ours fails quietly.
             if let Ok(m) = std::fs::metadata(&d)
                 && m.is_dir()
