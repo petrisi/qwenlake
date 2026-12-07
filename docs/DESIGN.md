@@ -297,8 +297,9 @@ Prototypes:
   (y/a/n, 0.6 s typing-ahead guard, 5 min timeout = deny). Corpus: ~115 bash + 11 PowerShell cases,
   parsing only. Live: qwen4-max asked → denied → respected and offered alternatives; deepseek declined
   on its own.
-- Known gaps: Windows interactive TUI, voice and skills still to verify (native build and tests pass since 2026-12-06; see §11);
-  Shift+Enter needs kitty keyboard protocol (fallbacks: Alt+Enter, Ctrl+J, `\`+Enter).
+- Known gaps: emoji from the Windows emoji picker (Win+.) do not reach the editor (low priority,
+  decided 2026-12-07; see §11). On Linux, Shift+Enter needs the kitty keyboard protocol (fallbacks:
+  Alt+Enter, Ctrl+J, `\`+Enter); on Windows it works without it.
 
 ## 11. Backlog
 
@@ -319,7 +320,6 @@ Postponed (by the user, 2026-12-05):
 
 | Item | Why postponed / condition |
 |---|---|
-| Windows CI | until a Windows machine is available |
 | Cost / credit estimates per request | cost not important; remaining quota is now shown (status bar, via the QwenCloud CLI) |
 | Voice tuning (turn detection, echo cancellation, hold-to-talk, progress cues, playback speed) | needs real-use evaluation first |
 | Settings UI | the agent can edit config via the `qwenlake-config` skill on request |
@@ -344,6 +344,16 @@ tarballs built on Ubuntu 24.04: glibc 2.39+, because the prebuilt ONNX Runtime n
 older distros would need ORT loaded dynamically or built from source — consider later) and CI on PRs/manual (minutes on private repo).
 
 Done 2026-12-06 (Windows): native MSVC build and tests pass (no CMake/NASM needed; the aws-lc problem was cross-compiling only); shell output fix (lossy decoding, UTF-8 from pwsh, own hidden console per command; PR #1); Windows CI job (windows-2025) and release zip (`.github/scripts/package-windows.ps1`). The prebuilt ONNX Runtime is built with /MD, so `+crt-static` does not link: the zip carries the VC++ runtime DLLs app-local, plus the `DirectML.dll` that ort copies to target/ (the binary imports it; System32 has one on Windows 11, older on Windows 10).
+
+Done 2026-12-07 (Windows): interactive TUI tested in Windows Terminal (pwsh) and cmd.exe. crossterm reads
+the Win32 console there: no bracketed paste and no keyboard-enhancement flags, but Shift+Enter is reported
+as such. Pastes arrive as a burst of key presses, which `ql-tui/src/paste.rs` folds back into one paste
+(multi-line paste, Ctrl+V, right-click paste and image paste tested by the user); AltGr characters
+come as Ctrl+Alt and are typed as text. Voice tested by the user: F4 dictation and F6 work. Known limitation,
+low priority by the user's decision: an emoji chosen in the Win+. picker does not arrive (Enter in the picker
+does nothing in qwenlake; the same picker works in a plain PowerShell prompt). Quit no longer waits up to
+2 minutes for the embedding download when memory is off (runtime shutdown timeout 1 s; PR #5). All 10
+starter-pack skills verified on Windows (qwenlake-skills PRs #1–#11).
 
 Essential skills: plan, OS handling and decisions in `docs/SKILLS-PLAN.md` (priorities set by the user).
 
