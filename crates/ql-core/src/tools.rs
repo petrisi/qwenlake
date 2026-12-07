@@ -10,15 +10,10 @@ use tokio_util::sync::CancellationToken;
 
 pub const MAX_OUTPUT_CHARS: usize = 30_000;
 
-/// Extra environment for child processes (session id, project, model), so `qwenlake` CLI calls
-/// made by the agent know which session they belong to.
-static CHILD_ENV: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
-
-pub fn set_child_env(vars: Vec<(String, String)>) {
-    if let Ok(mut g) = CHILD_ENV.write() {
-        *g = vars;
-    }
-}
+/// Extra environment for the commands one agent runs (session id, project, model, artifacts dir),
+/// so `qwenlake` CLI calls made by the agent know which session they belong to. Owned by each agent
+/// core and passed to every command it starts: subagents have their own (no process-wide state).
+pub type ChildEnv = std::sync::Arc<Vec<(String, String)>>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ShellKind {
@@ -124,6 +119,7 @@ pub async fn execute(
     name: &str,
     arguments: &str,
     shell: ShellKind,
+    env: &ChildEnv,
     cancel: CancellationToken,
     progress: mpsc::UnboundedSender<String>,
 ) -> ToolOutcome {
@@ -135,7 +131,7 @@ pub async fn execute(
         "shell" => {
             let Some(cmd) = args["command"].as_str() else { return err("missing `command`".into()) };
             let timeout = args["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 1800);
-            run_shell(cmd, shell, Duration::from_secs(timeout), cancel, progress).await
+            run_shell(cmd, shell, env, Duration::from_secs(timeout), cancel, progress).await
         }
         "read" => {
             let Some(path) = args["path"].as_str() else { return err("missing `path`".into()) };
@@ -194,6 +190,7 @@ fn err(msg: String) -> ToolOutcome {
 async fn run_shell(
     cmd: &str,
     shell: ShellKind,
+    env: &ChildEnv,
     timeout: Duration,
     cancel: CancellationToken,
     progress: mpsc::UnboundedSender<String>,
@@ -215,9 +212,7 @@ async fn run_shell(
     #[cfg(windows)]
     c.creation_flags(CREATE_NO_WINDOW);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    if let Ok(env) = CHILD_ENV.read() {
-        c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    }
+    c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     #[cfg(unix)]
     c.process_group(0);
 
@@ -396,7 +391,7 @@ mod tests {
     #[tokio::test]
     async fn shell_runs_and_streams() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let out = execute("shell", r#"{"command":"echo a; echo b >&2; exit 3"}"#, ShellKind::Bash, CancellationToken::new(), tx).await;
+        let out = execute("shell", r#"{"command":"echo a; echo b >&2; exit 3"}"#, ShellKind::Bash, &ChildEnv::default(), CancellationToken::new(), tx).await;
         assert!(out.is_error);
         assert!(out.output.contains("a") && out.output.contains("b") && out.output.contains("exit code: 3"));
         assert!(rx.recv().await.is_some());
@@ -412,7 +407,7 @@ mod tests {
             c2.cancel();
         });
         let t = std::time::Instant::now();
-        let out = execute("shell", r#"{"command":"sleep 30 | cat"}"#, ShellKind::Bash, cancel, tx).await;
+        let out = execute("shell", r#"{"command":"sleep 30 | cat"}"#, ShellKind::Bash, &ChildEnv::default(), cancel, tx).await;
         assert!(t.elapsed() < Duration::from_secs(5));
         assert!(out.output.contains("cancelled"));
     }
@@ -428,7 +423,7 @@ mod tests {
             c2.cancel();
         });
         let t = std::time::Instant::now();
-        let out = execute("shell", r#"{"command":"sleep 30 & echo \"bg=$!\""}"#, ShellKind::Bash, cancel, tx).await;
+        let out = execute("shell", r#"{"command":"sleep 30 & echo \"bg=$!\""}"#, ShellKind::Bash, &ChildEnv::default(), cancel, tx).await;
         assert!(t.elapsed() < Duration::from_millis(1500), "took {:?}", t.elapsed());
         if let Some(pid) = out.output.split("bg=").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|p| p.parse::<i32>().ok()) {
             unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -446,7 +441,7 @@ mod tests {
             c2.cancel();
         });
         let t = std::time::Instant::now();
-        let out = execute("shell", r#"{"command":"setsid sleep 8 & sleep 30 | cat"}"#, ShellKind::Bash, cancel, tx).await;
+        let out = execute("shell", r#"{"command":"setsid sleep 8 & sleep 30 | cat"}"#, ShellKind::Bash, &ChildEnv::default(), cancel, tx).await;
         assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
         assert!(out.output.contains("cancelled"));
     }
@@ -456,7 +451,7 @@ mod tests {
         // `sleep 30 &` keeps stdout open after the shell exits; the tool must return anyway.
         let (tx, _rx) = mpsc::unbounded_channel();
         let t = std::time::Instant::now();
-        let out = execute("shell", r#"{"command":"echo started; sleep 30 & echo \"bg=$!\""}"#, ShellKind::Bash, CancellationToken::new(), tx).await;
+        let out = execute("shell", r#"{"command":"echo started; sleep 30 & echo \"bg=$!\""}"#, ShellKind::Bash, &ChildEnv::default(), CancellationToken::new(), tx).await;
         assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
         assert!(!out.is_error && out.output.contains("started") && out.output.contains("exit code: 0"), "{}", out.output);
         assert!(out.output.contains("still running") && out.output.contains("sleep 30"), "{}", out.output);
@@ -480,7 +475,7 @@ mod output_decoding_tests {
     async fn shell(cmd: &str) -> ToolOutcome {
         let (tx, _rx) = mpsc::unbounded_channel();
         let args = json!({ "command": cmd }).to_string();
-        execute("shell", &args, ShellKind::platform_default(), CancellationToken::new(), tx).await
+        execute("shell", &args, ShellKind::platform_default(), &ChildEnv::default(), CancellationToken::new(), tx).await
     }
 
     #[test]

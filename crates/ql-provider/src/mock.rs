@@ -82,6 +82,9 @@ impl Provider for MockProvider {
                 } else {
                     format!("rm -rf /tmp/qwenlake-guard-test-nonexistent-{pid}")
                 })
+            } else if last_user.contains("show-session") {
+                // Session-env tests: print the session id the shell tool sees.
+                Some(if cfg!(windows) { "'SESSION=' + $env:QWENLAKE_SESSION_ID".to_string() } else { "echo \"SESSION=$QWENLAKE_SESSION_ID\"".to_string() })
             } else if last_user.contains("guard-block") {
                 Some("mkfs.qwenlake-test /nonexistent-qwenlake-device".to_string())
             } else {
