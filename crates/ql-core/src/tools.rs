@@ -43,7 +43,7 @@ pub fn definitions(shell: ShellKind) -> Vec<ToolDef> {
         ToolDef {
             name: "shell".into(),
             description: format!(
-                "Run a command in {} in the session working directory. Returns combined stdout/stderr and exit code. \
+                "Run a command in {} in the session working directory. Non-interactive (no stdin). Returns combined stdout/stderr and exit code. \
                  Use for builds, git, package managers, system inspection, and the `qwenlake` CLI. \
                  Default timeout 120 s (max 1800).",
                 shell.label()
