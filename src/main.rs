@@ -184,8 +184,20 @@ impl Settings {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let res = rt.block_on(real_main());
+    // Dropping the runtime waits for every spawn_blocking task. A blocking task that never ends
+    // (e.g. a read on a pipe that stays open) would keep the process alive after the UI closed.
+    let t = std::time::Instant::now();
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    if std::env::var_os("QWENLAKE_DEBUG_SHUTDOWN").is_some() {
+        eprintln!("runtime shutdown took {:?}", t.elapsed());
+    }
+    res
+}
+
+async fn real_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let (cfg, overrides) = config::load()?;
     let refs: Vec<&str> = overrides.iter().map(String::as_str).collect();
