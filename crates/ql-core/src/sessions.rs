@@ -46,7 +46,6 @@ pub fn summarize(path: &Path) -> Option<SessionSummary> {
     })
 }
 
-/// All sessions in `dir`, most recently modified first. Sessions without user turns are skipped.
 impl SessionSummary {
     /// A subagent's own log (role=subagent): not a conversation to continue or list by default.
     pub fn is_subagent(&self) -> bool {
@@ -54,6 +53,7 @@ impl SessionSummary {
     }
 }
 
+/// All sessions in `dir`, most recently modified first. Sessions without user turns are skipped.
 pub fn list(dir: &Path) -> Vec<SessionSummary> {
     let mut v: Vec<SessionSummary> = std::fs::read_dir(dir)
         .into_iter()
