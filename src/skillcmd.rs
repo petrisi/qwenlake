@@ -220,6 +220,25 @@ struct Case {
     expect: String,
 }
 
+/// Cases whose expected skill exists in the library but is for another OS (`platforms`) can't
+/// be answered here: they are skipped and reported, not counted as misses.
+fn skipped_for_os<'a>(lib: &Library, cases: &'a [Case]) -> std::collections::BTreeMap<&'a str, usize> {
+    let mut m = std::collections::BTreeMap::new();
+    for c in cases {
+        if !c.expect.is_empty() && lib.other_os.iter().any(|n| *n == c.expect) {
+            *m.entry(c.expect.as_str()).or_insert(0) += 1;
+        }
+    }
+    m
+}
+
+fn print_skipped(skipped: &std::collections::BTreeMap<&str, usize>) {
+    if !skipped.is_empty() {
+        let list: Vec<String> = skipped.iter().map(|(n, k)| format!("{n} {k}")).collect();
+        println!("skipped (skill not available on {}): {} cases ({})", ql_skills::os(), skipped.values().sum::<usize>(), list.join(", "));
+    }
+}
+
 pub fn eval(what: EvalCmd, cfg: &Config) -> anyhow::Result<()> {
     let (library, set, verbose, compare) = match what {
         EvalCmd::Skills { library, set, verbose, compare } => (library, set, verbose, compare),
@@ -235,7 +254,11 @@ pub fn eval(what: EvalCmd, cfg: &Config) -> anyhow::Result<()> {
     let (mut n, mut hit1, mut hit3, mut rr) = (0usize, 0usize, 0usize, 0f64);
     let mut pos_scores = vec![];
     let mut neg_scores = vec![];
+    let skipped = skipped_for_os(&lib, &cases.case);
     for c in &cases.case {
+        if skipped.contains_key(c.expect.as_str()) {
+            continue;
+        }
         let hits = lib.search(&c.query, 5);
         let top = hits.first().map(|(h, _)| h.score).unwrap_or(0.0);
         if c.expect.is_empty() {
@@ -263,6 +286,7 @@ pub fn eval(what: EvalCmd, cfg: &Config) -> anyhow::Result<()> {
         }
     }
     println!("\nlibrary: {} skills · queries: {n} positive, {} negative", lib.skills.len(), neg_scores.len());
+    print_skipped(&skipped);
     println!("hit@1 {:.1}%  hit@3 {:.1}%  MRR {:.3}", 100.0 * hit1 as f64 / n.max(1) as f64, 100.0 * hit3 as f64 / n.max(1) as f64, rr / n.max(1) as f64);
     // Hint threshold: precision/recall of "top hit is correct and above t" vs negatives above t.
     if !pos_scores.is_empty() {
@@ -287,6 +311,8 @@ fn compare_modes(library: &std::path::Path, set: &std::path::Path, embedder: &st
     lib.attach_vectors(crate::embedcfg::vectors(&emb, &chunks)?);
     println!("embedder {embedder}: {} chunks ready in {:.1?} (cached after first run)\n", chunks.len(), t.elapsed());
     let rerank = |q: &str, docs: &[&str]| rr.score(q, docs).ok();
+    let skipped = skipped_for_os(&lib, &cases.case);
+    print_skipped(&skipped);
     let modes: Vec<(&str, Mode, bool)> = if std::env::var("QL_EVAL_NO_RERANK").is_ok() {
         vec![("bm25", Mode::Bm25, false), ("dense", Mode::Dense, false), ("hybrid", Mode::Hybrid, false), ("weighted 0.25", Mode::Weighted(0.25), false), ("weighted 0.5", Mode::Weighted(0.5), false)]
     } else {
@@ -306,6 +332,9 @@ fn compare_modes(library: &std::path::Path, set: &std::path::Path, embedder: &st
         let mut lat = vec![];
         let (mut pos, mut neg) = (vec![], vec![]);
         for c in &cases.case {
+            if skipped.contains_key(c.expect.as_str()) {
+                continue;
+            }
             let t = std::time::Instant::now();
             let qv = if matches!(mode, Mode::Bm25) { None } else { emb.embed(&[c.query.as_str()]).ok().and_then(|mut v| v.pop()) };
             let hits = lib.search_with(&c.query, mode, qv.as_deref(), if use_rr { Some(&rerank) } else { None }, 5);
@@ -515,4 +544,28 @@ fn eval_dedup(set: &std::path::Path, cfg: &Config) -> anyhow::Result<()> {
         report("cosine", &|i| cos[i], &[0.80, 0.84, 0.86, 0.88, 0.90, 0.92, 0.94], dedup::COSINE_MIN);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cases_for_other_os_skills_are_skipped_not_missed() {
+        let root = std::env::temp_dir().join(format!("ql-eval-skip-{}", std::process::id()));
+        let other = if ql_skills::os() == "windows" { "linux" } else { "windows" };
+        for (name, platforms) in [("here-skill", ql_skills::os()), ("there-skill", other)] {
+            let d = root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"), format!("---\nname: {name}\ndescription: test skill {name}\nmetadata:\n  platforms: {platforms}\n---\n\n# {name}\n\nBody.\n")).unwrap();
+        }
+        let lib = Library::load(&[], &[(Layer::User, root.clone())]);
+        let case = |e: &str| Case { query: "q".into(), expect: e.into() };
+        let cases = vec![case("here-skill"), case("there-skill"), case("there-skill"), case(""), case("missing-skill")];
+        let skipped = skipped_for_os(&lib, &cases);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(lib.skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["here-skill"]);
+        // Only the other-OS skill is skipped; a skill missing from the library still counts as a miss.
+        assert_eq!(skipped.into_iter().collect::<Vec<_>>(), [("there-skill", 2)]);
+    }
 }
