@@ -27,7 +27,7 @@ windows-2025 runner) with the C++ workload):
 ```sh
 cargo install --path . --locked                         # full build into ~/.cargo/bin
 cargo install --path . --locked --no-default-features   # without audio devices (no ALSA)
-qwenlake --version                                      # 0.1.0 (commit, date); --version adds target and profile
+qwenlake --version                                      # 0.1.1 (commit, date); --version adds target and profile
 ```
 
 Visual Studio 2019 (MSVC 14.29) can't link it: the prebuilt ONNX Runtime needs a newer STL, and

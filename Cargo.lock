@@ -3123,7 +3123,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "ql-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cpal",
  "tokio",
@@ -3131,7 +3131,7 @@ dependencies = [
 
 [[package]]
 name = "ql-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3156,7 +3156,7 @@ dependencies = [
 
 [[package]]
 name = "ql-embed"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3171,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "ql-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3192,7 +3192,7 @@ dependencies = [
 
 [[package]]
 name = "ql-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3206,7 +3206,7 @@ dependencies = [
 
 [[package]]
 name = "ql-memory"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "dirs",
@@ -3219,7 +3219,7 @@ dependencies = [
 
 [[package]]
 name = "ql-provider"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "futures",
@@ -3234,7 +3234,7 @@ dependencies = [
 
 [[package]]
 name = "ql-search"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "tantivy",
@@ -3242,7 +3242,7 @@ dependencies = [
 
 [[package]]
 name = "ql-skills"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ql-search",
  "serde",
@@ -3252,7 +3252,7 @@ dependencies = [
 
 [[package]]
 name = "ql-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3277,7 +3277,7 @@ dependencies = [
 
 [[package]]
 name = "ql-voice"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -3389,7 +3389,7 @@ dependencies = [
 
 [[package]]
 name = "qwenlake"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
