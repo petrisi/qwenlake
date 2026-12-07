@@ -21,13 +21,21 @@ your PATH: keep the DLLs next to `qwenlake.exe` (the VC++ runtime and the Direct
 ONNX Runtime was built against). The shell tool uses PowerShell 7 (`winget install Microsoft.PowerShell`).
 
 From source (Rust stable, edition 2024; on Linux `libasound2-dev` for the audio variant; on Windows
-the MSVC toolchain, i.e. Visual Studio Build Tools with the C++ workload):
+the MSVC toolchain from **Visual Studio 2022** Build Tools (MSVC 14.4x; CI and the release use the
+windows-2025 runner) with the C++ workload):
 
 ```sh
 cargo install --path . --locked                         # full build into ~/.cargo/bin
 cargo install --path . --locked --no-default-features   # without audio devices (no ALSA)
 qwenlake --version                                      # 0.1.0 (commit, date); --version adds target and profile
 ```
+
+Visual Studio 2019 (MSVC 14.29) can't link it: the prebuilt ONNX Runtime needs a newer STL, and
+the build ends in about a hundred `LNK2019`/`LNK2001` errors from `libort_sys` such as
+`unresolved external symbol __std_find_trivial_1` or `__std_minmax_element_8`. Install the VS 2022
+Build Tools with the C++ workload (`winget install Microsoft.VisualStudio.2022.BuildTools --override
+"--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`); Rust uses the
+newest installed Visual Studio, so VS 2019 can stay.
 
 `cargo install` on Windows copies only `qwenlake.exe`; it then uses the VC++ runtime and
 `DirectML.dll` installed in Windows. Current Windows 11 has a recent enough DirectML; **Windows 10
