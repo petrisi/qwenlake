@@ -1258,11 +1258,16 @@ impl Agent {
         self.emit(Event::SkillHint(names));
     }
 
+    /// How this core's tools run: its shell, child environment and working folder.
+    fn tool_ctx(&self) -> tools::ToolCtx {
+        tools::ToolCtx { shell: self.cfg.shell, env: self.child_env.clone(), cwd: self.cfg.cwd.clone() }
+    }
+
     fn spawn_user_shell(&mut self, cmd: String) {
         let call_id = format!("user-{}", new_id());
         let args = serde_json::json!({ "command": cmd }).to_string();
         self.emit(Event::ToolStarted { call_id: call_id.clone(), name: "!".into(), arguments: args.clone() });
-        let (ev, tx, shell, cancel, env) = (self.ev.clone(), self.cmd_tx.clone(), self.cfg.shell, self.user_shell_cancel.clone(), self.child_env.clone());
+        let (ev, tx, ctx, cancel) = (self.ev.clone(), self.cmd_tx.clone(), self.tool_ctx(), self.user_shell_cancel.clone());
         tokio::spawn(async move {
             let (ptx, mut prx) = mpsc::unbounded_channel::<String>();
             let fwd = {
@@ -1273,7 +1278,7 @@ impl Agent {
                     }
                 })
             };
-            let out = tools::execute("shell", &args, shell, &env, cancel, ptx).await;
+            let out = tools::execute("shell", &args, &ctx, cancel, ptx).await;
             let _ = fwd.await;
             let _ = ev.send(Event::ToolFinished { call_id, is_error: out.is_error, output: out.output.clone(), diff: None });
             let text = format!(
@@ -1327,8 +1332,8 @@ impl Agent {
             self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
             let cancel = CancellationToken::new();
             let (ptx, mut prx) = mpsc::unbounded_channel::<String>();
-            let env = self.child_env.clone();
-            let fut = tools::execute(&call.name, &call.arguments, self.cfg.shell, &env, cancel.clone(), ptx);
+            let ctx = self.tool_ctx();
+            let fut = tools::execute(&call.name, &call.arguments, &ctx, cancel.clone(), ptx);
             tokio::pin!(fut);
 
             enum Sel {
@@ -1396,7 +1401,7 @@ impl Agent {
         let timeout = std::time::Duration::from_secs(args["timeout_secs"].as_u64().unwrap_or(7200).clamp(1, 24 * 3600));
         let log_dir = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("qwenlake").join("artifacts").join(&self.log.id);
         self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
-        let (output, is_error) = match self.jobs.start(cmd, self.cfg.shell, self.child_env.clone(), timeout, log_dir, self.ev.clone(), self.cmd_tx.clone()) {
+        let (output, is_error) = match self.jobs.start(cmd, self.tool_ctx(), timeout, log_dir, self.ev.clone(), self.cmd_tx.clone()) {
             Ok(j) => (
                 format!("Started background job #{} (log: {}). You will receive a message with the result when it ends; do not poll or sleep-wait for it.", j.id, j.log.display()),
                 false,
@@ -1555,10 +1560,10 @@ impl Agent {
         for c in &calls {
             self.emit(Event::ToolStarted { call_id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() });
         }
-        let (shell, env) = (self.cfg.shell, self.child_env.clone());
+        let ctx = self.tool_ctx();
         let futs = calls.iter().map(|c| {
             let (ptx, _prx) = mpsc::unbounded_channel();
-            tools::execute(&c.name, &c.arguments, shell, &env, CancellationToken::new(), ptx)
+            tools::execute(&c.name, &c.arguments, &ctx, CancellationToken::new(), ptx)
         });
         let outs = futures::future::join_all(futs).await;
         for (c, o) in calls.into_iter().zip(outs) {
@@ -1830,7 +1835,9 @@ mod tests {
         let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
         let (ap, mut rx) = safety::Approvals::new();
         let mut c = cfg();
-        c.cwd = PathBuf::from("/home/u/proj");
+        // A real (empty) project folder: allowed commands run in it.
+        c.cwd = std::env::temp_dir().join(format!("ql-guard-{}", new_id())).join("proj");
+        std::fs::create_dir_all(&c.cwd).unwrap();
         c.safety = Some(safety::SafetyConfig { mode: safety::Mode::Standard, allow: vec![], confirm: vec![] });
         c.approvals = Some(ap);
         let mut h = spawn(p, c);
@@ -1899,6 +1906,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_job_runs_in_the_context_folder() {
+        let dir = std::env::temp_dir().join(format!("ql-jobcwd-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        let ctx = tools::ToolCtx { cwd: dir.clone(), ..tools::ToolCtx::new(ShellKind::platform_default()) };
+        jobs::Jobs::default().start("echo here > from-job.txt".into(), ctx, Duration::from_secs(30), dir.join("logs"), ev_tx, done_tx).unwrap();
+        let mut done = false;
+        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(30), ev_rx.recv()).await {
+            if matches!(e, Event::JobUpdate(ref j) if matches!(j.status, jobs::JobStatus::Done(_))) {
+                done = true;
+                break;
+            }
+        }
+        assert!(done && dir.join("from-job.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn background_job_reports_back_and_starts_a_turn() {
         // Mock issues a foreground shell for "run"; drive the job directly via the Jobs API instead.
         let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
@@ -1906,7 +1932,7 @@ mod tests {
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         let jobs = jobs::Jobs::default();
         let dir = std::env::temp_dir().join(format!("ql-jobs-{}", new_id()));
-        let j = jobs.start("echo building; sleep 1; echo built".into(), ShellKind::platform_default(), tools::ChildEnv::default(), Duration::from_secs(30), dir.clone(), ev_tx, h.commands.clone()).unwrap();
+        let j = jobs.start("echo building; sleep 1; echo built".into(), tools::ToolCtx::new(ShellKind::platform_default()), Duration::from_secs(30), dir.clone(), ev_tx, h.commands.clone()).unwrap();
         assert_eq!(j.status, jobs::JobStatus::Running);
         // the job's completion message arrives as a Job user message and starts a turn
         let mut got_msg = false;

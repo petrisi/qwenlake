@@ -16,6 +16,29 @@ pub const MAX_OUTPUT_CHARS: usize = 30_000;
 /// core and passed to every command it starts: subagents have their own (no process-wide state).
 pub type ChildEnv = std::sync::Arc<Vec<(String, String)>>;
 
+/// Where and how tools run: the shell, the extra environment for child processes, and the
+/// working folder. Relative paths in file tools and every shell command use `cwd`, the same
+/// folder the system prompt and the command safeguard name.
+#[derive(Clone)]
+pub struct ToolCtx {
+    pub shell: ShellKind,
+    pub env: ChildEnv,
+    pub cwd: PathBuf,
+}
+
+impl ToolCtx {
+    /// Current process folder, no extra environment (tests and simple callers).
+    pub fn new(shell: ShellKind) -> Self {
+        Self { shell, env: ChildEnv::default(), cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")) }
+    }
+
+    /// `path` as given if absolute, else under `cwd`.
+    pub fn resolve(&self, path: &str) -> String {
+        let p = std::path::Path::new(path);
+        if p.is_absolute() { path.to_string() } else { self.cwd.join(p).display().to_string() }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ShellKind {
     Bash,
@@ -119,8 +142,7 @@ impl ToolOutcome {
 pub async fn execute(
     name: &str,
     arguments: &str,
-    shell: ShellKind,
-    env: &ChildEnv,
+    ctx: &ToolCtx,
     cancel: CancellationToken,
     progress: mpsc::UnboundedSender<String>,
 ) -> ToolOutcome {
@@ -132,24 +154,25 @@ pub async fn execute(
         "shell" => {
             let Some(cmd) = args["command"].as_str() else { return err("missing `command`".into()) };
             let timeout = args["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 1800);
-            run_shell(cmd, shell, env, Duration::from_secs(timeout), cancel, progress).await
+            run_shell(cmd, ctx, Duration::from_secs(timeout), cancel, progress).await
         }
         "read" => {
             let Some(path) = args["path"].as_str() else { return err("missing `path`".into()) };
-            if crate::vision::is_image(path) {
-                return match crate::vision::dimensions(path) {
+            let full = ctx.resolve(path);
+            if crate::vision::is_image(&full) {
+                return match crate::vision::dimensions(&full) {
                     Some((w, h)) => ToolOutcome {
                         output: format!("Image {path} ({w}×{h}). It is attached for you to view."),
                         is_error: false,
                         diff: None,
-                        images: vec![path.to_string()],
+                        images: vec![full],
                     },
                     None => err(format!("{path}: not a readable image")),
                 };
             }
             let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
             let limit = args["limit"].as_u64().unwrap_or(2000) as usize;
-            match tokio::fs::read(path).await {
+            match tokio::fs::read(&full).await {
                 Ok(bytes) => {
                     let text = String::from_utf8_lossy(&bytes);
                     let total = text.lines().count();
@@ -172,13 +195,13 @@ pub async fn execute(
             let (Some(path), Some(content)) = (args["path"].as_str(), args["content"].as_str()) else {
                 return err("`write` needs `path` and `content`".into());
             };
-            crate::fileops::write(path, content).await
+            crate::fileops::write(&ctx.resolve(path), content).await
         }
         "edit" => {
             let (Some(path), Some(old), Some(new)) = (args["path"].as_str(), args["old_string"].as_str(), args["new_string"].as_str()) else {
                 return err("`edit` needs `path`, `old_string` and `new_string`".into());
             };
-            crate::fileops::edit(path, old, new, args["replace_all"].as_bool().unwrap_or(false)).await
+            crate::fileops::edit(&ctx.resolve(path), old, new, args["replace_all"].as_bool().unwrap_or(false)).await
         }
         other => err(format!("unknown tool `{other}`")),
     }
@@ -190,12 +213,15 @@ fn err(msg: String) -> ToolOutcome {
 
 async fn run_shell(
     cmd: &str,
-    shell: ShellKind,
-    env: &ChildEnv,
+    ctx: &ToolCtx,
     timeout: Duration,
     cancel: CancellationToken,
     progress: mpsc::UnboundedSender<String>,
 ) -> ToolOutcome {
+    let (shell, env) = (ctx.shell, &ctx.env);
+    if !ctx.cwd.is_dir() {
+        return err(format!("working folder {} does not exist", ctx.cwd.display()));
+    }
     let mut c = match shell {
         ShellKind::Bash => {
             let mut c = tokio::process::Command::new("bash");
@@ -212,6 +238,7 @@ async fn run_shell(
     // command) does not leak into the terminal qwenlake runs in, and children cannot read its input.
     #[cfg(windows)]
     c.creation_flags(CREATE_NO_WINDOW);
+    c.current_dir(&ctx.cwd);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     #[cfg(unix)]
@@ -461,7 +488,7 @@ mod windows_spill_tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let env: ChildEnv = std::sync::Arc::new(vec![("QWENLAKE_ARTIFACTS".into(), dir.display().to_string())]);
         let args = json!({ "command": cmd }).to_string();
-        execute("shell", &args, ShellKind::Pwsh, &env, CancellationToken::new(), tx).await
+        execute("shell", &args, &ToolCtx { env, ..ToolCtx::new(ShellKind::Pwsh) }, CancellationToken::new(), tx).await
     }
 
     fn spill_path(out: &str) -> Option<std::path::PathBuf> {
@@ -503,7 +530,7 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let env: ChildEnv = std::sync::Arc::new(vec![("QWENLAKE_ARTIFACTS".into(), dir.display().to_string())]);
         let args = json!({ "command": cmd }).to_string();
-        execute("shell", &args, ShellKind::Bash, &env, CancellationToken::new(), tx).await
+        execute("shell", &args, &ToolCtx { env, ..ToolCtx::new(ShellKind::Bash) }, CancellationToken::new(), tx).await
     }
 
     fn spill_path(out: &str) -> Option<std::path::PathBuf> {
@@ -541,7 +568,7 @@ mod tests {
     #[tokio::test]
     async fn shell_runs_and_streams() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let out = execute("shell", r#"{"command":"echo a; echo b >&2; exit 3"}"#, ShellKind::Bash, &ChildEnv::default(), CancellationToken::new(), tx).await;
+        let out = execute("shell", r#"{"command":"echo a; echo b >&2; exit 3"}"#, &ToolCtx::new(ShellKind::Bash), CancellationToken::new(), tx).await;
         assert!(out.is_error);
         assert!(out.output.contains("a") && out.output.contains("b") && out.output.contains("exit code: 3"));
         assert!(rx.recv().await.is_some());
@@ -557,7 +584,7 @@ mod tests {
             c2.cancel();
         });
         let t = std::time::Instant::now();
-        let out = execute("shell", r#"{"command":"sleep 30 | cat"}"#, ShellKind::Bash, &ChildEnv::default(), cancel, tx).await;
+        let out = execute("shell", r#"{"command":"sleep 30 | cat"}"#, &ToolCtx::new(ShellKind::Bash), cancel, tx).await;
         assert!(t.elapsed() < Duration::from_secs(5));
         assert!(out.output.contains("cancelled"));
     }
@@ -573,7 +600,7 @@ mod tests {
             c2.cancel();
         });
         let t = std::time::Instant::now();
-        let out = execute("shell", r#"{"command":"sleep 30 & echo \"bg=$!\""}"#, ShellKind::Bash, &ChildEnv::default(), cancel, tx).await;
+        let out = execute("shell", r#"{"command":"sleep 30 & echo \"bg=$!\""}"#, &ToolCtx::new(ShellKind::Bash), cancel, tx).await;
         assert!(t.elapsed() < Duration::from_millis(1500), "took {:?}", t.elapsed());
         if let Some(pid) = out.output.split("bg=").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|p| p.parse::<i32>().ok()) {
             unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -591,7 +618,7 @@ mod tests {
             c2.cancel();
         });
         let t = std::time::Instant::now();
-        let out = execute("shell", r#"{"command":"setsid sleep 8 & sleep 30 | cat"}"#, ShellKind::Bash, &ChildEnv::default(), cancel, tx).await;
+        let out = execute("shell", r#"{"command":"setsid sleep 8 & sleep 30 | cat"}"#, &ToolCtx::new(ShellKind::Bash), cancel, tx).await;
         assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
         assert!(out.output.contains("cancelled"));
     }
@@ -601,7 +628,7 @@ mod tests {
         // `sleep 30 &` keeps stdout open after the shell exits; the tool must return anyway.
         let (tx, _rx) = mpsc::unbounded_channel();
         let t = std::time::Instant::now();
-        let out = execute("shell", r#"{"command":"echo started; sleep 30 & echo \"bg=$!\""}"#, ShellKind::Bash, &ChildEnv::default(), CancellationToken::new(), tx).await;
+        let out = execute("shell", r#"{"command":"echo started; sleep 30 & echo \"bg=$!\""}"#, &ToolCtx::new(ShellKind::Bash), CancellationToken::new(), tx).await;
         assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
         assert!(!out.is_error && out.output.contains("started") && out.output.contains("exit code: 0"), "{}", out.output);
         assert!(out.output.contains("still running") && out.output.contains("sleep 30"), "{}", out.output);
@@ -622,10 +649,42 @@ mod tests {
 mod output_decoding_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn shell_and_file_tools_use_the_context_folder() {
+        let dir = std::env::temp_dir().join(format!("ql-cwd-{}", crate::log::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ToolCtx { cwd: dir.clone(), ..ToolCtx::new(ShellKind::platform_default()) };
+        let run = |name: &'static str, args: Value| {
+            let ctx = ctx.clone();
+            async move {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                execute(name, &args.to_string(), &ctx, CancellationToken::new(), tx).await
+            }
+        };
+        let out = run("shell", json!({ "command": "echo here > from-shell.txt" })).await;
+        assert!(!out.is_error && dir.join("from-shell.txt").exists(), "{}", out.output);
+        let out = run("write", json!({ "path": "from-write.txt", "content": "x\n" })).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(std::fs::read_to_string(dir.join("from-write.txt")).unwrap(), "x\n");
+        let out = run("edit", json!({ "path": "from-write.txt", "old_string": "x", "new_string": "y" })).await;
+        assert!(!out.is_error, "{}", out.output);
+        let out = run("read", json!({ "path": "from-write.txt" })).await;
+        assert!(!out.is_error && out.output.contains('y'), "{}", out.output);
+        let gone = ToolCtx { cwd: dir.join("missing"), ..ctx.clone() };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let out = execute("shell", &json!({ "command": "echo hi" }).to_string(), &gone, CancellationToken::new(), tx).await;
+        assert!(out.is_error && out.output.contains("does not exist"), "{}", out.output);
+        // Absolute paths are used as given.
+        let abs = dir.join("abs.txt");
+        let out = run("write", json!({ "path": abs.display().to_string(), "content": "a" })).await;
+        assert!(!out.is_error && abs.exists(), "{}", out.output);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     async fn shell(cmd: &str) -> ToolOutcome {
         let (tx, _rx) = mpsc::unbounded_channel();
         let args = json!({ "command": cmd }).to_string();
-        execute("shell", &args, ShellKind::platform_default(), &ChildEnv::default(), CancellationToken::new(), tx).await
+        execute("shell", &args, &ToolCtx::new(ShellKind::platform_default()), CancellationToken::new(), tx).await
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! servers, `qwenlake gen video …`). Output goes to a log file; when a job ends, a message is
 //! delivered to the agent at the next step boundary (or starts a turn when idle).
 
-use crate::tools::{self, ShellKind};
+use crate::tools;
 use crate::{Command, Event};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
@@ -79,8 +79,7 @@ impl Jobs {
     }
 
     /// Start `cmd` in the background. Completion is reported with `Command::JobDone`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn start(&self, cmd: String, shell: ShellKind, env: tools::ChildEnv, timeout: Duration, log_dir: PathBuf, ev: mpsc::UnboundedSender<Event>, done: mpsc::UnboundedSender<Command>) -> Result<JobInfo, String> {
+    pub fn start(&self, cmd: String, ctx: tools::ToolCtx, timeout: Duration, log_dir: PathBuf, ev: mpsc::UnboundedSender<Event>, done: mpsc::UnboundedSender<Command>) -> Result<JobInfo, String> {
         if self.running() >= MAX_RUNNING {
             return Err(format!("{MAX_RUNNING} background jobs are already running; wait for one to finish or cancel one"));
         }
@@ -95,7 +94,7 @@ impl Jobs {
         tokio::spawn(async move {
             let (ptx, mut prx) = mpsc::unbounded_channel::<String>();
             let args = serde_json::json!({ "command": cmd, "timeout_secs": timeout.as_secs() }).to_string();
-            let run = tools::execute("shell", &args, shell, &env, cancel.clone(), ptx);
+            let run = tools::execute("shell", &args, &ctx, cancel.clone(), ptx);
             tokio::pin!(run);
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&log).ok();
             let outcome = loop {
