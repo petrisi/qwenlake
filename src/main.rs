@@ -2,6 +2,7 @@ mod config;
 mod doctor;
 mod embedcfg;
 mod historycmd;
+mod mcpcmd;
 mod mediacmd;
 mod modelscmd;
 mod skillcmd;
@@ -109,6 +110,14 @@ enum Cmd {
     Learn {
         #[command(subcommand)]
         action: historycmd::LearnCmd,
+    },
+    /// Use an MCP server for a task: list its tools, call one, disconnect (servers in mcp.json).
+    Mcp {
+        /// Another mcp.json (default: the one in qwenlake's config folder).
+        #[arg(long, global = true)]
+        config: Option<std::path::PathBuf>,
+        #[command(subcommand)]
+        what: mcpcmd::McpCmd,
     },
     /// Web search, page scraping and image search (serper.dev; key in SERPER_API_KEY).
     Web {
@@ -290,6 +299,15 @@ async fn real_main() -> anyhow::Result<()> {
         }
         Some(Cmd::Learn { action }) => historycmd::learn(action, &s.cfg),
         Some(Cmd::Web { what }) => webcmd::run(what).await,
+        Some(Cmd::Mcp { config, what }) => {
+            let code = mcpcmd::run(what, mcpcmd::Opts { config }).await?;
+            if code != 0 {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Some(Cmd::Gen { what }) => mediacmd::generate(what, &s.media()?).await,
         Some(Cmd::Tts { text, file, voice, format, rate, instruction, out }) => mediacmd::tts(&s.media()?, text, file, voice, format, rate, instruction, out).await,
         Some(Cmd::Asr { file, language }) => mediacmd::asr(&s.media()?, file, language).await,

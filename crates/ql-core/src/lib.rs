@@ -243,6 +243,8 @@ struct Agent {
     generic_task_vecs: Option<Vec<Vec<f32>>>,
     /// Environment for the commands this agent runs (its own session id, artifacts dir, …).
     child_env: tools::ChildEnv,
+    /// Approval channel for `qwenlake mcp` run by this agent's commands (stops with the core).
+    approval_endpoint: Option<ql_mcp::approval::Endpoint>,
     jobs: jobs::Jobs,
     /// Finished-job messages waiting to be delivered.
     job_queue: VecDeque<String>,
@@ -318,6 +320,7 @@ impl Agent {
             embedder,
             generic_task_vecs: None,
             child_env: tools::ChildEnv::default(),
+            approval_endpoint: None,
             jobs: jobs::Jobs::default(),
             job_queue: VecDeque::new(),
         }
@@ -466,6 +469,40 @@ impl Agent {
     }
 
     /// Background: pull the knowledge repo, digest earlier sessions, open the history index.
+    /// Lets `qwenlake mcp` (a child of this agent's shell) ask this agent's user: a local
+    /// endpoint whose address and token go into the child environment. Without approvals (no
+    /// UI) there is none, and `qwenlake mcp` refuses untrusted servers.
+    fn start_approval_endpoint(&mut self) {
+        let Some(ap) = self.cfg.approvals.clone() else { return };
+        if self.approval_endpoint.is_none() {
+            let agent = self.cfg.metadata.get("agent_name").and_then(|a| a.as_str()).unwrap_or("main").to_string();
+            let ep = ql_mcp::approval::listen(move |r: ql_mcp::approval::Request| {
+                let (ap, agent) = (ap.clone(), agent.clone());
+                async move {
+                    // An empty key (trust, changed tool definition) is never remembered for the session.
+                    let remember = !r.key.is_empty();
+                    let key = if remember { r.key } else { format!("mcp-once:{}", new_id()) };
+                    let v = safety::Verdict { level: safety::Level::Confirm, reason: r.reason, key };
+                    match ap.ask(&r.summary, &v, &agent, std::time::Duration::from_secs(300)).await {
+                        safety::Decision::Once => ql_mcp::approval::Answer::Once,
+                        safety::Decision::Session if remember => ql_mcp::approval::Answer::Session,
+                        safety::Decision::Session => ql_mcp::approval::Answer::Once,
+                        safety::Decision::Deny => ql_mcp::approval::Answer::Deny,
+                    }
+                }
+            });
+            match ep {
+                Ok(ep) => self.approval_endpoint = Some(ep),
+                Err(e) => self.emit(Event::Notice(format!("MCP approval channel unavailable: {e}"))),
+            }
+        }
+        if let Some(ep) = &self.approval_endpoint {
+            let mut env = (*self.child_env).clone();
+            env.extend(ep.env());
+            self.child_env = std::sync::Arc::new(env);
+        }
+    }
+
     fn start_memory(&mut self) {
         self.child_env = std::sync::Arc::new(vec![
             ("QWENLAKE_SESSION_ID".into(), self.log.id.clone()),
@@ -482,6 +519,7 @@ impl Agent {
                     .to_string(),
             ),
         ]);
+        self.start_approval_endpoint();
         let Some(mc) = self.cfg.memory.clone() else { return };
         let (provider, ev, mem, current) = (self.provider.clone(), self.ev.clone(), self.memory.clone(), self.log.id.clone());
         tokio::spawn(async move {
@@ -1309,6 +1347,25 @@ impl Agent {
                 self.run_skill_call(call);
                 continue;
             }
+            if call.name == "write" || call.name == "edit" {
+                let path = serde_json::from_str::<serde_json::Value>(&call.arguments).ok().and_then(|a| a["path"].as_str().map(String::from)).unwrap_or_default();
+                let v = safety::check_file_write(&path);
+                if self.cfg.safety.is_some() && v.level != safety::Level::Allow {
+                    match self.confirm(&format!("{} {path}", call.name), v).await {
+                        Guard::Run => {}
+                        Guard::Refused(msg) => {
+                            self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
+                            self.record(Entry::ToolResult { id: new_id(), call_id: call.id.clone(), name: call.name.clone(), output: msg.clone(), is_error: true, diff: None, images: vec![] });
+                            self.emit(Event::ToolFinished { call_id: call.id, is_error: true, output: msg, diff: None });
+                            continue;
+                        }
+                        Guard::Cancelled => {
+                            self.pause_queue_after_cancel();
+                            return false;
+                        }
+                    }
+                }
+            }
             if call.name == "shell" {
                 match self.guard_shell(&call).await {
                     Guard::Run if serde_json::from_str::<serde_json::Value>(&call.arguments).ok().is_some_and(|a| a["background"] == true) => {
@@ -1438,36 +1495,38 @@ impl Agent {
                     v.reason
                 ))
             }
-            safety::Level::Confirm => {
-                let Some(ap) = self.cfg.approvals.clone() else {
-                    return Guard::Refused(format!("Not run: {} needs the user's confirmation, which is not available here.", v.reason));
-                };
-                if ap.allowed_for_session(&v.key) {
-                    return Guard::Run;
-                }
-                let agent = self.cfg.metadata.get("agent_name").and_then(|a| a.as_str()).unwrap_or("main").to_string();
-                self.emit(Event::State(AgentState::RunningTool("awaiting your approval".into())));
-                let ask = ap.ask(cmd, &v, &agent, std::time::Duration::from_secs(300));
-                tokio::pin!(ask);
-                let decision = loop {
-                    tokio::select! {
-                        d = &mut ask => break Some(d),
-                        c = self.cmd_rx.recv() => match c {
-                            None => { self.shutdown = true; break None; }
-                            Some(c) => if let Busy::Cancel = self.handle(c) { break None; },
-                        },
-                    }
-                };
-                match decision {
-                    None => Guard::Cancelled,
-                    Some(safety::Decision::Deny) => Guard::Refused(format!(
-                        "DENIED by the user: {}. The command was not run. Do not retry it or work around it; choose another \
-                         approach or ask the user what they want.",
-                        v.reason
-                    )),
-                    Some(_) => Guard::Run,
-                }
+            safety::Level::Confirm => self.confirm(cmd, v).await,
+        }
+    }
+
+    /// Ask the user about a command or file change the safeguard flagged.
+    async fn confirm(&mut self, cmd: &str, v: safety::Verdict) -> Guard {
+        let Some(ap) = self.cfg.approvals.clone() else {
+            return Guard::Refused(format!("Not run: {} needs the user's confirmation, which is not available here.", v.reason));
+        };
+        if ap.allowed_for_session(&v.key) {
+            return Guard::Run;
+        }
+        let agent = self.cfg.metadata.get("agent_name").and_then(|a| a.as_str()).unwrap_or("main").to_string();
+        self.emit(Event::State(AgentState::RunningTool("awaiting your approval".into())));
+        let ask = ap.ask(cmd, &v, &agent, std::time::Duration::from_secs(300));
+        tokio::pin!(ask);
+        let decision = loop {
+            tokio::select! {
+                d = &mut ask => break Some(d),
+                c = self.cmd_rx.recv() => match c {
+                    None => { self.shutdown = true; break None; }
+                    Some(c) => if let Busy::Cancel = self.handle(c) { break None; },
+                },
             }
+        };
+        match decision {
+            None => Guard::Cancelled,
+            Some(safety::Decision::Deny) => Guard::Refused(format!(
+                "DENIED by the user: {}. It was not done. Do not retry it or work around it; choose another                  approach or ask the user what they want.",
+                v.reason
+            )),
+            Some(_) => Guard::Run,
         }
     }
 
@@ -1674,6 +1733,47 @@ mod tests {
             h.commands.send(Command::Shutdown).unwrap();
             let _ = h.task.await;
             let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_approval_channel_reaches_the_users_prompt() {
+        async fn shell_line(h: &mut CoreHandle, prompt: &str, prefix: &str) -> String {
+            h.commands.send(Command::Submit(prompt.into())).unwrap();
+            while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(20), h.events.recv()).await {
+                if let Event::ToolFinished { output, .. } = e {
+                    return output.lines().find_map(|l| l.strip_prefix(prefix).map(|s| s.trim().to_string())).unwrap_or_default();
+                }
+            }
+            String::new()
+        }
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+        // Without approvals (no UI): no channel, so `qwenlake mcp` will refuse untrusted servers.
+        let mut plain = spawn(p.clone(), cfg());
+        assert_eq!(shell_line(&mut plain, "show-approval", "APPROVAL=").await, "");
+        // With approvals: the shell sees an address and token, and a request shows the prompt.
+        let (ap, mut rx) = safety::Approvals::new();
+        let mut c = cfg();
+        c.approvals = Some(ap);
+        let mut h = spawn(p, c);
+        let seen = shell_line(&mut h, "show-approval", "APPROVAL=").await;
+        let (addr, token) = seen.split_once(' ').expect("address and token");
+        assert!(addr.starts_with("127.0.0.1:") && token.len() == 64, "{seen}");
+        let ask = tokio::spawn({
+            let (addr, token) = (addr.to_string(), token.to_string());
+            async move { ql_mcp::approval::ask_at(&addr, &token, "qwenlake mcp call blender get_scene_info {}", "not trusted", "mcp:abc").await }
+        });
+        let req = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(req.command, "qwenlake mcp call blender get_scene_info {}");
+        req.respond.send(safety::Decision::Session).unwrap();
+        assert_eq!(ask.await.unwrap().unwrap(), ql_mcp::approval::Answer::Session);
+        // "a" was remembered for this server's key: the next request doesn't reach the prompt.
+        let again = ql_mcp::approval::ask_at(addr, token, "qwenlake mcp call blender x {}", "not trusted", "mcp:abc").await.unwrap();
+        assert_eq!(again, ql_mcp::approval::Answer::Session);
+        assert!(rx.try_recv().is_err());
+        for h in [plain, h] {
+            h.commands.send(Command::Shutdown).unwrap();
+            let _ = h.task.await;
         }
     }
 

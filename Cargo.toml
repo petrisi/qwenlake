@@ -20,6 +20,7 @@ default = ["audio"]
 audio = ["ql-tui/audio"]
 
 [dependencies]
+base64 = "0.23.1"
 anyhow = "1.0.105"
 chrono = "0.4.45"
 clap = { version = "4.6.10", features = ["derive"] }
@@ -27,6 +28,7 @@ dirs = "7.0.0"
 futures = "0.3.34"
 ql-core = { version = "0.1.0", path = "crates/ql-core" }
 ql-embed = { version = "0.1.0", path = "crates/ql-embed" }
+ql-mcp = { version = "0.1.0", path = "crates/ql-mcp" }
 ql-media = { version = "0.1.0", path = "crates/ql-media" }
 ql-memory = { version = "0.1.0", path = "crates/ql-memory" }
 ql-provider = { version = "0.1.0", path = "crates/ql-provider" }
@@ -43,3 +45,6 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 [profile.release]
 lto = "thin"
 strip = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -85,6 +85,9 @@ impl Provider for MockProvider {
             } else if last_user.contains("show-session") {
                 // Session-env tests: print the session id the shell tool sees.
                 Some(if cfg!(windows) { "'SESSION=' + $env:QWENLAKE_SESSION_ID".to_string() } else { "echo \"SESSION=$QWENLAKE_SESSION_ID\"".to_string() })
+            } else if last_user.contains("show-approval") {
+                // MCP approval tests: print the approval channel the shell tool sees.
+                Some(if cfg!(windows) { "'APPROVAL=' + $env:QWENLAKE_APPROVAL + ' ' + $env:QWENLAKE_APPROVAL_TOKEN".to_string() } else { "echo \"APPROVAL=$QWENLAKE_APPROVAL $QWENLAKE_APPROVAL_TOKEN\"".to_string() })
             } else if last_user.contains("guard-block") {
                 Some("mkfs.qwenlake-test /nonexistent-qwenlake-device".to_string())
             } else {

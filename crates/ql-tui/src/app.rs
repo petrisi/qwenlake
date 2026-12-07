@@ -1035,7 +1035,11 @@ impl App {
         let input_w = area.width.saturating_sub(4) as usize;
         let (ed_lines, cursor) = self.editor.layout(input_w.max(1));
         let queue_h = if self.queue.is_empty() && self.attachments.is_empty() { 0 } else { 1 };
-        let approval_h: u16 = if self.approvals.is_empty() { 0 } else { 6 };
+        // A multi-line reason (an MCP tool-definition diff) gets up to 15 lines.
+        let approval_h: u16 = match self.approvals.front() {
+            None => 0,
+            Some(r) => 5 + r.reason.lines().count().clamp(1, 15) as u16,
+        };
         let input_h = (ed_lines.len().clamp(1, 8) + 2) as u16;
 
         let rows = Layout::default()
@@ -1499,7 +1503,12 @@ impl App {
         let w = inner.width as usize;
         let cmd: String = req.command.replace('\n', " ⏎ ").chars().take(w.saturating_sub(4) * 2).collect();
         let mut lines: Vec<Line> = wrap(&format!("$ {cmd}"), w).into_iter().take(2).map(|l| Line::styled(l, Style::default().fg(CODE).add_modifier(Modifier::BOLD))).collect();
-        lines.push(Line::styled(req.reason.chars().take(w).collect::<String>(), Style::default().fg(WARN)));
+        let reason: Vec<&str> = req.reason.lines().collect();
+        for (i, l) in reason.iter().take(15).enumerate() {
+            let text: String = if i == 14 && reason.len() > 15 { format!("… {} more lines", reason.len() - 14) } else { l.chars().take(w).collect() };
+            let color = if l.starts_with("+ ") { OK } else if l.starts_with("- ") { ERR } else { WARN };
+            lines.push(Line::styled(text, Style::default().fg(color)));
+        }
         lines.push(Line::from(vec![
             Span::styled(" y ", Style::default().fg(Color::Black).bg(OK)),
             Span::raw(" allow once   "),
