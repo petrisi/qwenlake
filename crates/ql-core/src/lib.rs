@@ -1140,6 +1140,9 @@ impl Agent {
     fn start_embeddings(&mut self) {
         let Some(ec) = self.cfg.embeddings.clone() else { return };
         let (ev, slot, tx, mem, lib) = (self.ev.clone(), self.embedder.clone(), self.cmd_tx.clone(), self.memory.clone(), self.library.clone());
+        // Without memory (--mock, memory off) the history index never opens: don't wait for it.
+        // A blocking task that keeps waiting also holds up the runtime shutdown at exit.
+        let has_memory = self.cfg.memory.is_some();
         tokio::task::spawn_blocking(move || {
             let emb = match embeddings::load(&ec, |n| {
                 let _ = ev.send(Event::Notice(n));
@@ -1164,7 +1167,7 @@ impl Agent {
                 }
             }
             // The history index opens in another background task; wait for it briefly.
-            for _ in 0..240 {
+            for _ in 0..if has_memory { 240 } else { 0 } {
                 if let Ok(mut g) = mem.lock() {
                     if let Some(m) = g.as_mut() {
                         if let Err(e) = embeddings::attach_memory(m, &emb) {
