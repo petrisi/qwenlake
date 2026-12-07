@@ -47,6 +47,13 @@ pub fn summarize(path: &Path) -> Option<SessionSummary> {
 }
 
 /// All sessions in `dir`, most recently modified first. Sessions without user turns are skipped.
+impl SessionSummary {
+    /// A subagent's own log (role=subagent): not a conversation to continue or list by default.
+    pub fn is_subagent(&self) -> bool {
+        self.role.as_deref() == Some("subagent")
+    }
+}
+
 pub fn list(dir: &Path) -> Vec<SessionSummary> {
     let mut v: Vec<SessionSummary> = std::fs::read_dir(dir)
         .into_iter()
@@ -61,13 +68,15 @@ pub fn list(dir: &Path) -> Vec<SessionSummary> {
     v
 }
 
-/// Latest session started in `cwd`.
+/// Latest session started in `cwd` (`-c`), not counting subagents' logs: a subagent that ran
+/// last would otherwise be "continued" instead of the user's conversation.
 pub fn latest_for_cwd(dir: &Path, cwd: &Path) -> Option<SessionSummary> {
     let cwd = cwd.display().to_string();
-    list(dir).into_iter().find(|s| s.cwd == cwd)
+    list(dir).into_iter().find(|s| s.cwd == cwd && !s.is_subagent())
 }
 
-/// Session whose id starts with `prefix` (must be unambiguous).
+/// Session whose id starts with `prefix` (must be unambiguous). Subagents' logs included: an
+/// explicit id may name one.
 pub fn find(dir: &Path, prefix: &str) -> Result<SessionSummary, String> {
     let m: Vec<SessionSummary> = list(dir).into_iter().filter(|s| s.id.starts_with(prefix)).collect();
     match m.len() {

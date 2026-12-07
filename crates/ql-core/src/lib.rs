@@ -236,6 +236,9 @@ struct Agent {
     memory: Arc<std::sync::Mutex<Option<ql_memory::Memory>>>,
     digested_turns: Arc<std::sync::atomic::AtomicUsize>,
     digest_running: Arc<std::sync::atomic::AtomicBool>,
+    /// Turn count at the last failed digest: idle retries wait for new turns (a failing provider
+    /// would otherwise get the whole transcript again every idle period).
+    digest_failed_at: Arc<std::sync::atomic::AtomicUsize>,
     history_hinted: bool,
     project: String,
     embedder: Arc<std::sync::RwLock<Option<Arc<ql_embed::Embedder>>>>,
@@ -315,6 +318,7 @@ impl Agent {
             memory: Default::default(),
             digested_turns: Default::default(),
             digest_running: Default::default(),
+            digest_failed_at: Default::default(),
             history_hinted: false,
             project: String::new(),
             embedder,
@@ -427,7 +431,7 @@ impl Agent {
                 self.emit(Event::State(AgentState::Idle));
                 continue;
             }
-            let wait_digest = idle.filter(|_| self.needs_digest());
+            let wait_digest = idle.filter(|_| self.needs_digest() && idle_retry_due(self.turns(), self.digest_failed_at.load(std::sync::atomic::Ordering::Relaxed)));
             let cmd = match wait_digest {
                 Some(d) => match tokio::time::timeout(d, self.cmd_rx.recv()).await {
                     Ok(c) => c,
@@ -459,6 +463,8 @@ impl Agent {
             .count()
     }
 
+    /// Digest due (any trigger): enough turns, more than the last digest covered, none running.
+    /// The idle trigger additionally needs `idle_retry_due`; the exit digest doesn't.
     fn needs_digest(&self) -> bool {
         let t = self.turns();
         self.cfg.memory.as_ref().is_some_and(|m| m.digests)
@@ -582,8 +588,15 @@ impl Agent {
     /// Idle: write or refresh this session's digest in the background.
     fn spawn_session_digest(&mut self) {
         let (Some(mc), Some(path)) = (self.cfg.memory.clone(), self.log.path.clone()) else { return };
-        let (provider, ev, done, running, mem, emb) =
-            (self.provider.clone(), self.ev.clone(), self.digested_turns.clone(), self.digest_running.clone(), self.memory.clone(), self.embedder.clone());
+        let (provider, ev, done, running, mem, emb, failed_at) = (
+            self.provider.clone(),
+            self.ev.clone(),
+            self.digested_turns.clone(),
+            self.digest_running.clone(),
+            self.memory.clone(),
+            self.embedder.clone(),
+            self.digest_failed_at.clone(),
+        );
         running.store(true, std::sync::atomic::Ordering::Relaxed);
         tokio::spawn(async move {
             if let Some(info) = ql_memory::read_session(&path) {
@@ -610,6 +623,7 @@ impl Agent {
                         .await;
                     }
                     Err(e) => {
+                        failed_at.store(info.turns, std::sync::atomic::Ordering::Relaxed);
                         let _ = ev.send(Event::Notice(format!("session digest failed: {e}")));
                     }
                 }
@@ -1661,6 +1675,13 @@ fn hostname() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// Idle digest after a failure: only once the session has new turns. A failed digest otherwise
+/// sends the whole transcript to the provider again every idle period (`failed_at` is 0 when no
+/// digest has failed).
+fn idle_retry_due(turns: usize, failed_at: usize) -> bool {
+    turns > failed_at
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1816,6 +1837,35 @@ mod tests {
         let evs = collect_until_idle(&mut h, 0).await;
         let queued = evs.iter().any(|e| matches!(e, Event::UserMessage { source: UserSource::Queued, text, .. } if text == "also this"));
         assert!(queued, "queued message should be injected at the step boundary");
+    }
+
+    #[tokio::test]
+    async fn continue_skips_subagent_sessions_but_find_keeps_them() {
+        let dir = std::env::temp_dir().join(format!("ql-sess-sub-{}", new_id()));
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+        let mut c = cfg();
+        c.sessions_dir = Some(dir.clone());
+        let mut h = spawn(p.clone(), c.clone());
+        h.commands.send(Command::Submit("main question".into())).unwrap();
+        collect_until_idle(&mut h, 1).await;
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+        tokio::time::sleep(Duration::from_millis(20)).await; // the subagent's log is newer
+        let mut sc = c.clone();
+        sc.metadata.insert("role".into(), serde_json::json!("subagent"));
+        let mut h = spawn(p, sc);
+        h.commands.send(Command::Submit("subagent task".into())).unwrap();
+        collect_until_idle(&mut h, 1).await;
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+
+        let all = sessions::list(&dir);
+        assert_eq!(all.len(), 2);
+        assert!(all[0].is_subagent(), "newest is the subagent's");
+        let latest = sessions::latest_for_cwd(&dir, &c.cwd).expect("a session to continue");
+        assert_eq!(latest.first_user, "main question");
+        assert_eq!(sessions::find(&dir, &all[0].id[..8]).unwrap().first_user, "subagent task");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2011,6 +2061,13 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, Event::Notice(n) if n.contains("retrying (1/2)"))));
         assert!(evs.iter().any(|e| matches!(e, Event::TextDelta(t) if t == "complete answer")));
         assert!(!evs.iter().any(|e| matches!(e, Event::Error(_))));
+    }
+
+    #[test]
+    fn failed_idle_digest_waits_for_new_turns() {
+        assert!(idle_retry_due(4, 0), "no failure yet: due");
+        assert!(!idle_retry_due(4, 4), "failed at 4 turns, still 4: not again");
+        assert!(idle_retry_due(5, 4), "a new turn since the failure: due");
     }
 
     #[tokio::test]

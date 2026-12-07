@@ -20,7 +20,7 @@ pub struct Row<'a> {
 
 impl Picker {
     pub fn open(sessions_dir: &std::path::Path, knowledge: &std::path::Path, current: &str) -> Self {
-        let all: Vec<SessionSummary> = ql_core::sessions::list(sessions_dir).into_iter().filter(|s| s.role.as_deref() != Some("subagent") && s.id != current).collect();
+        let all: Vec<SessionSummary> = ql_core::sessions::list(sessions_dir).into_iter().filter(|s| !s.is_subagent() && s.id != current).collect();
         let digests = ql_memory::files::digest_files(knowledge)
             .into_iter()
             .filter_map(|p| p.file_stem().and_then(|s| s.to_string_lossy().get(11..).map(String::from)).map(|id| (id, p.clone())))

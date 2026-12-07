@@ -93,6 +93,9 @@ enum Cmd {
         /// Only sessions started in the current directory.
         #[arg(long)]
         here: bool,
+        /// Also subagents' own session logs (hidden by default).
+        #[arg(long)]
+        all: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -283,10 +286,10 @@ async fn real_main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Some(Cmd::Sessions { here, limit }) => {
+        Some(Cmd::Sessions { here, all, limit }) => {
             let Some(dir) = s.cfg.sessions_dir.clone().or_else(ql_core::default_sessions_dir) else { return Ok(()) };
             let cwd = std::env::current_dir()?.display().to_string();
-            for x in ql_core::sessions::list(&dir).into_iter().filter(|x| !here || x.cwd == cwd).take(limit) {
+            for x in ql_core::sessions::list(&dir).into_iter().filter(|x| (!here || x.cwd == cwd) && (all || !x.is_subagent())).take(limit) {
                 let first: String = x.first_user.chars().take(60).collect();
                 let name = x.agent_name.map(|n| format!(" [{n}]")).unwrap_or_default();
                 println!("{}  {}  {:>3} msgs  {:<18} {}{}  — {}", &x.id, x.created, x.turns, x.model, x.cwd, name, first);

@@ -18,9 +18,11 @@ fn patterns() -> &'static Vec<(Regex, &'static str)> {
             (r"\bglpat-[A-Za-z0-9_\-]{20,}", "[REDACTED GITLAB TOKEN]"),
             // Authorization headers
             (r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{16,}", "$1 [REDACTED]"),
-            // key=value / key: value secrets
+            // key=value / key: value secrets. The key name may have word chunks joined by `_` or `-`
+            // before and after it (DB_PASSWORD, POSTGRES_PASSWORD, aws_secret_access_key,
+            // github-token): `_` is a word character, so `\b` alone can't see `PASSWORD` in them.
             (
-                r#"(?i)\b((?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|client[_-]?secret|token|auth[_-]?token|passw(?:or)?d|pwd)["']?\s*[:=]\s*)["']?[^\s"'&,;]{6,}["']?"#,
+                r#"(?i)\b((?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|client[_-]?secret|token|auth[_-]?token|passw(?:or)?d|pwd)(?:[_-][a-z0-9]+)*["']?\s*[:=]\s*)["']?[^\s"'&,;]{6,}["']?"#,
                 "${1}[REDACTED]",
             ),
             // URLs with embedded credentials
@@ -61,5 +63,35 @@ mod tests {
         assert!(r.contains("https://user:[REDACTED]@github.com"));
         // ordinary text untouched
         assert_eq!(redact("mount -t nfs4 nas01:/export /mnt"), "mount -t nfs4 nas01:/export /mnt");
+    }
+
+    #[test]
+    fn masks_prefixed_and_suffixed_key_names() {
+        for (line, leak) in [
+            ("DB_PASSWORD=Sup3rSecretValue", "Sup3rSecret"),
+            ("POSTGRES_PASSWORD: hunter2hunter2", "hunter2"),
+            ("aws_secret_access_key = wJalrXUtnFEMI/K7MDENG", "wJalrXUt"),
+            ("export GITHUB_TOKEN=abcdef123456789", "abcdef1234"),
+            ("SMTP_PASSWD='p4ssw0rd!x'", "p4ssw0rd"),
+            ("my-api-key: zzzzzz999999", "zzzzzz999"),
+            (r#"{"db_password": "correcthorsebattery"}"#, "correcthorse"),
+        ] {
+            let r = redact(line);
+            assert!(!r.contains(leak), "leaked {leak}: {r}");
+            assert!(r.contains("[REDACTED]"), "not masked: {r}");
+        }
+    }
+
+    #[test]
+    fn leaves_lookalikes_and_short_values_alone() {
+        for line in [
+            "max_tokens: 4096",           // `tokens`, not `token`
+            "OLDPWD=/home/u",             // no separator before PWD
+            "DB_PASSWORD=short",          // fewer than 6 characters
+            "password_policy is strict",  // no `=` or `:` after the name
+            "the token was rotated",
+        ] {
+            assert_eq!(redact(line), line, "changed: {line}");
+        }
     }
 }
