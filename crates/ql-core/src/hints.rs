@@ -37,6 +37,9 @@ pub const GENERIC_TASKS: &[&str] = &[
     "list the tools and skills you have",
     "run the tests and fix the failures",
     "run a long task in the background",
+    "delete a folder and everything in it",
+    "clean up old files to free some space",
+    "copy or move these files to another folder",
 ];
 
 #[derive(Debug, Clone, Copy)]
