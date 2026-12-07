@@ -35,7 +35,13 @@ the build ends in about a hundred `LNK2019`/`LNK2001` errors from `libort_sys` s
 `unresolved external symbol __std_find_trivial_1` or `__std_minmax_element_8`. Install the VS 2022
 Build Tools with the C++ workload (`winget install Microsoft.VisualStudio.2022.BuildTools --override
 "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`); Rust uses the
-newest installed Visual Studio, so VS 2019 can stay.
+newest Visual Studio that has the C++ tools, so VS 2019 can stay. A VS 2022 *without* the C++
+workload doesn't count: the build quietly uses VS 2019 and fails as above. Check with
+`vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property
+installationPath` (in `%ProgramFiles(x86)%\Microsoft Visual Studio\Installer`). To add the tools
+to an existing VS 2022: `setup.exe modify --installPath <VS 2022 folder> --add
+Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.26100 --passive`
+(`setup.exe` is in the same Installer folder).
 
 `cargo install` on Windows copies only `qwenlake.exe`; it then uses the VC++ runtime and
 `DirectML.dll` installed in Windows. Current Windows 11 has a recent enough DirectML; **Windows 10
