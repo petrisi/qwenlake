@@ -25,13 +25,23 @@ pub fn unified_diff(path: &str, old: &str, new: &str) -> (String, DiffStats) {
 
 /// Replace `path`'s content without ever leaving it half-written: write a temporary file next to
 /// it, flush it to disk, then rename it over the original (a crash or a full disk leaves the
-/// original as it was). A symlink is written through to its target and stays a link; Unix
-/// permissions are kept. Where the file can't be replaced (Windows: another program holds it
-/// open; Unix: it has other hard links) it is written in place and the returned note says so.
+/// original as it was). A symlink is written through to its target and stays a link (a dangling
+/// one gets its target created); Unix permissions are kept. Where the file can't be replaced
+/// faithfully (Windows: another program holds it open; Unix: other hard links, or another owner
+/// or group than a new file would get) it is written in place and the returned note says so.
+/// Not carried over to the replacement: extended attributes, POSIX ACLs and SELinux labels
+/// (a new file gets its folder's defaults), and on Windows explicit per-file ACLs.
 pub fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<Option<&'static str>> {
     use std::io::Write;
     let target = match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        Ok(m) if m.file_type().is_symlink() => match std::fs::canonicalize(path) {
+            Ok(t) => t,
+            // Dangling link: create its target (as a plain write would), never replace the link.
+            Err(_) => {
+                let l = std::fs::read_link(path)?;
+                if l.is_absolute() { l } else { path.parent().unwrap_or(Path::new(".")).join(l) }
+            }
+        },
         _ => path.to_path_buf(),
     };
     let meta = std::fs::metadata(&target).ok();
@@ -51,22 +61,44 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<Option<&'sta
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{name}.ql-tmp-{}-{n}", std::process::id()));
+    // Ok(true): the replacement would get another owner or group than the file has (someone
+    // else's file in a shared folder, a setgid folder): don't replace it.
     let staged = (|| {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(content)?;
         f.sync_all()?;
         #[cfg(unix)]
         if let Some(m) = &meta {
+            use std::os::unix::fs::MetadataExt;
+            let t = f.metadata()?;
+            if t.uid() != m.uid() || t.gid() != m.gid() {
+                return Ok(true);
+            }
             std::fs::set_permissions(&tmp, m.permissions())?;
         }
-        Ok::<_, std::io::Error>(())
+        Ok::<_, std::io::Error>(false)
     })();
-    if let Err(e) = staged {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    match staged {
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(true) => {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&target, content)?;
+            return Ok(Some("written in place: the file belongs to another user or group, which replacing it would change"));
+        }
+        Ok(false) => {}
     }
     match std::fs::rename(&tmp, &target) {
-        Ok(()) => Ok(None),
+        Ok(()) => {
+            // Make the rename itself durable (Unix: the folder entry).
+            #[cfg(unix)]
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+            Ok(None)
+        }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             if meta.is_none() {
@@ -319,6 +351,12 @@ mod tests {
         let w = write(&p, "both\n").await;
         assert!(w.output.contains("hard links"), "{}", w.output);
         assert_eq!(std::fs::read_to_string(&hard).unwrap(), "both\n");
+        // a dangling symlink: its target is created, the link stays a link
+        let dangling = Path::new(&p).with_file_name("dangling.txt");
+        std::os::unix::fs::symlink("made-by-write.txt", &dangling).unwrap();
+        assert!(!write(dangling.to_str().unwrap(), "created\n").await.is_error);
+        assert!(std::fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(Path::new(&p).with_file_name("made-by-write.txt")).unwrap(), "created\n");
     }
 
     #[cfg(windows)]
