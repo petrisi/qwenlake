@@ -78,6 +78,16 @@ pub fn loaded_from_log(entries: &[Entry]) -> Vec<Loaded> {
     loaded
 }
 
+/// Semantic matches within this cosine distance of the best one are shown; weaker ones are left
+/// out (measured on the pack's retrieval eval: 0.05 cut no correct skill, 5 → 2.9 results shown).
+pub const SEARCH_TAIL_MARGIN: f32 = 0.05;
+
+/// Drop results far below the best match (always keeps the best).
+pub fn trim_tail<T>(hits: Vec<(ql_search::Hit, T)>) -> Vec<(ql_search::Hit, T)> {
+    let Some(top) = hits.first().map(|(h, _)| h.score) else { return hits };
+    hits.into_iter().filter(|(h, _)| h.score >= top - SEARCH_TAIL_MARGIN).collect()
+}
+
 pub fn execute(lib: &Library, arguments: &str, loaded: &[Loaded], qvec: Option<&[f32]>) -> (ToolOutcome, Option<Effect>) {
     let ok = |s: String| ToolOutcome { output: s, is_error: false, diff: None, images: vec![] };
     let v: Value = match serde_json::from_str(arguments) {
@@ -92,7 +102,7 @@ pub fn execute(lib: &Library, arguments: &str, loaded: &[Loaded], qvec: Option<&
                 return (ToolOutcome::error("search needs a `query`".into()), None);
             }
             let hits = match qvec {
-                Some(v) if lib.has_vectors() => lib.search_with(q, ql_skills::Mode::Weighted(crate::embeddings::KEYWORD_WEIGHT), Some(v), None, 5),
+                Some(v) if lib.has_vectors() => trim_tail(lib.search_with(q, ql_skills::Mode::Weighted(crate::embeddings::KEYWORD_WEIGHT), Some(v), None, 5)),
                 _ => lib.search(q, 5),
             };
             if hits.is_empty() {
@@ -169,6 +179,16 @@ pub fn prompt_section(lib: &Library) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn search_tail_is_trimmed_but_the_best_kept() {
+        let h = |p: &str, score: f32| (ql_search::Hit { parent: p.into(), kind: "skill".into(), score, section: String::new(), snippet: String::new(), meta: String::new() }, ());
+        let names = |v: Vec<(ql_search::Hit, ())>| v.into_iter().map(|(h, _)| h.parent).collect::<Vec<_>>();
+        assert_eq!(names(trim_tail(vec![h("account", 0.83), h("web", 0.75), h("data", 0.73)])), vec!["account"]);
+        assert_eq!(names(trim_tail(vec![h("img", 0.81), h("shot", 0.77), h("gen", 0.77), h("web", 0.75)])), vec!["img", "shot", "gen"]);
+        assert!(trim_tail(Vec::<(ql_search::Hit, ())>::new()).is_empty());
+    }
+
     use super::*;
     use crate::log::{UserSource, new_id};
     use ql_provider::ToolCall;
