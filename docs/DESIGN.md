@@ -302,6 +302,15 @@ Prototypes:
 
 ## 11. Backlog
 
+- **API key in shell commands' environment** (harness review 2026-12-07, F1; decided: no change for now).
+  `QWENLAKE_API_KEY` (and `SERPER_API_KEY`) are inherited by every shell command, so `env` dumps,
+  tools that print their environment and install scripts can see them. Same-user code can read the
+  key from `~/.bashrc` anyway, so removing it only prevents accidental exposure. Option if wanted:
+  drop the keys from child environments; `qwenlake` subcommands started by the agent (e.g. `tts`,
+  image generation) get the key from the parent through a per-session local channel; suggest a
+  0600 key file or the desktop keyring instead of `~/.bashrc`. Session logs and learnings are
+  already redacted (`ql-memory/src/redact.rs`).
+
 QwenCloud CLI integration done 2026-12-05:
 built-in `qwencloud-account` skill (own content adapted from QwenCloud/qwencloud-ai, Apache-2.0), quota in
 the status bar via `qwencloud subscription status` (2026-12-06: `usage summary` reports zeros for Individual plans), generic `safety_confirm` rules + built-in account rules.
