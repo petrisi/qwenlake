@@ -31,7 +31,10 @@ npm install -g @qwencloud/qwencloud-cli
 
 If npm reports a permission error, do not use sudo on your own: tell the user, and suggest a
 user-level npm prefix (`npm config set prefix ~/.npm-global` and add `~/.npm-global/bin` to PATH)
-or let them install it themselves. Afterwards check with `qwencloud version`.
+or let them install it themselves. On Windows global packages already go to the user's
+`%APPDATA%
+pm` (on PATH after the Node.js install), so permission errors are rare there: if
+`qwencloud` isn't found after installing, a new terminal or that folder on PATH fixes it. Afterwards check with `qwencloud version`.
 
 ## 3. Authentication
 
@@ -44,7 +47,7 @@ qwenlake prompt with `!qwencloud auth login` and follow the link. If they prefer
 
 ```sh
 qwencloud auth login --init-only --format json   # returns events[] with a device_code event and verification_url
-xdg-open "<verification_url>"                     # Linux; macOS: open; Windows: start "" "<url>"
+xdg-open "<verification_url>"                     # Linux; macOS: open; Windows (PowerShell): Start-Process "<url>"
 qwencloud auth login --complete --format json    # start immediately; keeps polling while "pending"
 ```
 

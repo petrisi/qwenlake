@@ -16,6 +16,8 @@ Videos take about 1–5 minutes. Run the command as a **background job** (shell 
 `"background": true`, `timeout_secs` 1800): you get a job id at once, can keep working, and receive
 a message with the result (including the `[artifact] <path>` line) when it finishes. Do not poll.
 If a task id was printed but the job was interrupted: `qwenlake gen status <task_id> --wait`.
+Without background jobs, `--detach` submits, prints the task id and returns at once; fetch the
+result later with `gen status <task_id> --wait`. `--timeout` (seconds, default 900) limits the wait.
 
 ## Choosing settings
 
