@@ -22,7 +22,7 @@ Copy-Item "$Target/qwenlake.exe", "$Target/DirectML.dll", README.md $dir
 if (Test-Path LICENSE) { Copy-Item LICENSE $dir }
 
 # VC++ runtime from the newest MSVC redist folder of the installed Visual Studio / Build Tools.
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -products * -latest -property installationPath
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -products * -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
     Where-Object { $_.Parent.Parent.Name -match '^\d+(\.\d+)+$' } |
     Sort-Object { [version]$_.Parent.Parent.Name } | Select-Object -Last 1
