@@ -93,8 +93,9 @@ impl Jobs {
         let jobs = self.clone();
         tokio::spawn(async move {
             let (ptx, mut prx) = mpsc::unbounded_channel::<String>();
-            let args = serde_json::json!({ "command": cmd, "timeout_secs": timeout.as_secs() }).to_string();
-            let run = tools::execute("shell", &args, &ctx, cancel.clone(), ptx);
+            // Straight to the shell runner: `execute` caps timeouts at the foreground maximum
+            // (1800 s), which used to end every job after 30 minutes.
+            let run = tools::run_shell(&cmd, &ctx, timeout, cancel.clone(), ptx);
             tokio::pin!(run);
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&log).ok();
             let outcome = loop {

@@ -64,7 +64,7 @@ pub fn definitions(shell: ShellKind) -> Vec<ToolDef> {
             description: format!(
                 "Run a command in {} in the session working directory. Non-interactive (no stdin). Returns combined stdout/stderr and exit code. \
                  Use for builds, git, package managers, system inspection, and the `qwenlake` CLI. \
-                 Default timeout 120 s (max 1800).",
+                 Default timeout 120 s (max 1800); with `background`, default 7200 s (max 86400).",
                 shell.label()
             ),
             parameters: json!({
@@ -211,7 +211,7 @@ fn err(msg: String) -> ToolOutcome {
     ToolOutcome { output: msg, is_error: true, diff: None, images: vec![] }
 }
 
-async fn run_shell(
+pub(crate) async fn run_shell(
     cmd: &str,
     ctx: &ToolCtx,
     timeout: Duration,
@@ -257,17 +257,19 @@ async fn run_shell(
 
     let mut out = Collector::new(spill_dir(env));
     let mut notes = String::new();
+    // One deadline for the whole command: output must not push it back.
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
     let status = loop {
         tokio::select! {
-            line = lrx.recv() => {
-                if let Some(l) = line {
-                    let _ = progress.send(l.clone());
-                    out.push(&l);
-                }
+            // A closed channel (both pipes ended) disables this branch instead of spinning.
+            Some(l) = lrx.recv() => {
+                let _ = progress.send(l.clone());
+                out.push(&l);
             }
             st = child.wait() => break Some(st),
             _ = cancel.cancelled() => { kill_tree(pid); let _ = child.kill().await; break None; }
-            _ = tokio::time::sleep(timeout) => { kill_tree(pid); let _ = child.kill().await;
+            _ = &mut deadline => { kill_tree(pid); let _ = child.kill().await;
                 notes.push_str(&format!("\n[timed out after {} s]\n", timeout.as_secs())); break None; }
         }
     };
@@ -306,8 +308,17 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// PowerShell writes redirected output in the console code page (OEM, e.g. 437), not UTF-8:
 /// switch it to UTF-8 first. Native programs run by the command inherit the code page.
+/// PowerShell 7.2+ also colours errors with ANSI escapes even into a pipe: plain text instead.
+/// And when the command fails, exit with the failed native program's own code (`cmd /c exit 5`
+/// → 5), not PowerShell's 1. The last line runs only if the command ends normally, so its own
+/// `exit N` still decides.
 fn pwsh_script(cmd: &str) -> String {
-    format!("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n{cmd}")
+    format!(
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n\
+         if ($PSStyle) {{ $PSStyle.OutputRendering = 'PlainText' }}\n\
+         {cmd}\n\
+         if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}"
+    )
 }
 
 /// Forwards output line by line. Reads bytes, so output that is not valid UTF-8 (another code
@@ -332,9 +343,56 @@ async fn pump(r: impl AsyncRead + Unpin, tx: mpsc::UnboundedSender<String>) {
 fn decode_line(raw: &[u8]) -> String {
     let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
     let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-    let mut s = String::from_utf8_lossy(raw).into_owned();
+    let mut s = strip_ansi(&String::from_utf8_lossy(raw));
     s.push('\n');
     s
+}
+
+/// Removes ANSI escape sequences (colours, cursor moves, window titles): the agent never sees a
+/// terminal, and they cost tokens and break text matching.
+fn strip_ansi(s: &str) -> String {
+    if !s.contains('\x1b') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            // CSI: ESC [ parameters/intermediates, ended by one byte in @..~
+            Some('[') => {
+                for c in it.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // OSC: ESC ] text, ended by BEL or ESC \
+            Some(']') => {
+                while let Some(c) = it.next() {
+                    if c == '\x07' {
+                        break;
+                    }
+                    if c == '\x1b' {
+                        if it.peek() == Some(&'\\') {
+                            it.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            // Character set selection: ESC ( B and the like
+            Some('(' | ')') => {
+                it.next();
+            }
+            // Other two-character sequences (ESC =, ESC >, ESC 7 …)
+            _ => {}
+        }
+    }
+    out
 }
 
 /// How long to wait for remaining output after the command's main process has ended.
@@ -423,6 +481,9 @@ impl Collector {
         }
         if !self.cut {
             self.cut = true;
+            // The head comes from everything so far, this piece included: a single piece larger
+            // than the limit (one very long line) must not leave the head empty.
+            self.text.push_str(s);
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = self.dir.join(format!("shell-output-{}-{}-{n}.log", chrono::Local::now().format("%Y%m%d-%H%M%S"), std::process::id()));
@@ -433,11 +494,12 @@ impl Collector {
             let head = floor_char(&self.text, MAX_OUTPUT_CHARS / 2);
             self.tail = self.text[head..].to_string();
             self.text.truncate(head);
+        } else {
+            if let Some((_, f)) = self.file.as_mut() {
+                let _ = f.write_all(s.as_bytes());
+            }
+            self.tail.push_str(s);
         }
-        if let Some((_, f)) = self.file.as_mut() {
-            let _ = f.write_all(s.as_bytes());
-        }
-        self.tail.push_str(s);
         if self.tail.len() > MAX_OUTPUT_CHARS {
             let cut = ceil_char(&self.tail, self.tail.len() - MAX_OUTPUT_CHARS / 2);
             self.tail.drain(..cut);
@@ -724,5 +786,74 @@ mod output_decoding_tests {
         assert!(!out.is_error, "{}", out.output);
         let after = std::process::Command::new("chcp.com").output().unwrap().stdout;
         assert_eq!(before, after);
+    }
+
+    async fn shell_with_timeout(cmd: &str, secs: u64) -> ToolOutcome {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let args = json!({ "command": cmd, "timeout_secs": secs }).to_string();
+        execute("shell", &args, &ToolCtx::new(ShellKind::platform_default()), CancellationToken::new(), tx).await
+    }
+
+    #[tokio::test]
+    async fn timeout_fires_even_when_the_command_keeps_printing() {
+        let cmd = if cfg!(windows) {
+            "1..40 | ForEach-Object { \"tick $_\"; Start-Sleep -Milliseconds 250 }"
+        } else {
+            "for i in $(seq 40); do echo tick $i; sleep 0.25; done"
+        };
+        let t = std::time::Instant::now();
+        let out = shell_with_timeout(cmd, 2).await;
+        assert!(out.is_error && out.output.contains("[timed out after 2 s]"), "{}", out.output);
+        assert!(t.elapsed() < Duration::from_secs(8), "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn one_line_longer_than_the_limit_keeps_head_and_tail() {
+        let dir = std::env::temp_dir().join(format!("ql-collector-{}", crate::log::new_id()));
+        let mut c = Collector::new(dir.clone());
+        c.push("first line\n");
+        let long = format!("H{}T\n", "x".repeat(MAX_OUTPUT_CHARS + 2_000));
+        c.push(&long);
+        let total = "first line\n".len() + long.len();
+        let out = c.finish();
+        assert!(out.starts_with("first line\nHxxx"), "head lost: {:?}", &out[..40]);
+        assert!(out.trim_end().ends_with('T'), "tail lost");
+        let hidden = total - MAX_OUTPUT_CHARS / 2 - MAX_OUTPUT_CHARS / 2;
+        assert!(out.contains(&format!("[… {hidden} bytes truncated")), "{}", &out[MAX_OUTPUT_CHARS / 2..MAX_OUTPUT_CHARS / 2 + 200]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ansi_sequences_are_removed() {
+        assert_eq!(strip_ansi("\x1b[31;1mException: \x1b[0mboom"), "Exception: boom");
+        assert_eq!(strip_ansi("\x1b]0;title\x07text\x1b]8;;http://x\x1b\\link"), "textlink");
+        assert_eq!(strip_ansi("a\x1b(Bb\x1b=c"), "abc");
+        assert_eq!(strip_ansi("plain äö"), "plain äö");
+        assert_eq!(decode_line(b"\x1b[32mok\x1b[0m\r\n"), "ok\n");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_errors_have_no_colour_codes() {
+        let out = shell("throw 'boom'").await;
+        assert!(out.is_error && out.output.contains("boom"), "{}", out.output);
+        assert!(!out.output.contains('\x1b'), "{:?}", out.output);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_exit_codes_are_reported() {
+        for (cmd, code) in [
+            ("cmd /c exit 5", "5"),
+            ("cmd /c exit 0", "0"),
+            ("cmd /c exit 5; 'then text'", "0"),
+            ("Get-Item K:\\definitely-not-here-ql", "1"),
+            ("cmd /c exit 4; exit 3", "3"),
+            ("'just text'", "0"),
+        ] {
+            let out = shell(cmd).await;
+            assert!(out.output.contains(&format!("[exit code: {code}]")), "{cmd}: {}", out.output);
+            assert_eq!(out.is_error, code != "0", "{cmd}: {}", out.output);
+        }
     }
 }
