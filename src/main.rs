@@ -70,7 +70,7 @@ enum ModelsCmd {
         #[arg(long, default_value = "individual")]
         plan: String,
     },
-    /// Download the published registry snapshot (validated) into ~/.config/qwenlake/registry.toml.
+    /// Download the published registry snapshot (validated) into registry.toml in the config folder.
     Update {
         #[arg(long)]
         url: Option<String>,

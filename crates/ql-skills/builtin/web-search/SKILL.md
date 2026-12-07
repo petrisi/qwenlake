@@ -43,7 +43,7 @@ Output is compact text: numbered results with title, URL, date and snippet; an `
    `curl -s <api url>` (set a User-Agent for crates.io): exact data, no credits. Use `scrape` for
    HTML pages.
 5. **Long pages**: when output says the page was saved, use `read` with offset/limit or `grep`
-   on the file instead of scraping again.
+   on the file (PowerShell: `Select-String`) instead of scraping again.
 6. **Answer with sources**: cite the URLs you used. Say what you could not verify.
 7. **Broad research** (several independent subtopics): give each subtopic to a subagent (`agent`
    tool) with the commands above, then combine their findings.
