@@ -61,8 +61,9 @@ const KEEP_ENV: &[&str] = &[
     "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
 ];
 
-pub fn minimal_env(configured: &std::collections::BTreeMap<String, String>) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = std::env::vars().filter(|(k, _)| KEEP_ENV.iter().any(|keep| keep.eq_ignore_ascii_case(k))).collect();
+pub fn minimal_env(configured: &std::collections::BTreeMap<String, String>, inherit: &[String]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> =
+        std::env::vars().filter(|(k, _)| KEEP_ENV.iter().any(|keep| keep.eq_ignore_ascii_case(k)) || inherit.iter().any(|i| i.eq_ignore_ascii_case(k))).collect();
     for (k, v) in configured {
         out.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
         out.push((k.clone(), v.clone()));
@@ -85,9 +86,9 @@ pub async fn connect(server: &Server, t: Timeouts) -> Result<Connection> {
     let name = &server.name;
     let fut = async {
         match &server.transport {
-            Transport::Stdio { command, args, env, cwd } => {
+            Transport::Stdio { command, args, env, cwd, inherit_env } => {
                 let mut cmd = tokio::process::Command::new(resolve(command));
-                cmd.args(args).env_clear().envs(minimal_env(env));
+                cmd.args(args).env_clear().envs(minimal_env(env, inherit_env));
                 if let Some(d) = cwd {
                     cmd.current_dir(d);
                 }

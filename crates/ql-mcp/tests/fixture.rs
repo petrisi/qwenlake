@@ -23,6 +23,7 @@ fn stdio(env: &[(&str, &str)]) -> Server {
             args: vec!["stdio".into()],
             env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             cwd: None,
+            inherit_env: vec![],
         },
         timeout: None,
         identity: "test".into(),

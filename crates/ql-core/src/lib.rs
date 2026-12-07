@@ -482,8 +482,14 @@ impl Agent {
                     // An empty key (trust, changed tool definition) is never remembered for the session.
                     let remember = !r.key.is_empty();
                     let key = if remember { r.key } else { format!("mcp-once:{}", new_id()) };
+                    // Show the server identity (from the key) with the requester's wording, so a
+                    // summary can't borrow another server's name unnoticed.
+                    let shown = match key.strip_prefix("mcp:") {
+                        Some(id) => format!("{}  [server id {}]", r.summary, &id[..id.len().min(8)]),
+                        None => r.summary.clone(),
+                    };
                     let v = safety::Verdict { level: safety::Level::Confirm, reason: r.reason, key };
-                    match ap.ask(&r.summary, &v, &agent, std::time::Duration::from_secs(300)).await {
+                    match ap.ask(&shown, &v, &agent, std::time::Duration::from_secs(300)).await {
                         safety::Decision::Once => ql_mcp::approval::Answer::Once,
                         safety::Decision::Session if remember => ql_mcp::approval::Answer::Session,
                         safety::Decision::Session => ql_mcp::approval::Answer::Once,
@@ -1349,7 +1355,9 @@ impl Agent {
             }
             if call.name == "write" || call.name == "edit" {
                 let path = serde_json::from_str::<serde_json::Value>(&call.arguments).ok().and_then(|a| a["path"].as_str().map(String::from)).unwrap_or_default();
-                let v = safety::check_file_write(&path);
+                // Tools resolve relative paths against the core's folder: check the same path.
+                let full = if std::path::Path::new(&path).is_absolute() { PathBuf::from(&path) } else { self.cfg.cwd.join(&path) };
+                let v = safety::check_file_write(&full.display().to_string());
                 if self.cfg.safety.is_some() && v.level != safety::Level::Allow {
                     match self.confirm(&format!("{} {path}", call.name), v).await {
                         Guard::Run => {}
@@ -1764,7 +1772,7 @@ mod tests {
             async move { ql_mcp::approval::ask_at(&addr, &token, "qwenlake mcp call blender get_scene_info {}", "not trusted", "mcp:abc").await }
         });
         let req = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
-        assert_eq!(req.command, "qwenlake mcp call blender get_scene_info {}");
+        assert_eq!(req.command, "qwenlake mcp call blender get_scene_info {}  [server id abc]");
         req.respond.send(safety::Decision::Session).unwrap();
         assert_eq!(ask.await.unwrap().unwrap(), ql_mcp::approval::Answer::Session);
         // "a" was remembered for this server's key: the next request doesn't reach the prompt.

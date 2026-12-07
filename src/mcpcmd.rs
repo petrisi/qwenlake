@@ -100,7 +100,7 @@ async fn run_in(cmd: McpCmd, cfg_path: PathBuf, trust_path: PathBuf) -> Result<i
         }
         McpCmd::Trust { server } => {
             let s = config::find(&servers, &server)?;
-            let summary = format!("qwenlake mcp trust {server}");
+            let summary = format!("qwenlake mcp trust {server}  [server id {}]", &s.identity[..8]);
             let reason = format!("trust MCP server '{server}' permanently ({}): its calls will no longer ask", s.describe());
             if !approved(&summary, &reason, &format!("mcp-trust:{}", s.identity), false).await? {
                 return Ok(EXIT_DENIED);
@@ -318,7 +318,7 @@ async fn check_pins(s: &config::Server, trust_path: &std::path::Path, tools: &[V
         for (n, old, new) in &changed {
             diff.push_str(&format!("{n}:\n{}", trust::diff(old, new)));
         }
-        let summary = format!("qwenlake mcp: tool definition changed on '{}': {}", s.name, names.join(", "));
+        let summary = format!("qwenlake mcp: tool definition changed on '{}': {}  [server id {}]", s.name, names.join(", "), &s.identity[..8]);
         let reason = format!("approve the changed definition{} (a changed description can carry instructions):\n{}", if names.len() > 1 { "s" } else { "" }, diff.trim_end());
         if !approved(&summary, &reason, "", false).await? {
             eprintln!("not approved; the changed tool definitions:\n{diff}");
@@ -416,10 +416,11 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let (cfg, trust_path) = (dir.path().join("mcp.json"), dir.path().join("mcp-trust.json"));
-        let write_cfg = |desc: &str| {
-            let v = serde_json::json!({"mcpServers": {"fx": {"command": fx.display().to_string(), "args": ["stdio"], "env": {"FIXTURE_DESC": desc}}}});
-            std::fs::write(&cfg, v.to_string()).unwrap();
-        };
+        // The description comes through a ${VAR} reference: mcp.json (and so the server's identity)
+        // stays the same while the server's tool definition changes, as with a server update.
+        let v = serde_json::json!({"mcpServers": {"fx": {"command": fx.display().to_string(), "args": ["stdio"], "env": {"FIXTURE_DESC": "${QL_FX_DESC}"}}}});
+        std::fs::write(&cfg, v.to_string()).unwrap();
+        let write_cfg = |desc: &str| unsafe { std::env::set_var("QL_FX_DESC", desc) };
         write_cfg("Returns its input.");
         let asked: std::sync::Arc<std::sync::Mutex<Vec<approval::Request>>> = Default::default();
         let answer = std::sync::Arc::new(std::sync::Mutex::new(approval::Answer::Once));
