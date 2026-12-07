@@ -193,6 +193,28 @@ impl Settings {
     }
 }
 
+/// Session logs keep everything verbatim (commands, output, anything a command printed), so
+/// qwenlake's data and cache folders are kept private to the user on Unix: `0700` on the
+/// `qwenlake` folder itself makes everything below it (sessions, artifacts, knowledge, history
+/// index) unreachable for other local users, whatever the umask made the files. Only existing
+/// folders are changed; Windows' per-user folders are private already.
+fn private_data_dirs() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for base in [dirs::data_local_dir(), dirs::cache_dir()].into_iter().flatten() {
+            let d = base.join("qwenlake");
+            // Only the owner may change the mode: a folder that isn't ours fails quietly.
+            if let Ok(m) = std::fs::metadata(&d)
+                && m.is_dir()
+                && m.permissions().mode() & 0o077 != 0
+            {
+                let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let res = rt.block_on(real_main());
@@ -208,6 +230,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn real_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    private_data_dirs();
     let (cfg, overrides) = config::load()?;
     let refs: Vec<&str> = overrides.iter().map(String::as_str).collect();
     models::init(Registry::load(&refs).map_err(|e| anyhow::anyhow!("model registry: {e}"))?);

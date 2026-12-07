@@ -112,7 +112,13 @@ impl SessionLog {
         std::fs::create_dir_all(dir)?;
         let name = format!("{}-{}.jsonl", Utc::now().format("%Y%m%d-%H%M%S"), id);
         let path = dir.join(name);
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        // Verbatim commands and output: readable by the user only (also when sessions_dir is
+        // outside qwenlake's private data folder).
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let file = opts.open(&path)?;
         Ok(Self { id, entries: vec![], file: Some(file), path: Some(path) })
     }
 
@@ -264,5 +270,16 @@ mod tests {
         let s = serde_json::to_string(&e).unwrap();
         assert!(s.contains("\"type\":\"user\""));
         assert_eq!(serde_json::from_str::<Entry>(&s).unwrap(), e);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_log_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ql-logperm-{}", super::new_id()));
+        let log = super::SessionLog::create(&dir, "t".into()).unwrap();
+        let mode = std::fs::metadata(log.path.as_ref().unwrap()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode {mode:o}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
