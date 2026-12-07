@@ -53,7 +53,7 @@ Servers live in `qwenlake mcp paths` → `mcp.json`, in the format of Claude Des
 ```json
 {"mcpServers": {
   "blender": {"command": "uvx", "args": ["mcp-for-blender"]},
-  "fusion":  {"type": "http", "url": "http://127.0.0.1:27182"}
+  "fusion":  {"type": "http", "url": "http://127.0.0.1:27182/mcp"}
 }}
 ```
 
@@ -83,7 +83,14 @@ environment (no API keys of qwenlake) plus its `env`.
 
 - **Fusion MCP** (local, official): runs inside Fusion (Windows/macOS). Enable it in Fusion's
   Preferences (Scripting and Programming / API > Fusion MCP Server) and note the port
-  (default 27182); config `{"type": "http", "url": "http://127.0.0.1:27182"}`. Fusion must be open.
+  (default 27182); config `{"type": "http", "url": "http://127.0.0.1:27182/mcp"}` (the `/mcp`
+  path matters: the bare port answers 404). Fusion must be open. It listens on 127.0.0.1 only.
+- Four tools, none marked read-only: `fusion_mcp_read` (queryType `apiDocumentation`,
+  `activeCommand`, `screenshot` with `direction: "current"`, `document`, `projects`,
+  `licensing`), `fusion_mcp_execute` and `fusion_mcp_update` (change the model), and
+  `fusion_mcp_electronics_read`. Their definitions are long (about 44 KB): use `--grep` and
+  `schema` for the one you need. `document` with `operation: "open"` lists open documents; other
+  operations open or change documents, so read the description first.
 - **Fusion Data MCP / Fusion Compute MCP** (Autodesk cloud): need an Autodesk sign-in (OAuth);
   not supported by `qwenlake mcp` yet.
 - Model changes go into the open design: save or check out a version first, and verify with
