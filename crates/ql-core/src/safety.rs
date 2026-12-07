@@ -406,7 +406,10 @@ fn normalize(p: &Path) -> PathBuf {
     if out.as_os_str().is_empty() { PathBuf::from("/") } else { out }
 }
 
-fn windows_class(op: &str, ctx: &Ctx) -> Option<Class> {
+/// Windows-style path classification, done on text so it gives the same answer on every host
+/// (on Linux, `PathBuf` doesn't treat `\` as a separator). `pwsh`: relative paths (`.\target`,
+/// `..\x`, `~\x`) are resolved against the session folder too; otherwise only drive paths.
+fn windows_class(op: &str, ctx: &Ctx, pwsh: bool) -> Option<Class> {
     let l = op.to_lowercase().replace('/', "\\");
     let l = l.trim_end_matches(['\\', '*']).to_string();
     let drive_root = l.len() <= 2 && l.ends_with(':');
@@ -418,16 +421,57 @@ fn windows_class(op: &str, ctx: &Ctx) -> Option<Class> {
     if l.contains('$') {
         return Some(Class::Unresolved);
     }
-    if l.len() > 2 && l.as_bytes()[1] == b':' {
-        let cwd = ctx.cwd.display().to_string().to_lowercase().replace('/', "\\");
-        return Some(if l == cwd { Class::ProjectRoot } else if l.starts_with(&(cwd.clone() + "\\")) { Class::Inside } else { Class::Outside });
+    let text = |p: &Path| win_normalize(&p.display().to_string().to_lowercase().replace('/', "\\"));
+    let (cwd, home) = (text(&ctx.cwd), text(&ctx.home));
+    let drive = l.len() >= 2 && l.as_bytes()[1] == b':';
+    let abs = if drive {
+        l
+    } else if !pwsh || l.starts_with('\\') {
+        // Rooted or UNC paths, and non-PowerShell shells: the generic rules decide.
+        return None;
+    } else if let Some(rest) = l.strip_prefix("~\\") {
+        format!("{home}\\{rest}")
+    } else {
+        format!("{cwd}\\{l}")
+    };
+    let p = win_normalize(&abs);
+    let under = |dir: &str| p.starts_with(&format!("{dir}\\"));
+    if p.len() <= 2 || sys.iter().any(|s| p == *s) || p == home || home.starts_with(&format!("{p}\\")) {
+        return Some(Class::Catastrophic(format!("{op} is a drive root, system or profile folder")));
     }
-    None
+    // No project allowance when the session runs in a drive root, the profile folder or a
+    // system folder.
+    let system = ["c:\\windows", "c:\\program files", "c:\\program files (x86)", "c:\\programdata"];
+    let project_ok = cwd.len() > 3 && cwd != home && !system.iter().any(|s| cwd == *s || cwd.starts_with(&format!("{s}\\")));
+    Some(if project_ok && p == cwd {
+        Class::ProjectRoot
+    } else if project_ok && under(&cwd) {
+        Class::Inside
+    } else {
+        Class::Outside
+    })
+}
+
+/// `c:\a\.\b\..\c` → `c:\a\c` (text only; `..` never climbs above the drive).
+fn win_normalize(p: &str) -> String {
+    let mut parts: Vec<&str> = vec![];
+    for (i, seg) in p.split('\\').enumerate() {
+        match seg {
+            "" | "." if i > 0 => {}
+            ".." => {
+                if parts.len() > 1 {
+                    parts.pop();
+                }
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("\\")
 }
 
 fn classify(op: &str, ctx: &Ctx, shell: ShellKind) -> Class {
     if shell == ShellKind::Pwsh || op.contains(":\\") || (op.len() >= 2 && op.as_bytes()[1] == b':') {
-        if let Some(c) = windows_class(op, ctx) {
+        if let Some(c) = windows_class(op, ctx, shell == ShellKind::Pwsh) {
             return c;
         }
     }
@@ -1190,10 +1234,28 @@ mod tests {
             (r#"bcdedit /set {current} safeboot minimal"#.into(), C),
             (r#"wbadmin delete catalog"#.into(), B),
             (r#"cipher /w:C"#.into(), C),
+            // relative paths resolve Windows-style on every host
+            (r#"Remove-Item -Recurse -Force .\target"#.into(), A),
+            (r#"Remove-Item -Recurse -Force target\debug"#.into(), A),
+            (r#"Remove-Item -Recurse -Force .\target\..\..\other"#.into(), C),
+            (r#"Remove-Item -Recurse -Force ..\.."#.into(), B),
+            (r#"Remove-Item -Recurse -Force .."#.into(), B),
+            (r#"Remove-Item -Recurse -Force ."#.into(), C),
+            (r#"Remove-Item -Recurse -Force ~\Documents"#.into(), C),
+            (r#"Remove-Item -Recurse -Force C:\Users\u\proj\a\..\..\..\u"#.into(), B),
         ];
         for (c, want) in cases {
             assert_eq!(ps(&c), want, "{c}");
         }
+    }
+
+    #[test]
+    fn no_project_allowance_in_profile_or_system_folders() {
+        let at = |cwd: &str, c: &str| check(c, ShellKind::Pwsh, &Ctx { cwd: PathBuf::from(cwd), home: PathBuf::from(r"C:\Users\u"), mode: Mode::Standard, allow: vec![], confirm: vec![], git_dirty: Box::new(|| false) }).level;
+        assert_eq!(at(r"C:\Users\u", r"Remove-Item -Recurse -Force .\Documents"), C);
+        assert_eq!(at(r"C:\Windows\System32", r"Remove-Item -Recurse -Force .\drivers"), C);
+        assert_eq!(at(r"D:\", r"Remove-Item -Recurse -Force .\data"), C);
+        assert_eq!(at(r"D:\work\proj", r"Remove-Item -Recurse -Force .\target"), A);
     }
 
     #[test]
