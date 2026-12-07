@@ -2,6 +2,7 @@
 
 use ql_provider::ToolDef;
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -227,19 +228,20 @@ async fn run_shell(
         tokio::spawn(pump(child.stderr.take().unwrap(), ltx)),
     ];
 
-    let mut output = String::new();
+    let mut out = Collector::new(spill_dir(env));
+    let mut notes = String::new();
     let status = loop {
         tokio::select! {
             line = lrx.recv() => {
                 if let Some(l) = line {
                     let _ = progress.send(l.clone());
-                    if output.len() < MAX_OUTPUT_CHARS * 4 { output.push_str(&l); }
+                    out.push(&l);
                 }
             }
             st = child.wait() => break Some(st),
             _ = cancel.cancelled() => { kill_tree(pid); let _ = child.kill().await; break None; }
             _ = tokio::time::sleep(timeout) => { kill_tree(pid); let _ = child.kill().await;
-                output.push_str(&format!("\n[timed out after {} s]\n", timeout.as_secs())); break None; }
+                notes.push_str(&format!("\n[timed out after {} s]\n", timeout.as_secs())); break None; }
         }
     };
     // The command has ended (or was stopped). Background processes it started (`server &`,
@@ -255,12 +257,12 @@ async fn run_shell(
     }
     while let Ok(l) = lrx.try_recv() {
         let _ = progress.send(l.clone());
-        output.push_str(&l);
+        out.push(&l);
     }
     if lingering {
-        output.push_str(&lingering_note(pid));
+        notes.push_str(&lingering_note(pid));
     }
-    let output = truncate_middle(&output, MAX_OUTPUT_CHARS);
+    let output = out.finish() + &notes;
     match status {
         Some(Ok(st)) => {
             let code = st.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into());
@@ -363,6 +365,73 @@ fn kill_tree(pid: Option<u32>) {
     }
 }
 
+/// Where full output goes when it is cut: the session's artifacts folder, else the temp folder.
+fn spill_dir(env: &ChildEnv) -> PathBuf {
+    env.iter().find(|(k, _)| k == "QWENLAKE_ARTIFACTS").map(|(_, v)| PathBuf::from(v)).unwrap_or_else(std::env::temp_dir)
+}
+
+/// Collects command output in bounded memory. Up to `MAX_OUTPUT_CHARS` it is kept whole; beyond
+/// that the first and last halves are kept for the agent and everything goes to a file, which the
+/// truncation marker names (so the agent can grep it instead of re-running the command).
+struct Collector {
+    text: String,
+    tail: String,
+    total: usize,
+    dir: PathBuf,
+    cut: bool,
+    file: Option<(PathBuf, std::fs::File)>,
+}
+
+impl Collector {
+    fn new(dir: PathBuf) -> Self {
+        Self { text: String::new(), tail: String::new(), total: 0, dir, cut: false, file: None }
+    }
+
+    fn push(&mut self, s: &str) {
+        use std::io::Write;
+        self.total += s.len();
+        if !self.cut && self.text.len() + s.len() <= MAX_OUTPUT_CHARS {
+            self.text.push_str(s);
+            return;
+        }
+        if !self.cut {
+            self.cut = true;
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = self.dir.join(format!("shell-output-{}-{}-{n}.log", chrono::Local::now().format("%Y%m%d-%H%M%S"), std::process::id()));
+            if let Ok(mut f) = std::fs::create_dir_all(&self.dir).and_then(|_| std::fs::File::create(&path)) {
+                let _ = f.write_all(self.text.as_bytes());
+                self.file = Some((path, f));
+            }
+            let head = floor_char(&self.text, MAX_OUTPUT_CHARS / 2);
+            self.tail = self.text[head..].to_string();
+            self.text.truncate(head);
+        }
+        if let Some((_, f)) = self.file.as_mut() {
+            let _ = f.write_all(s.as_bytes());
+        }
+        self.tail.push_str(s);
+        if self.tail.len() > MAX_OUTPUT_CHARS {
+            let cut = ceil_char(&self.tail, self.tail.len() - MAX_OUTPUT_CHARS / 2);
+            self.tail.drain(..cut);
+        }
+    }
+
+    fn finish(self) -> String {
+        if !self.cut {
+            return self.text;
+        }
+        let tail_start = ceil_char(&self.tail, self.tail.len().saturating_sub(MAX_OUTPUT_CHARS / 2));
+        let tail = &self.tail[tail_start..];
+        let hidden = self.total - self.text.len() - tail.len();
+        let full = match &self.file {
+            Some((path, _)) => format!("; full output ({} bytes): {}", self.total, path.display()),
+            None => String::new(),
+        };
+        format!("{}\n[… {hidden} bytes truncated{full}]\n{tail}", self.text)
+    }
+}
+
 pub fn truncate_middle(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -386,6 +455,44 @@ fn ceil_char(s: &str, mut i: usize) -> usize {
 
 #[cfg(all(test, unix))]
 mod tests {
+
+    async fn run_in(cmd: &str, dir: &std::path::Path) -> ToolOutcome {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let env: ChildEnv = std::sync::Arc::new(vec![("QWENLAKE_ARTIFACTS".into(), dir.display().to_string())]);
+        let args = json!({ "command": cmd }).to_string();
+        execute("shell", &args, ShellKind::Bash, &env, CancellationToken::new(), tx).await
+    }
+
+    fn spill_path(out: &str) -> Option<std::path::PathBuf> {
+        out.lines().find_map(|l| l.split("full output (").nth(1)).and_then(|r| r.split("): ").nth(1)).map(|p| std::path::PathBuf::from(p.trim_end_matches(']')))
+    }
+
+    #[tokio::test]
+    async fn long_output_keeps_real_tail_and_spills_everything() {
+        let dir = std::env::temp_dir().join(format!("ql-spill-{}", std::process::id()));
+        // paced like a build log: the reader keeps up while the command runs
+        let out = run_in("for i in $(seq 1 60000); do echo line-$i-xxxxxxxxxxxxxxxxxxxx; [ $((i % 1000)) = 0 ] && sleep 0.02; done; echo FINAL-ERROR-AT-END", &dir).await;
+        assert!(out.output.contains("FINAL-ERROR-AT-END"), "real end shown");
+        assert!(out.output.contains("line-1-x"), "real start shown");
+        assert!(out.output.len() < MAX_OUTPUT_CHARS + 500, "context bounded: {}", out.output.len());
+        let f = spill_path(&out.output).expect("marker names the file");
+        assert!(f.starts_with(&dir), "in the session artifacts dir: {}", f.display());
+        let full = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(full.lines().filter(|l| l.starts_with("line-")).count(), 60000);
+        assert!(full.ends_with("FINAL-ERROR-AT-END\n"));
+        // fast producer: same guarantees
+        let fast = run_in("seq 1 200000", &dir).await;
+        assert!(fast.output.contains("\n200000\n") && fast.output.len() < MAX_OUTPUT_CHARS + 500);
+        let f2 = spill_path(&fast.output).unwrap();
+        assert_eq!(std::fs::read_to_string(&f2).unwrap().lines().count(), 200000);
+        // short output: untouched, no file
+        let before = std::fs::read_dir(&dir).unwrap().count();
+        let short = run_in("echo short", &dir).await;
+        assert!(short.output.starts_with("short\n") && !short.output.contains("truncated"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[tokio::test]
