@@ -453,6 +453,49 @@ fn ceil_char(s: &str, mut i: usize) -> usize {
     i
 }
 
+#[cfg(all(test, windows))]
+mod windows_spill_tests {
+    use super::*;
+
+    async fn run_in(cmd: &str, dir: &std::path::Path) -> ToolOutcome {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let env: ChildEnv = std::sync::Arc::new(vec![("QWENLAKE_ARTIFACTS".into(), dir.display().to_string())]);
+        let args = json!({ "command": cmd }).to_string();
+        execute("shell", &args, ShellKind::Pwsh, &env, CancellationToken::new(), tx).await
+    }
+
+    fn spill_path(out: &str) -> Option<std::path::PathBuf> {
+        out.lines().find_map(|l| l.split("full output (").nth(1)).and_then(|r| r.split("): ").nth(1)).map(|p| std::path::PathBuf::from(p.trim_end_matches(']')))
+    }
+
+    #[tokio::test]
+    async fn long_output_keeps_real_tail_and_spills_everything_pwsh() {
+        let dir = std::env::temp_dir().join(format!("ql-spill-win-{}", std::process::id()));
+        // paced like a build log: the reader keeps up while the command runs
+        let out = run_in("foreach ($i in 1..60000) { \"line-$i-xxxxxxxxxxxxxxxxxxxx\"; if ($i % 1000 -eq 0) { Start-Sleep -Milliseconds 20 } }; 'FINAL-ERROR-AT-END'", &dir).await;
+        assert!(out.output.contains("FINAL-ERROR-AT-END"), "real end shown");
+        assert!(out.output.contains("line-1-x"), "real start shown");
+        assert!(out.output.len() < MAX_OUTPUT_CHARS + 500, "context bounded: {}", out.output.len());
+        let f = spill_path(&out.output).expect("marker names the file");
+        assert!(f.starts_with(&dir), "in the session artifacts dir: {}", f.display());
+        assert!(f.to_string_lossy().contains('\\'), "a Windows path: {}", f.display());
+        let full = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(full.lines().filter(|l| l.starts_with("line-")).count(), 60000);
+        assert!(full.ends_with("FINAL-ERROR-AT-END\n"));
+        // fast producer: same guarantees
+        let fast = run_in("1..200000", &dir).await;
+        assert!(fast.output.contains("\n200000\n") && fast.output.len() < MAX_OUTPUT_CHARS + 500);
+        let f2 = spill_path(&fast.output).unwrap();
+        assert_eq!(std::fs::read_to_string(&f2).unwrap().lines().count(), 200000);
+        // short output: untouched, no file
+        let before = std::fs::read_dir(&dir).unwrap().count();
+        let short = run_in("'short'", &dir).await;
+        assert!(short.output.starts_with("short\n") && !short.output.contains("truncated"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
 
