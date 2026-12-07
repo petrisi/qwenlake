@@ -107,10 +107,8 @@ pub async fn connect(server: &Server, t: Timeouts) -> Result<Connection> {
                 let pgid = transport.id().map(|p| p as i32);
                 let r = ().serve(transport).await;
                 #[cfg(unix)]
-                if r.is_err() {
-                    if let Some(pg) = pgid {
-                        kill_group(pg);
-                    }
+                if let (true, Some(pg)) = (r.is_err(), pgid) {
+                    kill_group(pg);
                 }
                 Ok::<_, anyhow::Error>((r.map_err(|e| anyhow!("{e}"))?, pgid))
             }
