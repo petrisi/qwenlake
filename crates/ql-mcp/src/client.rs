@@ -22,9 +22,34 @@ impl Default for Timeouts {
 }
 
 pub struct Connection {
-    service: RunningService<RoleClient, ()>,
+    service: Option<RunningService<RoleClient, ()>>,
     pub server: Server,
     t: Timeouts,
+    /// Unix: the stdio server's process group, signalled on drop even when its leader has
+    /// already exited (a server that exits on EOF leaves its children in the group).
+    #[cfg(unix)]
+    pgid: Option<i32>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pg) = self.pgid {
+            kill_group(pg);
+        }
+    }
+}
+
+/// SIGTERM the group, give it a moment, then SIGKILL; "no such process" is fine.
+#[cfg(unix)]
+pub fn kill_group(pgid: i32) {
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::Pid;
+    let pg = Pid::from_raw(pgid);
+    if killpg(pg, Signal::SIGTERM).is_ok() {
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = killpg(pg, Signal::SIGKILL);
+    }
 }
 
 /// Environment variables a stdio server may inherit: enough to find programs and per-user
@@ -77,7 +102,16 @@ pub async fn connect(server: &Server, t: Timeouts) -> Result<Connection> {
                 wrap.wrap(process_wrap::tokio::KillOnDrop);
                 // Server stderr (logs) goes to ours, so failures are visible but not mixed into results.
                 let (transport, _stderr) = rmcp::transport::TokioChildProcess::builder(wrap).stderr(std::process::Stdio::inherit()).spawn()?;
-                Ok::<_, anyhow::Error>(().serve(transport).await.map_err(|e| anyhow!("{e}"))?)
+                // The leader's pid is the group id (ProcessGroup::leader()).
+                let pgid = transport.id().map(|p| p as i32);
+                let r = ().serve(transport).await;
+                #[cfg(unix)]
+                if r.is_err() {
+                    if let Some(pg) = pgid {
+                        kill_group(pg);
+                    }
+                }
+                Ok::<_, anyhow::Error>((r.map_err(|e| anyhow!("{e}"))?, pgid))
             }
             Transport::Http { url, headers } => {
                 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -90,12 +124,15 @@ pub async fn connect(server: &Server, t: Timeouts) -> Result<Connection> {
                     }
                 }
                 let transport = rmcp::transport::StreamableHttpClientTransport::with_client(reqwest::Client::new(), cfg);
-                Ok(().serve(transport).await.map_err(|e| anyhow!("{e}"))?)
+                Ok((().serve(transport).await.map_err(|e| anyhow!("{e}"))?, None))
             }
         }
     };
     match tokio::time::timeout(t.connect, fut).await {
-        Ok(Ok(service)) => Ok(Connection { service, server: server.clone(), t }),
+        #[cfg(unix)]
+        Ok(Ok((service, pgid))) => Ok(Connection { service: Some(service), server: server.clone(), t, pgid }),
+        #[cfg(not(unix))]
+        Ok(Ok((service, _pgid))) => Ok(Connection { service: Some(service), server: server.clone(), t }),
         Ok(Err(e)) => bail!("MCP server '{name}' not reachable ({}): {e}{}", server.describe(), hint(server)),
         Err(_) => bail!("MCP server '{name}' did not answer within {} s while connecting ({}){}", t.connect.as_secs(), server.describe(), hint(server)),
     }
@@ -131,32 +168,32 @@ impl Connection {
     }
 
     pub fn server_info(&self) -> serde_json::Value {
-        serde_json::to_value(self.service.peer_info()).unwrap_or_default()
+        serde_json::to_value(self.svc().peer_info()).unwrap_or_default()
     }
 
     pub async fn tools(&self) -> Result<Vec<serde_json::Value>> {
-        let tools = self.timed("tools/list", self.t.list, self.service.list_all_tools()).await?;
+        let tools = self.timed("tools/list", self.t.list, self.svc().list_all_tools()).await?;
         Ok(tools.iter().map(|t| serde_json::to_value(t).unwrap_or_default()).collect())
     }
 
     pub async fn call(&self, tool: &str, args: serde_json::Map<String, serde_json::Value>, timeout: Option<Duration>) -> Result<serde_json::Value> {
         let p = CallToolRequestParams::new(tool.to_string()).with_arguments(args);
-        let r = self.timed(&format!("tools/call {tool}"), timeout.unwrap_or(self.t.call), self.service.call_tool(p)).await?;
+        let r = self.timed(&format!("tools/call {tool}"), timeout.unwrap_or(self.t.call), self.svc().call_tool(p)).await?;
         Ok(serde_json::to_value(r)?)
     }
 
     pub async fn resources(&self) -> Result<Vec<serde_json::Value>> {
-        let r = self.timed("resources/list", self.t.list, self.service.list_all_resources()).await?;
+        let r = self.timed("resources/list", self.t.list, self.svc().list_all_resources()).await?;
         Ok(r.iter().map(|x| serde_json::to_value(x).unwrap_or_default()).collect())
     }
 
     pub async fn read(&self, uri: &str) -> Result<serde_json::Value> {
-        let r = self.timed("resources/read", self.t.call, self.service.read_resource(ReadResourceRequestParams::new(uri.to_string()))).await?;
+        let r = self.timed("resources/read", self.t.call, self.svc().read_resource(ReadResourceRequestParams::new(uri.to_string()))).await?;
         Ok(serde_json::to_value(r)?)
     }
 
     pub async fn prompts(&self) -> Result<Vec<serde_json::Value>> {
-        let r = self.timed("prompts/list", self.t.list, self.service.list_all_prompts()).await?;
+        let r = self.timed("prompts/list", self.t.list, self.svc().list_all_prompts()).await?;
         Ok(r.iter().map(|x| serde_json::to_value(x).unwrap_or_default()).collect())
     }
 
@@ -164,12 +201,19 @@ impl Connection {
         let mut p = GetPromptRequestParams::new(name.to_string());
         let strings: serde_json::Map<String, serde_json::Value> = args.into_iter().map(|(k, v)| (k, serde_json::Value::String(v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))).collect();
         p.arguments = Some(strings);
-        let r = self.timed("prompts/get", self.t.call, self.service.get_prompt(p)).await?;
+        let r = self.timed("prompts/get", self.t.call, self.svc().get_prompt(p)).await?;
         Ok(serde_json::to_value(r)?)
     }
 
     /// Close the session; the process tree is killed when the transport drops.
-    pub async fn close(self) {
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.service.cancel()).await;
+    pub async fn close(mut self) {
+        if let Some(svc) = self.service.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), svc.cancel()).await;
+        }
+        // Drop then kills the process group (Unix); the job object closes with the transport (Windows).
+    }
+
+    fn svc(&self) -> &RunningService<RoleClient, ()> {
+        self.service.as_ref().expect("connection already closed")
     }
 }
