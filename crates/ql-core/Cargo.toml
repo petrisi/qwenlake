@@ -11,6 +11,7 @@ dirs = "7.0.0"
 futures = "0.3.34"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 ql-embed = { version = "0.1.0", path = "../ql-embed" }
+ql-mcp = { version = "0.1.0", path = "../ql-mcp" }
 ql-memory = { version = "0.1.0", path = "../ql-memory" }
 ql-provider = { version = "0.1.0", path = "../ql-provider" }
 ql-search = { version = "0.1.0", path = "../ql-search" }

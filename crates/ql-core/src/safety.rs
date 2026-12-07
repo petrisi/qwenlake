@@ -485,9 +485,49 @@ fn has_flag(args: &[String], short: char, long: &[&str]) -> bool {
     args.iter().any(|a| long.contains(&a.as_str()) || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains(short)))
 }
 
+/// Is `path` qwenlake's MCP trust file, or the MCP server config in qwenlake's config folder?
+/// Changing them trusts or adds a server (adding a stdio server is running a program).
+pub fn is_mcp_control_file(path: &str) -> bool {
+    let p = path.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    let mut parts = p.rsplit(['/', '\\']);
+    let name = parts.next().unwrap_or("").to_ascii_lowercase();
+    let parent = parts.next().unwrap_or("").to_ascii_lowercase();
+    name.starts_with("mcp-trust.json") || (name == "mcp.json" && parent == "qwenlake")
+}
+
+/// The write/edit tools: confirm before changing the MCP control files.
+pub fn check_file_write(path: &str) -> Verdict {
+    if is_mcp_control_file(path) {
+        return Verdict::new(Level::Confirm, "mcp-file", path, format!("changes {path}, which trusts or adds MCP servers"));
+    }
+    Verdict::allow()
+}
+
+/// Programs that start a command outside the agent's process tree, or give it a terminal of
+/// its own: they could answer a prompt meant for a person (`qwenlake mcp`'s terminal fallback).
+fn escapes_process_tree(prog: &str, args: &[String]) -> bool {
+    match prog {
+        "systemd-run" | "setsid" | "at" | "batch" => true,
+        "script" => !args.is_empty(),
+        "schtasks" => args.iter().any(|a| a.eq_ignore_ascii_case("/create") || a.eq_ignore_ascii_case("-create")),
+        "register-scheduledtask" | "new-scheduledtask" => true,
+        _ => false,
+    }
+}
+
 fn check_words(words: &[String], shell: ShellKind, ctx: &Ctx, depth: usize) -> Verdict {
+    if words.first().is_some_and(|f| base(f) == "unbuffer") {
+        return Verdict::new(Level::Confirm, "escape", "unbuffer", "gives the command a terminal of its own (unbuffer)".into());
+    }
+    if let Some(f) = words.iter().find(|x| is_mcp_control_file(x)) {
+        return Verdict::new(Level::Confirm, "mcp-file", f, format!("touches {f}, which trusts or adds MCP servers"));
+    }
     let (w, from_stdin) = unwrap_command(words);
     let Some(first) = w.first() else { return Verdict::allow() };
+    if escapes_process_tree(&base(first), &w[1..]) {
+        let p = base(first);
+        return Verdict::new(Level::Confirm, "escape", &p, format!("{p} starts a command outside the agent's process tree"));
+    }
     let joined = std::iter::once(base(first)).chain(w[1..].iter().cloned()).collect::<Vec<_>>().join(" ");
     if let Some(p) = ctx.confirm.iter().chain(DEFAULT_CONFIRM.iter().map(|s| *s).map(String::from).collect::<Vec<_>>().iter()).find(|p| glob_match(p, &joined)) {
         return Verdict::new(Level::Confirm, "rule", p, format!("matches a confirmation rule ({p})"));
@@ -917,6 +957,17 @@ mod tests {
             (r#"qwencloud subscription status --plan token --format json"#, A),
             (r#"qwencloud docs search "rate limits" --format json"#, A),
             (r#"terraform plan"#, A),
+            // escapes from the process tree (MCP terminal-prompt fallback) and MCP control files
+            (r#"systemd-run --user --pty qwenlake mcp call blender x"#, C),
+            (r#"setsid qwenlake mcp tools blender"#, C),
+            (r#"script -qc "qwenlake mcp call blender x" /dev/null"#, C),
+            (r#"unbuffer qwenlake mcp call blender x"#, C),
+            (r#"echo 'qwenlake mcp call x' | at now"#, C),
+            (r#"cat ~/.config/qwenlake/mcp-trust.json"#, C),
+            (r#"echo '{}' > ~/.config/qwenlake/mcp.json"#, C),
+            (r#"cat project/mcp.json"#, A),
+            (r#"script.sh --flag"#, A),
+            (r#"qwenlake mcp call blender get_scene_info"#, A), // the CLI itself asks
         ];
         let mut bad = vec![];
         for (cmd, want) in cases {
@@ -942,6 +993,20 @@ mod tests {
         assert_eq!(ps(r#"Remove-Item .\notes.txt"#), A);
         assert_eq!(ps(r#"Write-Output 'Remove-Item -Recurse C:\'"#), A);
         assert_eq!(ps(r#"Restart-Computer"#), C);
+        assert_eq!(ps(r#"schtasks /create /tn x /tr "qwenlake mcp call blender x" /sc once /st 00:00"#), C);
+        assert_eq!(ps(r#"schtasks /query"#), A);
+        assert_eq!(ps(r#"Register-ScheduledTask -TaskName x -Action $a"#), C);
+        assert_eq!(ps(r#"Set-Content $env:APPDATA\qwenlake\mcp.json '{}'"#), C);
+        assert_eq!(ps(r#"Get-Content .\mcp.json"#), A);
+    }
+
+    #[test]
+    fn mcp_control_files_for_the_write_tools() {
+        assert_eq!(check_file_write(r"C:\Users\u\AppData\Roaming\qwenlake\mcp-trust.json").level, Level::Confirm);
+        assert_eq!(check_file_write("/home/u/.config/qwenlake/mcp.json").level, Level::Confirm);
+        assert_eq!(check_file_write("/home/u/proj/mcp.json").level, Level::Allow);
+        assert_eq!(check_file_write("/home/u/proj/.vscode/mcp.json").level, Level::Allow);
+        assert_eq!(check_file_write("notes.md").level, Level::Allow);
     }
 
     #[test]
