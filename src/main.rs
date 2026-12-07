@@ -404,6 +404,7 @@ async fn real_main() -> anyhow::Result<()> {
                 max_steps: None,
                 role_prompt: None,
                 shared_embedder: None,
+                mcp_pool: None,
                 safety: Some(ql_core::safety::SafetyConfig {
                     mode: ql_core::safety::Mode::parse(s.cfg.safety.as_deref().unwrap_or("standard")),
                     allow: s.cfg.safety_allow.clone().unwrap_or_default(),

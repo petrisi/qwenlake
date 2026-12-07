@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
+use ql_mcp::ops::{self, Method, Op, Outcome};
 use ql_mcp::{approval, client, config, trust};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -57,6 +58,9 @@ pub enum McpCmd {
     Trust { server: String },
     /// Stop trusting a server.
     Untrust { server: String },
+    /// Stop a server the session holds ("lifetime": "session"); its state is dropped and the
+    /// next call starts it fresh.
+    Stop { server: String },
     /// Where the config and trust files are.
     Paths,
 }
@@ -70,15 +74,47 @@ const EXIT_DENIED: i32 = 3;
 const SPILL_AT: usize = 40_000;
 
 pub async fn run(cmd: McpCmd, opts: Opts) -> Result<i32> {
+    // Session-held servers come from the session's own mcp.json (the default one).
+    let custom = opts.config.is_some() && opts.config != config::default_path();
     let cfg_path = opts.config.clone().or_else(config::default_path).ok_or_else(|| anyhow!("no config directory"))?;
     let trust_path = trust::default_path().ok_or_else(|| anyhow!("no config directory"))?;
-    run_in(cmd, cfg_path, trust_path).await
+    run_in(cmd, cfg_path, trust_path, !custom).await
 }
 
 /// `run` with explicit paths (tests use temporary ones; there is deliberately no option or
 /// environment variable to move the trust file).
-async fn run_in(cmd: McpCmd, cfg_path: PathBuf, trust_path: PathBuf) -> Result<i32> {
+async fn run_in(cmd: McpCmd, cfg_path: PathBuf, trust_path: PathBuf, session_ok: bool) -> Result<i32> {
     let servers = config::load(&cfg_path)?;
+    let ask = ops::channel_ask();
+    // Do an operation: through the session for the servers it holds, else connect for it.
+    // `None`: the user refused (the reason is printed).
+    let obtain = |s: config::Server, op: Op| {
+        let (ask, trust_path) = (ask.clone(), trust_path.clone());
+        async move {
+            let outcome = if s.session {
+                if !session_ok {
+                    bail!("MCP server '{}' is held by the qwenlake session (\"lifetime\": \"session\"), which uses its own mcp.json, not --config", s.name);
+                }
+                via_session(&s, &op).await?
+            } else if !ops::gate(&ask, &s, &trust_path, &op.summary()).await? {
+                Outcome::Denied(ops::denied(&op.summary()))
+            } else {
+                let c = client::connect(&s, timeouts(&s, op.call_timeout(&s).map(|d| d.as_secs()))).await?;
+                let r = ops::execute(&ask, &op, &s, &c, &trust_path).await;
+                c.close().await;
+                r?
+            };
+            Ok(match outcome {
+                Outcome::Done(v) => Some(v),
+                Outcome::Denied(m) => {
+                    if !m.is_empty() {
+                        eprintln!("{m}");
+                    }
+                    None
+                }
+            })
+        }
+    };
     match cmd {
         McpCmd::Paths => {
             println!("config: {}\ntrust:  {}", cfg_path.display(), trust_path.display());
@@ -86,14 +122,31 @@ async fn run_in(cmd: McpCmd, cfg_path: PathBuf, trust_path: PathBuf) -> Result<i
         }
         McpCmd::Servers { json } => {
             let t = trust::TrustFile::load(&trust_path)?;
+            // Which session-held servers run now (only inside a session; contacts no server).
+            let running: Vec<String> = match servers.iter().any(|s| s.session) {
+                true => match approval::op(&Op { server: String::new(), method: Method::Status }).await {
+                    Some(Ok(r)) => serde_json::from_value(r.value.unwrap_or_default()).unwrap_or_default(),
+                    _ => vec![],
+                },
+                false => vec![],
+            };
+            let lifetime = |s: &config::Server| match (s.session, running.contains(&s.name)) {
+                (false, _) => "call",
+                (true, true) => "session (running)",
+                (true, false) => "session",
+            };
             if json {
-                let v: Vec<Value> = servers.iter().map(|s| serde_json::json!({"name": s.name, "transport": s.describe(), "trusted": t.is_trusted(&s.name, &s.identity)})).collect();
+                let v: Vec<Value> = servers
+                    .iter()
+                    .map(|s| serde_json::json!({"name": s.name, "transport": s.describe(), "trusted": t.is_trusted(&s.name, &s.identity), "lifetime": if s.session { "session" } else { "call" }, "running": running.contains(&s.name)}))
+                    .collect();
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else if servers.is_empty() {
                 println!("no MCP servers configured in {}", cfg_path.display());
             } else {
                 for s in &servers {
-                    println!("{:<20} {:<9} {}", s.name, if t.is_trusted(&s.name, &s.identity) { "trusted" } else { "ask" }, s.describe());
+                    let lt = if s.session { format!("  [{}]", lifetime(s)) } else { String::new() };
+                    println!("{:<20} {:<9} {}{lt}", s.name, if t.is_trusted(&s.name, &s.identity) { "trusted" } else { "ask" }, s.describe());
                 }
             }
             Ok(0)
@@ -102,7 +155,8 @@ async fn run_in(cmd: McpCmd, cfg_path: PathBuf, trust_path: PathBuf) -> Result<i
             let s = config::find(&servers, &server)?;
             let summary = format!("qwenlake mcp trust {server}  [server id {}]", &s.identity[..8]);
             let reason = format!("trust MCP server '{server}' permanently ({}): its calls will no longer ask", s.describe());
-            if !approved(&summary, &reason, &format!("mcp-trust:{}", s.identity), false).await? {
+            if !ops::approved(&ask, &summary, &reason, &format!("mcp-trust:{}", s.identity), false).await? {
+                eprintln!("{}", ops::denied(&summary));
                 return Ok(EXIT_DENIED);
             }
             let mut t = trust::TrustFile::load(&trust_path)?;
@@ -118,19 +172,18 @@ async fn run_in(cmd: McpCmd, cfg_path: PathBuf, trust_path: PathBuf) -> Result<i
             println!("{}", if was { format!("'{server}' is no longer trusted") } else { format!("'{server}' was not trusted") });
             Ok(0)
         }
+        McpCmd::Stop { server } => {
+            let s = config::find(&servers, &server)?;
+            if !s.session {
+                bail!("MCP server '{server}' is not held by the session (it runs only for each call; there is nothing to stop)");
+            }
+            via_session(&s, &Op { server, method: Method::Stop }).await?;
+            Ok(0)
+        }
         McpCmd::Tools { server, grep, json } => {
             let s = config::find(&servers, &server)?;
-            let summary = format!("qwenlake mcp tools {server}");
-            if !gate(&s, &trust_path, &summary).await? {
-                return Ok(EXIT_DENIED);
-            }
-            let c = client::connect(&s, timeouts(&s, None)).await?;
-            let tools = c.tools().await;
-            c.close().await;
-            let tools = tools?;
-            if !check_pins(&s, &trust_path, &tools, None).await? {
-                return Ok(EXIT_DENIED);
-            }
+            let Some(tools) = obtain(s, Op { server: server.clone(), method: Method::Tools }).await? else { return Ok(EXIT_DENIED) };
+            let tools = tools.as_array().cloned().unwrap_or_default();
             let needle = grep.map(|g| g.to_lowercase());
             let shown: Vec<&Value> = tools
                 .iter()
@@ -152,39 +205,14 @@ async fn run_in(cmd: McpCmd, cfg_path: PathBuf, trust_path: PathBuf) -> Result<i
         }
         McpCmd::Schema { server, tool } => {
             let s = config::find(&servers, &server)?;
-            if !gate(&s, &trust_path, &format!("qwenlake mcp schema {server} {tool}")).await? {
-                return Ok(EXIT_DENIED);
-            }
-            let c = client::connect(&s, timeouts(&s, None)).await?;
-            let tools = c.tools().await;
-            c.close().await;
-            let tools = tools?;
-            let t = find_tool(&tools, &server, &tool)?;
-            if !check_pins(&s, &trust_path, &tools, Some(&tool)).await? {
-                return Ok(EXIT_DENIED);
-            }
-            print_untrusted(&server, &format!("schema of {tool}"), &serde_json::to_string_pretty(t)?)?;
+            let Some(t) = obtain(s, Op { server: server.clone(), method: Method::Schema { tool: tool.clone() } }).await? else { return Ok(EXIT_DENIED) };
+            print_untrusted(&server, &format!("schema of {tool}"), &serde_json::to_string_pretty(&t)?)?;
             Ok(0)
         }
         McpCmd::Call { server, tool, args, timeout, json } => {
             let s = config::find(&servers, &server)?;
             let args = parse_args(args.as_deref())?;
-            let shown = truncate(&Value::Object(args.clone()).to_string(), 300);
-            if !gate(&s, &trust_path, &format!("qwenlake mcp call {server} {tool} {shown}")).await? {
-                return Ok(EXIT_DENIED);
-            }
-            let c = client::connect(&s, timeouts(&s, timeout)).await?;
-            let result = async {
-                let tools = c.tools().await?;
-                find_tool(&tools, &server, &tool)?;
-                if !check_pins(&s, &trust_path, &tools, Some(&tool)).await? {
-                    return Ok(None);
-                }
-                c.call(&tool, args, timeout.or(s.timeout).map(Duration::from_secs)).await.map(Some)
-            }
-            .await;
-            c.close().await;
-            let Some(r) = result? else { return Ok(EXIT_DENIED) };
+            let Some(r) = obtain(s, Op { server: server.clone(), method: Method::Call { tool: tool.clone(), args, timeout } }).await? else { return Ok(EXIT_DENIED) };
             let is_error = r["isError"] == true;
             if json {
                 print_untrusted(&server, &format!("result of {tool}"), &serde_json::to_string_pretty(&r)?)?;
@@ -195,39 +223,42 @@ async fn run_in(cmd: McpCmd, cfg_path: PathBuf, trust_path: PathBuf) -> Result<i
         }
         McpCmd::Resources { server, read } => {
             let s = config::find(&servers, &server)?;
-            let summary = match &read {
-                Some(u) => format!("qwenlake mcp resources {server} --read {u}"),
-                None => format!("qwenlake mcp resources {server}"),
-            };
-            if !gate(&s, &trust_path, &summary).await? {
-                return Ok(EXIT_DENIED);
-            }
-            let c = client::connect(&s, timeouts(&s, None)).await?;
-            let r = match &read {
-                Some(u) => c.read(u).await,
-                None => c.resources().await.map(Value::from),
-            };
-            c.close().await;
-            let r = r?;
-            let body = if read.is_some() { render_result(&r)? } else { serde_json::to_string_pretty(&r)? };
-            print_untrusted(&server, if read.is_some() { "resource" } else { "resources" }, &body)?;
+            let reading = read.is_some();
+            let Some(r) = obtain(s, Op { server: server.clone(), method: Method::Resources { read } }).await? else { return Ok(EXIT_DENIED) };
+            let body = if reading { render_result(&r)? } else { serde_json::to_string_pretty(&r)? };
+            print_untrusted(&server, if reading { "resource" } else { "resources" }, &body)?;
             Ok(0)
         }
         McpCmd::Prompts { server, get, args } => {
             let s = config::find(&servers, &server)?;
-            if !gate(&s, &trust_path, &format!("qwenlake mcp prompts {server}")).await? {
-                return Ok(EXIT_DENIED);
-            }
-            let c = client::connect(&s, timeouts(&s, None)).await?;
-            let r = match &get {
-                Some(name) => c.prompt(name, parse_args(args.as_deref())?).await,
-                None => c.prompts().await.map(Value::from),
-            };
-            c.close().await;
-            print_untrusted(&server, "prompts", &serde_json::to_string_pretty(&r?)?)?;
+            let args = if get.is_some() { parse_args(args.as_deref())? } else { Default::default() };
+            let Some(r) = obtain(s, Op { server: server.clone(), method: Method::Prompts { get, args } }).await? else { return Ok(EXIT_DENIED) };
+            print_untrusted(&server, "prompts", &serde_json::to_string_pretty(&r)?)?;
             Ok(0)
         }
     }
+}
+
+/// Have the running qwenlake do the operation on a server it holds. It asks the user itself.
+async fn via_session(s: &config::Server, op: &Op) -> Result<Outcome> {
+    let Some(r) = approval::op(op).await else {
+        bail!(
+            "MCP server '{}' is held by a qwenlake session (\"lifetime\": \"session\" in mcp.json), and this is not \
+             running inside one. Use it from qwenlake — the agent's commands, or `!qwenlake mcp …` typed at the prompt.",
+            s.name
+        )
+    };
+    let r = r?;
+    for n in &r.notes {
+        eprintln!("qwenlake: {n}");
+    }
+    if let Some(e) = r.error {
+        bail!("{e}");
+    }
+    if r.denied {
+        return Ok(Outcome::Denied(String::new())); // the reason came with the notes
+    }
+    Ok(Outcome::Done(r.value.unwrap_or_default()))
 }
 
 fn timeouts(s: &config::Server, call: Option<u64>) -> client::Timeouts {
@@ -252,89 +283,6 @@ fn parse_args(a: Option<&str>) -> Result<serde_json::Map<String, Value>> {
         Value::Object(m) => Ok(m),
         _ => bail!("arguments must be a JSON object, e.g. '{{\"name\": \"Cube\"}}'"),
     }
-}
-
-fn find_tool<'a>(tools: &'a [Value], server: &str, tool: &str) -> Result<&'a Value> {
-    tools.iter().find(|t| t["name"] == tool).ok_or_else(|| {
-        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-        anyhow!("server '{server}' has no tool '{tool}' (tools: {})", names.join(", "))
-    })
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n).collect::<String>()) }
-}
-
-/// Trusted servers pass; others need approval for this contact.
-async fn gate(s: &config::Server, trust_path: &std::path::Path, summary: &str) -> Result<bool> {
-    if trust::TrustFile::load(trust_path)?.is_trusted(&s.name, &s.identity) {
-        return Ok(true);
-    }
-    let reason = format!("MCP server '{}' is not trusted ({})", s.name, s.describe());
-    approved(summary, &reason, &format!("mcp:{}", s.identity), true).await
-}
-
-/// Ask the user through the running qwenlake's prompt; without it, refuse. (No terminal prompt:
-/// an agent can give a command a terminal of its own and type the answer — `script`, `setsid`,
-/// detached processes — so a person approves only in the qwenlake UI, where an agent can't type.)
-async fn approved(summary: &str, reason: &str, key: &str, session_ok: bool) -> Result<bool> {
-    // The "a" hint belongs to the prompt only (not to the refusal below).
-    let prompt_reason = if session_ok { format!("{reason}; a = allow it for this session") } else { reason.to_string() };
-    match approval::ask(summary, &prompt_reason, if session_ok { key } else { "" }).await {
-        Some(answer) => match answer? {
-            approval::Answer::Once | approval::Answer::Session => Ok(true),
-            approval::Answer::Deny => {
-                eprintln!("denied by the user: {summary}");
-                Ok(false)
-            }
-        },
-        None => bail!(
-            "{reason}.\nNo approval is possible here (no qwenlake session to ask). Run it inside qwenlake \
-             — the agent's commands, or `!qwenlake mcp …` typed at the prompt — where the user is asked, \
-             or trust the server there first: `!qwenlake mcp trust <server>`."
-        ),
-    }
-}
-
-/// Pin definitions on first approved use; a changed one needs approval (with a diff) even for a
-/// trusted server. `only` limits the check to one tool (call/schema).
-async fn check_pins(s: &config::Server, trust_path: &std::path::Path, tools: &[Value], only: Option<&str>) -> Result<bool> {
-    let mut t = trust::TrustFile::load(trust_path)?;
-    let mut changed = vec![];
-    let mut dirty = false;
-    for tool in tools.iter().filter(|x| only.is_none_or(|o| x["name"] == o)) {
-        let name = tool["name"].as_str().unwrap_or("?").to_string();
-        let now = trust::canonical(tool);
-        match t.pinned(&s.identity, &name) {
-            None => {
-                t.pin(&s.identity, &name, now);
-                dirty = true;
-            }
-            Some(old) if *old != now => changed.push((name, old.clone(), now)),
-            Some(_) => {}
-        }
-    }
-    if !changed.is_empty() {
-        let names: Vec<&str> = changed.iter().map(|(n, _, _)| n.as_str()).collect();
-        let mut diff = String::new();
-        for (n, old, new) in &changed {
-            diff.push_str(&format!("{n}:\n{}", trust::diff(old, new)));
-        }
-        let summary = format!("qwenlake mcp: tool definition changed on '{}': {}  [server id {}]", s.name, names.join(", "), &s.identity[..8]);
-        let reason = format!("approve the changed definition{} (a changed description can carry instructions):\n{}", if names.len() > 1 { "s" } else { "" }, diff.trim_end());
-        if !approved(&summary, &reason, "", false).await? {
-            eprintln!("not approved; the changed tool definitions:\n{diff}");
-            return Ok(false);
-        }
-        for (n, _, new) in changed {
-            t.pin(&s.identity, &n, new);
-        }
-        dirty = true;
-    }
-    if dirty {
-        t.save(trust_path)?;
-    }
-    Ok(true)
 }
 
 /// Content blocks as text; images and other binaries are saved as files.
@@ -439,7 +387,7 @@ mod tests {
             std::env::set_var(approval::ENV_ADDR, &ep.addr);
             std::env::set_var(approval::ENV_TOKEN, &ep.token);
         }
-        let run = |c: McpCmd| run_in(c, cfg.clone(), trust_path.clone());
+        let run = |c: McpCmd| run_in(c, cfg.clone(), trust_path.clone(), true);
         let call = |tool: &str, args: &str| McpCmd::Call { server: "fx".into(), tool: tool.into(), args: Some(args.into()), timeout: None, json: false };
 
         // 1. untrusted: asked once per contact; "once" lets it through and pins all tools
@@ -447,7 +395,7 @@ mod tests {
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert!(asked.lock().unwrap()[0].reason.contains("not trusted"));
         let t = trust::TrustFile::load(&trust_path).unwrap();
-        assert_eq!(t.pins.values().next().map(|m| m.len()), Some(8));
+        assert_eq!(t.pins.values().next().map(|m| m.len()), Some(10));
         // 2. denied call: exit 3, the tool doesn't run
         *answer.lock().unwrap() = approval::Answer::Deny;
         assert_eq!(run(call("echo", r#"{"text": "hi"}"#)).await.unwrap(), EXIT_DENIED);
@@ -479,6 +427,53 @@ mod tests {
         }
         let e = run(call("echo", "{}")).await.unwrap_err().to_string();
         assert!(e.contains("not trusted") && e.contains("No approval is possible here") && e.contains("!qwenlake mcp trust") && !e.contains("a = allow"), "{e}");
+
+        // 7. session-held ("lifetime": "session"): calls go through the session, which keeps the
+        //    server (and its state) between them and asks the user itself
+        let v = serde_json::json!({"mcpServers": {"cad": {"command": fx.display().to_string(), "args": ["stdio"], "lifetime": "session"}}});
+        std::fs::write(&cfg, v.to_string()).unwrap();
+        let counter = || McpCmd::Call { server: "cad".into(), tool: "counter".into(), args: None, timeout: None, json: false };
+        // outside a session: refused, with where to use it
+        let e = run(counter()).await.unwrap_err().to_string();
+        assert!(e.contains("held by a qwenlake session") && e.contains("not") && e.contains("running inside one"), "{e}");
+        let pool = ql_mcp::session::Pool::with_paths(cfg.clone(), trust_path.clone(), dir.path().join("logs"), None);
+        let (p2, a3, ans3) = (pool.clone(), asked.clone(), answer.clone());
+        let session_ask: ops::Ask = std::sync::Arc::new(move |summary, reason, key| {
+            a3.lock().unwrap().push(approval::Request { token: String::new(), summary, reason, key, op: None });
+            let a = *ans3.lock().unwrap();
+            Box::pin(async move { Some(Ok(a)) })
+        });
+        let handler: approval::OpHandler = std::sync::Arc::new(move |op| {
+            let (pool, ask) = (p2.clone(), session_ask.clone());
+            Box::pin(async move { pool.handle(op, &ask).await })
+        });
+        let ep = approval::listen_with_ops(|_r: approval::Request| async { approval::Answer::Deny }, Some(handler)).unwrap();
+        unsafe {
+            std::env::set_var(approval::ENV_ADDR, &ep.addr);
+            std::env::set_var(approval::ENV_TOKEN, &ep.token);
+        }
+        *answer.lock().unwrap() = approval::Answer::Once;
+        let n = asked.lock().unwrap().len();
+        assert_eq!(run(counter()).await.unwrap(), 0);
+        assert_eq!(run(counter()).await.unwrap(), 0);
+        assert_eq!(asked.lock().unwrap().len(), n + 2, "the session asks for the untrusted server");
+        let direct = |tool: &str| ops::Op { server: "cad".into(), method: ops::Method::Call { tool: tool.into(), args: Default::default(), timeout: None } };
+        let a_once: ops::Ask = std::sync::Arc::new(|_, _, _| Box::pin(async { Some(Ok(approval::Answer::Once)) }));
+        assert_eq!(pool.handle(direct("counter"), &a_once).await.value.unwrap()["content"][0]["text"], "3", "state kept across CLI calls");
+        // denied in the session: exit 3
+        *answer.lock().unwrap() = approval::Answer::Deny;
+        assert_eq!(run(counter()).await.unwrap(), EXIT_DENIED);
+        // stop, then it starts fresh
+        assert_eq!(run(McpCmd::Stop { server: "cad".into() }).await.unwrap(), 0);
+        assert_eq!(pool.handle(direct("counter"), &a_once).await.value.unwrap()["content"][0]["text"], "1");
+        // a --config of its own can't reach the session's servers
+        assert!(run_in(counter(), cfg.clone(), trust_path.clone(), false).await.unwrap_err().to_string().contains("not --config"));
+        assert_eq!(run(McpCmd::Servers { json: false }).await.unwrap(), 0);
+        pool.shutdown().await;
+        unsafe {
+            std::env::remove_var(approval::ENV_ADDR);
+            std::env::remove_var(approval::ENV_TOKEN);
+        }
     }
 
     #[test]

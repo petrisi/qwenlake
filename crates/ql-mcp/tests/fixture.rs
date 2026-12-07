@@ -27,6 +27,7 @@ fn stdio(env: &[(&str, &str)]) -> Server {
         },
         timeout: None,
         identity: "test".into(),
+        session: false,
     }
 }
 
@@ -53,7 +54,7 @@ async fn stdio_tools_calls_errors_and_minimal_env() {
     unsafe { std::env::set_var("QWENLAKE_API_KEY", "must-not-leak") };
     let c = connect(&stdio(&[("FIXTURE_CONFIGURED", "yes")]), Timeouts::default()).await.unwrap();
     let tools = c.tools().await.unwrap();
-    assert_eq!(tools.len(), 8, "{tools:?}");
+    assert_eq!(tools.len(), 10, "{tools:?}");
     assert!(tools.iter().any(|t| t["name"] == "echo" && t["inputSchema"]["properties"]["text"].is_object()));
     assert_eq!(text_of(&c.call("echo", args(serde_json::json!({"text": "Säätiö"})), None).await.unwrap()), "Säätiö");
     assert_eq!(text_of(&c.call("add", args(serde_json::json!({"a": 2, "b": 40})), None).await.unwrap()), "42");
@@ -97,9 +98,9 @@ async fn streamable_http() {
     use tokio::io::AsyncBufReadExt;
     tokio::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).await.unwrap();
     let url = line.trim().strip_prefix("LISTENING ").unwrap().to_string();
-    let s = Server { name: "fixture-http".into(), transport: Transport::Http { url, headers: Default::default() }, timeout: None, identity: "t".into() };
+    let s = Server { name: "fixture-http".into(), transport: Transport::Http { url, headers: Default::default() }, timeout: None, identity: "t".into(), session: false };
     let c = connect(&s, Timeouts::default()).await.unwrap();
-    assert_eq!(c.tools().await.unwrap().len(), 8);
+    assert_eq!(c.tools().await.unwrap().len(), 10);
     assert_eq!(text_of(&c.call("add", args(serde_json::json!({"a": 1, "b": 2})), None).await.unwrap()), "3");
     c.close().await;
     child.kill().await.ok();
@@ -107,7 +108,7 @@ async fn streamable_http() {
 
 #[tokio::test]
 async fn unreachable_server_has_a_helpful_error() {
-    let s = Server { name: "fusion".into(), transport: Transport::Http { url: "http://127.0.0.1:9/mcp".into(), headers: Default::default() }, timeout: None, identity: "t".into() };
+    let s = Server { name: "fusion".into(), transport: Transport::Http { url: "http://127.0.0.1:9/mcp".into(), headers: Default::default() }, timeout: None, identity: "t".into(), session: false };
     let t = Timeouts { connect: Duration::from_secs(5), ..Default::default() };
     let e = connect(&s, t).await.err().expect("must fail").to_string();
     assert!(e.contains("fusion") && (e.contains("not reachable") || e.contains("did not answer")) && e.contains("is Fusion running"), "{e}");

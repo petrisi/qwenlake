@@ -131,6 +131,9 @@ pub struct CoreConfig {
     pub role_prompt: Option<String>,
     /// Embedder already loaded by a parent agent.
     pub shared_embedder: Option<embeddings::Shared>,
+    /// MCP servers the session holds ("lifetime": "session"), shared with subagents. None: this
+    /// core starts the pool (when it has approvals) and stops its servers when it ends.
+    pub mcp_pool: Option<Arc<ql_mcp::session::Pool>>,
     /// Command safeguard (None = off).
     pub safety: Option<safety::SafetyConfig>,
     /// Where confirmation prompts go (shared with subagents). None = confirmations are denied.
@@ -248,6 +251,9 @@ struct Agent {
     child_env: tools::ChildEnv,
     /// Approval channel for `qwenlake mcp` run by this agent's commands (stops with the core).
     approval_endpoint: Option<ql_mcp::approval::Endpoint>,
+    /// Session-held MCP servers (shared with subagents); `owns_mcp_pool`: this core started it.
+    mcp_pool: Option<Arc<ql_mcp::session::Pool>>,
+    owns_mcp_pool: bool,
     jobs: jobs::Jobs,
     /// Finished-job messages waiting to be delivered.
     job_queue: VecDeque<String>,
@@ -294,6 +300,7 @@ impl Agent {
         };
         let library = cfg.skills.clone();
         let embedder = Arc::new(std::sync::RwLock::new(cfg.shared_embedder.as_ref().map(|s| s.0.clone())));
+        let mcp_pool = cfg.mcp_pool.clone();
         Self {
             provider,
             cfg,
@@ -325,6 +332,8 @@ impl Agent {
             generic_task_vecs: None,
             child_env: tools::ChildEnv::default(),
             approval_endpoint: None,
+            mcp_pool,
+            owns_mcp_pool: false,
             jobs: jobs::Jobs::default(),
             job_queue: VecDeque::new(),
         }
@@ -361,6 +370,11 @@ impl Agent {
     async fn run(&mut self) {
         self.run_inner().await;
         self.jobs.cancel_all();
+        if self.owns_mcp_pool
+            && let Some(p) = &self.mcp_pool
+        {
+            p.shutdown().await;
+        }
         self.exit_digest().await;
         self.emit(Event::Exited);
     }
@@ -482,19 +496,20 @@ impl Agent {
         let Some(ap) = self.cfg.approvals.clone() else { return };
         if self.approval_endpoint.is_none() {
             let agent = self.cfg.metadata.get("agent_name").and_then(|a| a.as_str()).unwrap_or("main").to_string();
-            let ep = ql_mcp::approval::listen(move |r: ql_mcp::approval::Request| {
+            // Show a question to this agent's user: (summary, reason, session key) → answer.
+            let answer = Arc::new(move |summary: String, reason: String, key: String| {
                 let (ap, agent) = (ap.clone(), agent.clone());
                 async move {
                     // An empty key (trust, changed tool definition) is never remembered for the session.
-                    let remember = !r.key.is_empty();
-                    let key = if remember { r.key } else { format!("mcp-once:{}", new_id()) };
+                    let remember = !key.is_empty();
+                    let key = if remember { key } else { format!("mcp-once:{}", new_id()) };
                     // Show the server identity (from the key) with the requester's wording, so a
                     // summary can't borrow another server's name unnoticed.
                     let shown = match key.strip_prefix("mcp:") {
-                        Some(id) => format!("{}  [server id {}]", r.summary, &id[..id.len().min(8)]),
-                        None => r.summary.clone(),
+                        Some(id) => format!("{summary}  [server id {}]", &id[..id.len().min(8)]),
+                        None => summary,
                     };
-                    let v = safety::Verdict { level: safety::Level::Confirm, reason: r.reason, key };
+                    let v = safety::Verdict { level: safety::Level::Confirm, reason, key };
                     match ap.ask(&shown, &v, &agent, std::time::Duration::from_secs(300)).await {
                         safety::Decision::Once => ql_mcp::approval::Answer::Once,
                         safety::Decision::Session if remember => ql_mcp::approval::Answer::Session,
@@ -503,6 +518,29 @@ impl Agent {
                     }
                 }
             });
+            // Session-held MCP servers: one pool for the session, shared with its subagents.
+            if self.mcp_pool.is_none() {
+                let ev = self.ev.clone();
+                let notify: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m| {
+                    let _ = ev.send(Event::Notice(m));
+                });
+                let logs = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("qwenlake").join("artifacts").join(&self.log.id);
+                self.mcp_pool = ql_mcp::session::Pool::new(logs, Some(notify));
+                self.owns_mcp_pool = self.mcp_pool.is_some();
+            }
+            let ops = self.mcp_pool.clone().map(|pool| {
+                let a2 = answer.clone();
+                let ask: ql_mcp::ops::Ask = Arc::new(move |s, r, k| {
+                    let a2 = a2.clone();
+                    Box::pin(async move { Some(Ok(a2(s, r, k).await)) })
+                });
+                let handler: ql_mcp::approval::OpHandler = Arc::new(move |op| {
+                    let (pool, ask) = (pool.clone(), ask.clone());
+                    Box::pin(async move { pool.handle(op, &ask).await })
+                });
+                handler
+            });
+            let ep = ql_mcp::approval::listen_with_ops(move |r: ql_mcp::approval::Request| answer(r.summary, r.reason, r.key), ops);
             match ep {
                 Ok(ep) => self.approval_endpoint = Some(ep),
                 Err(e) => self.emit(Event::Notice(format!("MCP approval channel unavailable: {e}"))),
@@ -1596,6 +1634,7 @@ impl Agent {
                 max_steps: Some(sc.max_steps),
                 role_prompt: Some(subagent::ROLE_PROMPT.into()),
                 shared_embedder: self.embedder().map(embeddings::Shared),
+                mcp_pool: self.mcp_pool.clone(),
                 safety: self.cfg.safety.clone(),
                 approvals: self.cfg.approvals.clone(),
                 metadata,
@@ -1709,6 +1748,7 @@ mod tests {
             max_steps: None,
             role_prompt: None,
             shared_embedder: None,
+            mcp_pool: None,
             safety: None,
             approvals: None,
             metadata: Default::default(),
@@ -1807,6 +1847,13 @@ mod tests {
         let again = ql_mcp::approval::ask_at(addr, token, "qwenlake mcp call blender x {}", "not trusted", "mcp:abc").await.unwrap();
         assert_eq!(again, ql_mcp::approval::Answer::Session);
         assert!(rx.try_recv().is_err());
+        // The same channel serves the session's MCP servers ("lifetime": "session"): nothing
+        // runs yet (and asking for the status reads no config, contacts no server).
+        let status = ql_mcp::ops::Op { server: String::new(), method: ql_mcp::ops::Method::Status };
+        let r = ql_mcp::approval::op_at(addr, token, &status).await.unwrap();
+        assert_eq!((r.error, r.value), (None, Some(serde_json::json!([]))));
+        // …and only with the token.
+        assert!(ql_mcp::approval::op_at(addr, "x", &status).await.is_err());
         for h in [plain, h] {
             h.commands.send(Command::Shutdown).unwrap();
             let _ = h.task.await;
