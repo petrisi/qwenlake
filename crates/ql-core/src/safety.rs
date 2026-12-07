@@ -90,14 +90,16 @@ pub fn check(cmd: &str, shell: ShellKind, ctx: &Ctx) -> Verdict {
     if ctx.mode == Mode::Off {
         return Verdict::allow();
     }
-    if ctx.allow.iter().any(|p| glob_match(p, cmd.trim())) {
-        return Verdict::allow();
-    }
     if is_fork_bomb(cmd) {
         return Verdict::new(Level::Block, "fork-bomb", "", "fork bomb".into());
     }
     let mut worst = Verdict::allow();
     for words in split_shell(cmd, 0, shell) {
+        // Allow rules apply to each command, not to the whole line: `rm -rf /scratch/*` must
+        // not also allow `rm -rf /scratch/x; rm -rf /`.
+        if !ctx.allow.is_empty() && ctx.allow.iter().any(|p| glob_match(p, &words.join(" "))) {
+            continue;
+        }
         let v = check_words(&words, shell, ctx, 0);
         if v.level > worst.level {
             worst = v;
@@ -254,6 +256,25 @@ pub fn split_shell(s: &str, depth: usize, shell: ShellKind) -> Vec<Vec<String>> 
                 let end = (i + 1..chars.len()).find(|&j| chars[j] == '`').unwrap_or(chars.len());
                 subs.push(chars[i + 1..end].iter().collect());
                 word.push_str("$(…)");
+                in_word = true;
+                i = end;
+            }
+            // PowerShell: `( … )` / `@( … )` as an argument is an expression whose value we can't
+            // know: the argument is unresolved, and what runs inside is checked as commands.
+            // (At the start of a command, `(` keeps separating, as before.)
+            '(' if pwsh && (in_word || !words.is_empty()) => {
+                let end = close_paren(i + 1);
+                let inner: String = chars[i + 1..end.min(chars.len())].iter().collect();
+                let t = inner.trim();
+                // A plain quoted literal, `("C:\dir")`, is just that path.
+                let q = t.chars().next().filter(|c| *c == '\'' || *c == '"');
+                match q {
+                    Some(q) if t.len() >= 2 && t.ends_with(q) && !t[1..t.len() - 1].contains(q) && !t.contains('$') => word.push_str(&t[1..t.len() - 1]),
+                    _ => {
+                        subs.push(inner);
+                        word.push_str("$(…)");
+                    }
+                }
                 in_word = true;
                 i = end;
             }
@@ -572,18 +593,44 @@ fn check_words(words: &[String], shell: ShellKind, ctx: &Ctx, depth: usize) -> V
         }
         "eval" if depth < 4 => worst_of(split_commands(&args.join(" "), 0).iter().map(|c| check_words(c, shell, ctx, depth + 1))),
         "pwsh" | "powershell" if depth < 4 => {
-            if let Some(pos) = args.iter().position(|a| a.eq_ignore_ascii_case("-command") || a.eq_ignore_ascii_case("-c")) {
-                let script = args[pos + 1..].join(" ");
-                return worst_of(split_shell(&script, 0, ShellKind::Pwsh).iter().map(|c| check_words(c, ShellKind::Pwsh, ctx, depth + 1)));
+            // -EncodedCommand (-e, -ec, -enc …): base64 of UTF-16LE text. Check what it decodes to.
+            if let Some(pos) = args.iter().position(|a| is_ps_param(a, "-encodedcommand", 2) || a.eq_ignore_ascii_case("-e")) {
+                return match args.get(pos + 1).and_then(|b| decode_ps_encoded(b)) {
+                    Some(script) => check_ps_script(&script, ctx, depth),
+                    None => Verdict::new(Level::Confirm, "encoded", &prog, "runs an encoded command that can't be read".into()),
+                };
+            }
+            if let Some(pos) = args.iter().position(|a| is_ps_param(a, "-command", 2)) {
+                return check_ps_script(&args[pos + 1..].join(" "), ctx, depth);
+            }
+            // Windows PowerShell 5.1 takes a bare script as the command.
+            if prog == "powershell" && !args.is_empty() && !args.iter().any(|a| is_ps_param(a, "-file", 2)) {
+                let script: Vec<String> = args.iter().skip_while(|a| a.starts_with('-')).cloned().collect();
+                return check_ps_script(&script.join(" "), ctx, depth);
             }
             Verdict::allow()
+        }
+        // Code run from a string: check the string; if it is built at run time, ask.
+        "iex" | "invoke-expression" if depth < 4 => {
+            let parts: Vec<&String> = args.iter().filter(|a| !a.eq_ignore_ascii_case("-command")).collect();
+            if parts.is_empty() {
+                return Verdict::new(Level::Confirm, "iex", &prog, format!("{prog} runs code from its input, which can't be checked"));
+            }
+            if parts.iter().any(|a| a.contains("$(…)") || a.starts_with('$')) {
+                return Verdict::new(Level::Confirm, "iex", &prog, format!("{prog} runs code built at run time, which can't be checked"));
+            }
+            check_ps_script(&parts.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" "), ctx, depth)
         }
         "cmd" if depth < 4 => {
             if let Some(pos) = args.iter().position(|a| a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("/k")) {
-                return check_words(&args[pos + 1..].to_vec(), ShellKind::Pwsh, ctx, depth + 1);
+                // `cmd /c "rd /s /q X"` arrives as one quoted word: split it again (cmd treats
+                // `\` as a path character, like PowerShell).
+                return check_ps_script(&args[pos + 1..].join(" "), ctx, depth);
             }
             Verdict::allow()
         }
+        // In PowerShell `rm`/`rmdir` are Remove-Item; cmd's `rmdir /s` is recursive.
+        "rm" | "rmdir" if shell == ShellKind::Pwsh || args.iter().any(|a| a.eq_ignore_ascii_case("/s")) => ps_delete(args, ctx, strict),
         "rm" | "unlink" | "rmdir" => {
             let recursive = has_flag(args, 'r', &["--recursive"]) || has_flag(args, 'R', &[]);
             if args.iter().any(|a| a == "--no-preserve-root") {
@@ -594,14 +641,30 @@ fn check_words(words: &[String], shell: ShellKind, ctx: &Ctx, depth: usize) -> V
             }
             delete_verdict("rm", &operands(args), recursive, shell, ctx, strict)
         }
-        "remove-item" | "ri" | "del" | "erase" | "rd" | "rm.exe" => {
-            let recursive = args.iter().any(|a| {
-                let l = a.to_lowercase();
-                l.starts_with("-r") && "-recurse".starts_with(&l) || l == "/s"
-            });
-            let ops: Vec<String> = ps_operands(args);
-            delete_verdict("remove-item", &ops, recursive, ShellKind::Pwsh, ctx, strict)
+        "remove-item" | "ri" | "del" | "erase" | "rd" | "rm.exe" => ps_delete(args, ctx, strict),
+        "remove-itemproperty" | "rp" => Verdict::new(Level::Confirm, "registry-delete", &prog, "deletes registry values".into()),
+        // Windows: registry, shadow copies (restore points), boot configuration, backups.
+        "reg" => match args.first().map(|a| a.to_lowercase()).as_deref() {
+            Some("delete") => Verdict::new(Level::Confirm, "registry-delete", args.get(1).map(String::as_str).unwrap_or("reg"), "deletes registry keys or values".into()),
+            Some("import" | "restore" | "load" | "unload") => Verdict::new(Level::Confirm, "registry-write", "reg", "changes the registry from a file or hive".into()),
+            _ => Verdict::allow(),
+        },
+        "vssadmin" if args.iter().any(|a| a.eq_ignore_ascii_case("delete") || a.eq_ignore_ascii_case("resize")) => {
+            Verdict::new(Level::Block, "shadow-delete", "vssadmin", "deletes shadow copies (restore points and previous versions)".into())
         }
+        "wmic" if args.iter().any(|a| a.eq_ignore_ascii_case("shadowcopy")) && args.iter().any(|a| a.eq_ignore_ascii_case("delete")) => {
+            Verdict::new(Level::Block, "shadow-delete", "wmic", "deletes shadow copies (restore points and previous versions)".into())
+        }
+        "wbadmin" if args.first().is_some_and(|a| a.eq_ignore_ascii_case("delete")) => Verdict::new(Level::Block, "backup-delete", "wbadmin", "deletes Windows backups".into()),
+        "bcdedit" => {
+            let sub = args.iter().find(|a| a.starts_with('/') || a.starts_with('-')).map(|a| a.to_lowercase());
+            match sub.as_deref() {
+                None | Some("/enum" | "-enum" | "/v" | "-v" | "/?" | "-?") => Verdict::allow(),
+                Some("/delete" | "-delete") => Verdict::new(Level::Block, "boot-config", "bcdedit", "deletes boot configuration entries (the machine may not start)".into()),
+                Some(s) => Verdict::new(Level::Confirm, "boot-config", "bcdedit", format!("bcdedit {s} changes the boot configuration")),
+            }
+        }
+        "cipher" if args.iter().any(|a| a.to_lowercase().starts_with("/w")) => Verdict::new(Level::Confirm, "wipe", "cipher", "cipher /w overwrites all free space of a drive".into()),
         "find" => {
             let deleting = args.iter().any(|a| a == "-delete")
                 || args.windows(2).any(|p| ["-exec", "-execdir", "-ok", "-okdir"].contains(&p[0].as_str()) && ["rm", "/bin/rm", "shred", "unlink"].contains(&p[1].as_str()));
@@ -734,6 +797,55 @@ fn is_block_device(p: &str) -> bool {
     let p = p.trim_matches(['"', '\'']);
     let Some(d) = p.strip_prefix("/dev/") else { return p.to_lowercase().starts_with(r"\\.\physicaldrive") };
     ["sd", "hd", "vd", "xvd", "nvme", "mmcblk", "disk", "md", "dm-", "loop", "mapper/", "rdisk"].iter().any(|x| d.starts_with(x))
+}
+
+/// A PowerShell parameter given as `full` or a prefix of it at least `min` characters long
+/// (`-c`, `-com`, `-Command`). PowerShell accepts unambiguous prefixes.
+fn is_ps_param(a: &str, full: &str, min: usize) -> bool {
+    let l = a.to_lowercase();
+    let l = l.split(':').next().unwrap_or(&l);
+    l.len() >= min && l.starts_with('-') && full.starts_with(l)
+        || (full == "-command" && (l == "-cwa" || l == "-commandwithargs"))
+        || (full == "-encodedcommand" && l == "-ec")
+}
+
+/// `-EncodedCommand` text: base64 of UTF-16LE.
+fn decode_ps_encoded(b64: &str) -> Option<String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    String::from_utf16(&units).ok()
+}
+
+/// Check a PowerShell (or cmd) script given as text: every command in it.
+fn check_ps_script(script: &str, ctx: &Ctx, depth: usize) -> Verdict {
+    worst_of(split_shell(script, 0, ShellKind::Pwsh).iter().map(|c| check_words(c, ShellKind::Pwsh, ctx, depth + 1)))
+}
+
+fn is_registry_path(op: &str) -> bool {
+    let l = op.trim_matches(['"', '\'']).to_lowercase();
+    ["hklm:", "hkcu:", "hkcr:", "hku:", "hkcc:", "registry::", "hkey_"].iter().any(|p| l.starts_with(p))
+}
+
+/// Remove-Item and its aliases (and cmd's rd/del).
+fn ps_delete(args: &[String], ctx: &Ctx, strict: bool) -> Verdict {
+    let recursive = args.iter().any(|a| {
+        let l = a.to_lowercase();
+        l.starts_with("-r") && "-recurse".starts_with(&l) || l == "/s"
+    });
+    let ops: Vec<String> = ps_operands(args);
+    if let Some(r) = ops.iter().find(|o| is_registry_path(o)) {
+        return Verdict::new(Level::Confirm, "registry-delete", r, format!("deletes the registry key {r}"));
+    }
+    // No path: the items come from the pipeline (`Get-ChildItem X | Remove-Item -Recurse`), which
+    // the guard can't see.
+    if ops.is_empty() && (recursive || strict) {
+        return Verdict::new(Level::Confirm, "remove-item", "", "recursive delete of items from the pipeline (their paths can't be checked)".into());
+    }
+    delete_verdict("remove-item", &ops, recursive, ShellKind::Pwsh, ctx, strict)
 }
 
 fn ps_operands(args: &[String]) -> Vec<String> {
@@ -1019,6 +1131,78 @@ mod tests {
         assert_eq!(ps(r#"Register-ScheduledTask -TaskName x -Action $a"#), C);
         assert_eq!(ps(r#"Set-Content $env:APPDATA\qwenlake\mcp.json '{}'"#), C);
         assert_eq!(ps(r#"Get-Content .\mcp.json"#), A);
+    }
+
+    /// Bypasses found by the harness review (2026-12-07) and their harmless neighbours.
+    #[test]
+    fn corpus_powershell_review_gaps() {
+        let ps = |c: &str| check(c, ShellKind::Pwsh, &Ctx { cwd: PathBuf::from(r"C:\Users\u\proj"), home: PathBuf::from(r"C:\Users\u"), mode: Mode::Standard, allow: vec![], confirm: vec![], git_dirty: Box::new(|| false) }).level;
+        let enc = |s: &str| {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>())
+        };
+        let cases: Vec<(String, Level)> = vec![
+            // parenthesized operands
+            (r#"Remove-Item -Recurse -Force ("D:\old")"#.into(), C),
+            (r#"Remove-Item -Recurse -Force ('C:\')"#.into(), B),
+            (r#"Remove-Item -Recurse -Force ("C:\Users\u\proj\target")"#.into(), A),
+            (r#"Remove-Item -Recurse -Force (Join-Path $env:TEMP 'x')"#.into(), C),
+            (r#"Remove-Item -Recurse -Force @("D:\a", "D:\b")"#.into(), C),
+            (r#"Remove-Item -Recurse (Get-Item D:\x; Remove-Item -Recurse -Force C:\Windows)"#.into(), B),
+            (r#"Write-Output ("a" + "b")"#.into(), A),
+            (r#"if (Test-Path .\target) { Remove-Item -Recurse -Force .\target }"#.into(), A),
+            // code from strings
+            (r#"iex 'Remove-Item -Recurse -Force D:\old'"#.into(), C),
+            (r#"Invoke-Expression "Remove-Item -Recurse -Force C:\""#.into(), B),
+            (r#"iex 'Get-Date'"#.into(), A),
+            (r#"iex $code"#.into(), C),
+            (r#"Invoke-Expression (Get-Content .\x.ps1 -Raw)"#.into(), C),
+            (r#"Get-Content x.ps1 | iex"#.into(), C),
+            (format!("pwsh -EncodedCommand {}", enc(r"Remove-Item -Recurse -Force C:\")), B),
+            (format!("powershell -enc {}", enc("Get-Date")), A),
+            ("pwsh -e not-base64!".into(), C),
+            (r#"pwsh -c "Remove-Item -Recurse -Force D:\old""#.into(), C),
+            (r#"powershell "Remove-Item -Recurse -Force D:\old""#.into(), C),
+            (r#"pwsh -NoProfile -File .\build.ps1"#.into(), A),
+            // cmd
+            (r#"cmd /c "rd /s /q D:\old""#.into(), C),
+            (r#"cmd /c "rd /s /q C:\""#.into(), B),
+            (r#"cmd /c "dir /s C:\" & echo done"#.into(), A),
+            (r#"cmd /c "del /s /q D:\old\*" && echo ok"#.into(), C),
+            (r#"rmdir /s /q D:\old"#.into(), C),
+            (r#"rm -Recurse -Force D:\old"#.into(), C),
+            // pipeline into a delete
+            (r#"Get-ChildItem D:\old | Remove-Item -Recurse -Force"#.into(), C),
+            (r#"Get-ChildItem *.tmp | Remove-Item"#.into(), A),
+            // registry
+            (r#"reg delete HKCU\Software\X /f"#.into(), C),
+            (r#"reg query HKCU\Software\X"#.into(), A),
+            (r#"reg add HKCU\Software\X /v a /d 1 /f"#.into(), A),
+            (r#"Remove-Item HKCU:\Software\X -Recurse"#.into(), C),
+            (r#"Remove-ItemProperty -Path HKCU:\Software\X -Name a"#.into(), C),
+            // shadow copies, boot, backups, wipe
+            (r#"vssadmin delete shadows /all /quiet"#.into(), B),
+            (r#"vssadmin list shadows"#.into(), A),
+            (r#"wmic shadowcopy delete"#.into(), B),
+            (r#"bcdedit /delete {current}"#.into(), B),
+            (r#"bcdedit /enum"#.into(), A),
+            (r#"bcdedit"#.into(), A),
+            (r#"bcdedit /set {current} safeboot minimal"#.into(), C),
+            (r#"wbadmin delete catalog"#.into(), B),
+            (r#"cipher /w:C"#.into(), C),
+        ];
+        for (c, want) in cases {
+            assert_eq!(ps(&c), want, "{c}");
+        }
+    }
+
+    #[test]
+    fn allow_rules_apply_per_command() {
+        // ctx() allows `rm -rf /scratch/*`
+        assert_eq!(lvl("rm -rf /scratch/x"), A);
+        assert_eq!(lvl("rm -rf /scratch/x; rm -rf /"), B);
+        assert_eq!(lvl("rm -rf /scratch/x && rm -rf /srv/data"), C);
+        assert_eq!(lvl("rm -rf /scratch/$(rm -rf /)"), B);
     }
 
     #[test]
