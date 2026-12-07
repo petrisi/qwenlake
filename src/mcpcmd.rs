@@ -1,13 +1,12 @@
 //! `qwenlake mcp`: use an MCP server for a task — connect, do the operations, disconnect.
-//! Untrusted servers need approval for every contact (through the running qwenlake's prompt, or
-//! a human's own terminal); tool definitions are pinned on first approved use and a changed one
+//! Untrusted servers need approval for every contact, through the running qwenlake's prompt
+//! (refused without it); tool definitions are pinned on first approved use and a changed one
 //! needs approval again, with its diff.
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
-use ql_mcp::{ancestry, approval, client, config, trust};
+use ql_mcp::{approval, client, config, trust};
 use serde_json::Value;
-use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -275,27 +274,24 @@ async fn gate(s: &config::Server, trust_path: &std::path::Path, summary: &str) -
     approved(summary, &reason, &format!("mcp:{}", s.identity), true).await
 }
 
-/// Ask through the running qwenlake, or a human at a real terminal; otherwise refuse.
+/// Ask the user through the running qwenlake's prompt; without it, refuse. (No terminal prompt:
+/// an agent can give a command a terminal of its own and type the answer — `script`, `setsid`,
+/// detached processes — so a person approves only in the qwenlake UI, where an agent can't type.)
 async fn approved(summary: &str, reason: &str, key: &str, session_ok: bool) -> Result<bool> {
-    if let Some(answer) = approval::ask(summary, reason, if session_ok { key } else { "" }).await {
-        return match answer? {
+    match approval::ask(summary, reason, if session_ok { key } else { "" }).await {
+        Some(answer) => match answer? {
             approval::Answer::Once | approval::Answer::Session => Ok(true),
             approval::Answer::Deny => {
                 eprintln!("denied by the user: {summary}");
                 Ok(false)
             }
-        };
+        },
+        None => bail!(
+            "{reason}.\nNo approval is possible here (no qwenlake session to ask). Run it inside qwenlake \
+             — the agent's commands, or `!qwenlake mcp …` typed at the prompt — where the user is asked, \
+             or trust the server there first: `!qwenlake mcp trust <server>`."
+        ),
     }
-    let human = std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && !ancestry::under_qwenlake();
-    if !human {
-        bail!(
-            "{reason}.\nNo approval is possible here: run it from a qwenlake session (the user is asked), or as a person in a terminal, or let the user trust the server with `qwenlake mcp trust <server>`."
-        );
-    }
-    eprint!("{reason}\n  {summary}\nAllow? [y/N] ");
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
 }
 
 /// Pin definitions on first approved use; a changed one needs approval (with a diff) even for a
@@ -479,7 +475,7 @@ mod tests {
             std::env::remove_var(approval::ENV_TOKEN);
         }
         let e = run(call("echo", "{}")).await.unwrap_err().to_string();
-        assert!(e.contains("not trusted") && e.contains("No approval is possible here"), "{e}");
+        assert!(e.contains("not trusted") && e.contains("No approval is possible here") && e.contains("!qwenlake mcp trust"), "{e}");
     }
 
     #[test]
