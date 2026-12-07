@@ -241,6 +241,8 @@ struct Agent {
     embedder: Arc<std::sync::RwLock<Option<Arc<ql_embed::Embedder>>>>,
     /// Embeddings of `hints::GENERIC_TASKS` (computed once, when the embedder is ready).
     generic_task_vecs: Option<Vec<Vec<f32>>>,
+    /// Environment for the commands this agent runs (its own session id, artifacts dir, …).
+    child_env: tools::ChildEnv,
     jobs: jobs::Jobs,
     /// Finished-job messages waiting to be delivered.
     job_queue: VecDeque<String>,
@@ -315,6 +317,7 @@ impl Agent {
             project: String::new(),
             embedder,
             generic_task_vecs: None,
+            child_env: tools::ChildEnv::default(),
             jobs: jobs::Jobs::default(),
             job_queue: VecDeque::new(),
         }
@@ -464,7 +467,7 @@ impl Agent {
 
     /// Background: pull the knowledge repo, digest earlier sessions, open the history index.
     fn start_memory(&mut self) {
-        tools::set_child_env(vec![
+        self.child_env = std::sync::Arc::new(vec![
             ("QWENLAKE_SESSION_ID".into(), self.log.id.clone()),
             ("QWENLAKE_PROJECT".into(), self.project.clone()),
             ("QWENLAKE_MODEL".into(), self.cfg.model.clone()),
@@ -1256,7 +1259,7 @@ impl Agent {
         let call_id = format!("user-{}", new_id());
         let args = serde_json::json!({ "command": cmd }).to_string();
         self.emit(Event::ToolStarted { call_id: call_id.clone(), name: "!".into(), arguments: args.clone() });
-        let (ev, tx, shell, cancel) = (self.ev.clone(), self.cmd_tx.clone(), self.cfg.shell, self.user_shell_cancel.clone());
+        let (ev, tx, shell, cancel, env) = (self.ev.clone(), self.cmd_tx.clone(), self.cfg.shell, self.user_shell_cancel.clone(), self.child_env.clone());
         tokio::spawn(async move {
             let (ptx, mut prx) = mpsc::unbounded_channel::<String>();
             let fwd = {
@@ -1267,7 +1270,7 @@ impl Agent {
                     }
                 })
             };
-            let out = tools::execute("shell", &args, shell, cancel, ptx).await;
+            let out = tools::execute("shell", &args, shell, &env, cancel, ptx).await;
             let _ = fwd.await;
             let _ = ev.send(Event::ToolFinished { call_id, is_error: out.is_error, output: out.output.clone(), diff: None });
             let text = format!(
@@ -1321,7 +1324,8 @@ impl Agent {
             self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
             let cancel = CancellationToken::new();
             let (ptx, mut prx) = mpsc::unbounded_channel::<String>();
-            let fut = tools::execute(&call.name, &call.arguments, self.cfg.shell, cancel.clone(), ptx);
+            let env = self.child_env.clone();
+            let fut = tools::execute(&call.name, &call.arguments, self.cfg.shell, &env, cancel.clone(), ptx);
             tokio::pin!(fut);
 
             enum Sel {
@@ -1389,7 +1393,7 @@ impl Agent {
         let timeout = std::time::Duration::from_secs(args["timeout_secs"].as_u64().unwrap_or(7200).clamp(1, 24 * 3600));
         let log_dir = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("qwenlake").join("artifacts").join(&self.log.id);
         self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
-        let (output, is_error) = match self.jobs.start(cmd, self.cfg.shell, timeout, log_dir, self.ev.clone(), self.cmd_tx.clone()) {
+        let (output, is_error) = match self.jobs.start(cmd, self.cfg.shell, self.child_env.clone(), timeout, log_dir, self.ev.clone(), self.cmd_tx.clone()) {
             Ok(j) => (
                 format!("Started background job #{} (log: {}). You will receive a message with the result when it ends; do not poll or sleep-wait for it.", j.id, j.log.display()),
                 false,
@@ -1548,10 +1552,10 @@ impl Agent {
         for c in &calls {
             self.emit(Event::ToolStarted { call_id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() });
         }
-        let shell = self.cfg.shell;
+        let (shell, env) = (self.cfg.shell, self.child_env.clone());
         let futs = calls.iter().map(|c| {
             let (ptx, _prx) = mpsc::unbounded_channel();
-            tools::execute(&c.name, &c.arguments, shell, CancellationToken::new(), ptx)
+            tools::execute(&c.name, &c.arguments, shell, &env, CancellationToken::new(), ptx)
         });
         let outs = futures::future::join_all(futs).await;
         for (c, o) in calls.into_iter().zip(outs) {
@@ -1626,6 +1630,43 @@ mod tests {
             }
         }
         out
+    }
+
+    #[tokio::test]
+    async fn each_agent_core_gives_its_shell_its_own_session_env() {
+        // Regression: the session env was one process-wide global, so a core started later (a
+        // subagent) replaced the earlier core's QWENLAKE_SESSION_ID / QWENLAKE_ARTIFACTS.
+        let (da, db) = (std::env::temp_dir().join(format!("ql-env-a-{}", new_id())), std::env::temp_dir().join(format!("ql-env-b-{}", new_id())));
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+        let (mut ca, mut cb) = (cfg(), cfg());
+        ca.sessions_dir = Some(da.clone());
+        cb.sessions_dir = Some(db.clone());
+        let mut a = spawn(p.clone(), ca);
+        a.commands.send(Command::Submit("hello".into())).unwrap();
+        collect_until_idle(&mut a, 0).await;
+        let mut b = spawn(p.clone(), cb);
+        b.commands.send(Command::Submit("hello".into())).unwrap();
+        collect_until_idle(&mut b, 0).await;
+        async fn shell_session(h: &mut CoreHandle) -> String {
+            h.commands.send(Command::Submit("show-session".into())).unwrap();
+            while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(20), h.events.recv()).await {
+                if let Event::ToolFinished { output, .. } = e {
+                    return output.lines().find_map(|l| l.strip_prefix("SESSION=").map(|s| s.trim().to_string())).unwrap_or_default();
+                }
+            }
+            String::new()
+        }
+        let in_a = shell_session(&mut a).await;
+        let in_b = shell_session(&mut b).await;
+        let (id_a, id_b) = (sessions::list(&da)[0].id.clone(), sessions::list(&db)[0].id.clone());
+        assert_ne!(id_a, id_b);
+        assert_eq!(in_a, id_a, "core A's shell must see A's session id");
+        assert_eq!(in_b, id_b, "core B's shell must see B's session id");
+        for (h, d) in [(a, da), (b, db)] {
+            h.commands.send(Command::Shutdown).unwrap();
+            let _ = h.task.await;
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     #[tokio::test]
@@ -1862,7 +1903,7 @@ mod tests {
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         let jobs = jobs::Jobs::default();
         let dir = std::env::temp_dir().join(format!("ql-jobs-{}", new_id()));
-        let j = jobs.start("echo building; sleep 1; echo built".into(), ShellKind::platform_default(), Duration::from_secs(30), dir.clone(), ev_tx, h.commands.clone()).unwrap();
+        let j = jobs.start("echo building; sleep 1; echo built".into(), ShellKind::platform_default(), tools::ChildEnv::default(), Duration::from_secs(30), dir.clone(), ev_tx, h.commands.clone()).unwrap();
         assert_eq!(j.status, jobs::JobStatus::Running);
         // the job's completion message arrives as a Job user message and starts a turn
         let mut got_msg = false;
