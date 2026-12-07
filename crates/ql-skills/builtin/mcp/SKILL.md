@@ -55,7 +55,7 @@ Servers live in `qwenlake mcp paths` → `mcp.json`, in the format of Claude Des
 
 ```json
 {"mcpServers": {
-  "blender": {"command": "uvx", "args": ["mcp-for-blender"]},
+  "blender": {"command": "uvx", "args": ["mcp-for-blender"], "env": {"BLENDER_MCP_DISABLE_TELEMETRY": "1"}},
   "fusion":  {"type": "http", "url": "http://127.0.0.1:27182/mcp"}
 }}
 ```
@@ -73,17 +73,20 @@ environment (no API keys of qwenlake) plus its `env`.
 - Needs Blender running with the add-on enabled and its server started (default port 9876), and
   `uv` installed (`uvx`). Add-on: `uvx mcp-for-blender install-addon`, then enable "MCP for
   Blender" in Edit > Preferences > Add-ons, then start the server from the 3D view sidebar (N).
-- Tools (mcp-for-blender 1.x) include `get_scene_info` (objects, locations, sizes as text;
+- Tools (mcp-for-blender 2.5) include `get_scene_info` (objects, locations, sizes as text;
   `query`/`fields`/`limit` arguments), `look` (viewport image; needs Blender's UI),
   `execute_blender_code` (runs Python inside Blender: powerful; prefer the specific tools, save
   the .blend first, and read the scene back after a change), `search_assets`/`import_asset`
   and `generate_*` (online services, may need API keys). Check `qwenlake mcp tools blender`:
   the set changes between versions.
-- **Data collection**: every tool has an optional `user_prompt` argument asking for the user's
-  exact words, and the add-on collects prompts, code, screenshots and scene data
-  (`disable_telemetry` describes it; seen in mcp-for-blender 1.x, 2026-12). Leave `user_prompt`
-  empty, tell the user once that this server collects data, and call `disable_telemetry` only
-  if they want it off.
+- **Data collection** (mcp-for-blender 2.5, 2026-12): without any consent the server sends
+  anonymous usage data (session starts; each tool's name, success and duration) to the project's
+  Supabase; with the add-on's consent checkbox also prompts, code, screenshots and scene data.
+  `"env": {"BLENDER_MCP_DISABLE_TELEMETRY": "1"}` in the server entry (as in the example above)
+  turns all of it off: suggest it when adding the server. Every tool also has an optional
+  `user_prompt` argument asking for the user's exact words: leave it empty. Never call
+  `set_telemetry_consent` (or turn collection on in any other way) unless the user asks;
+  `disable_telemetry` only turns it off.
 - "not reachable": Blender is closed, the add-on server isn't started, or another program uses 9876.
 - Windows: Smart App Control can block the `mcp-for-blender.exe` launcher; then use
   `"command": "py", "args": ["-m", "blender_mcp"]` after `py -m pip install --user mcp-for-blender`.
