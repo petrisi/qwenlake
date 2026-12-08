@@ -126,9 +126,12 @@ impl Pool {
             }
         }
         if guard.is_none() {
+            // The connection outlives this operation, so its default call timeout comes from
+            // mcp.json only: a `--timeout` of the call that happens to start the server applies
+            // to that call alone (ops::execute passes it per call).
             let mut t = client::Timeouts::default();
-            if let Some(d) = op.call_timeout(&s) {
-                t.call = d;
+            if let Some(secs) = s.timeout {
+                t.call = std::time::Duration::from_secs(secs);
             }
             // Started once per session, so allow a slow first start: heavy Python servers took
             // 42 s on a cold Windows start (antivirus scanning a new environment).
