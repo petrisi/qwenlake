@@ -1715,6 +1715,10 @@ mod tests {
         }
     }
 
+    /// Longest wait for the next event when a shell has to start (a cold PowerShell on a busy CI
+    /// runner can take many seconds). Only reached when a test is failing anyway.
+    const SHELL_EVENT_WAIT: Duration = Duration::from_secs(60);
+
     async fn collect_until_idle(h: &mut CoreHandle, idles: usize) -> Vec<Event> {
         let mut out = vec![];
         let mut seen = 0;
@@ -1909,12 +1913,18 @@ mod tests {
         let mut h = spawn(p, c);
         for i in 0..4 {
             // Bulk comes from command output (as in real sessions), not from user text.
-            h.commands.send(Command::UserShell("seq 1 3000".into())).unwrap();
-            while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(5), h.events.recv()).await {
+            // (PowerShell has no `seq`; it only worked where Git's tools were on PATH.)
+            h.commands.send(Command::UserShell(if cfg!(windows) { "1..3000" } else { "seq 1 3000" }.into())).unwrap();
+            // The output joins the context when the shell finishes. Prompting before that
+            // made the turn miss it (the flaky Windows failure: no compaction in 4 rounds).
+            let mut joined = false;
+            while let Ok(Some(e)) = tokio::time::timeout(SHELL_EVENT_WAIT, h.events.recv()).await {
                 if matches!(e, Event::Context { .. }) {
+                    joined = true;
                     break;
                 }
             }
+            assert!(joined, "the shell output never joined the context");
             h.commands.send(Command::Submit(format!("please run step {i}"))).unwrap();
             let evs = collect_until_idle(&mut h, 0).await;
             if let Some(Event::Compacted { summary, before, after, .. }) = evs.iter().find(|e| matches!(e, Event::Compacted { .. })) {
@@ -1935,7 +1945,7 @@ mod tests {
         let mut h = spawn(p, cfg());
         h.commands.send(Command::UserShell("echo from-user".into())).unwrap();
         let mut finished = false;
-        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(5), h.events.recv()).await {
+        while let Ok(Some(e)) = tokio::time::timeout(SHELL_EVENT_WAIT, h.events.recv()).await {
             match e {
                 Event::ToolFinished { output, .. } => {
                     assert!(output.contains("from-user"));
@@ -2105,7 +2115,7 @@ mod tests {
         // the job's completion message arrives as a Job user message and starts a turn
         let mut got_msg = false;
         let mut got_reply = false;
-        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(15), h.events.recv()).await {
+        while let Ok(Some(e)) = tokio::time::timeout(SHELL_EVENT_WAIT, h.events.recv()).await {
             match e {
                 Event::UserMessage { text, source: UserSource::Job, .. } => {
                     assert!(text.contains("finished successfully") && text.contains("built"));
