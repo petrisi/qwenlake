@@ -141,6 +141,31 @@ async fn state_survives_between_calls_and_the_gate_runs_in_the_session() {
     assert!(pool.running().await.is_empty());
 }
 
+/// The `--timeout` of the call that starts a session server is that call's alone: later calls
+/// without one get the default, not the first call's value.
+#[tokio::test]
+async fn the_starting_calls_timeout_does_not_stick() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, trust) = (dir.path().join("mcp.json"), dir.path().join("mcp-trust.json"));
+    write_cfg(&cfg, "1");
+    let pool = Pool::with_paths(cfg, trust, dir.path().join("logs"), None);
+    let a = asker();
+    let with = |tool: &str, args: serde_json::Value, timeout: Option<u64>| Op {
+        server: "cad".into(),
+        method: Method::Call { tool: tool.into(), args: args.as_object().unwrap().clone(), timeout },
+    };
+
+    // started by a call with a 1 s timeout
+    assert_eq!(text(&pool.handle(with("counter", serde_json::json!({}), Some(1)), &a.ask).await), "1");
+    // a 2 s call without --timeout runs under the default, not the 1 s
+    let r = pool.handle(with("slow", serde_json::json!({"seconds": 2}), None), &a.ask).await;
+    assert!(r.error.is_none(), "{r:?}");
+    // an explicit --timeout still applies to its own call
+    let r = pool.handle(with("slow", serde_json::json!({"seconds": 3}), Some(1)), &a.ask).await;
+    assert!(r.error.as_deref().unwrap_or_default().contains("within 1 s"), "{r:?}");
+    pool.shutdown().await;
+}
+
 fn kill(pid: u32) {
     if cfg!(windows) {
         let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
