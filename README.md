@@ -437,4 +437,4 @@ qwenlake is an independent project. It is not made, endorsed or supported by Qwe
 Cloud; product and model names belong to their owners. Use it with your own account and within
 your plan's terms (the Token Plan is for interactive use).
 
-License: see [LICENSE](LICENSE).
+Licensed under the [Apache License, Version 2.0](LICENSE).
