@@ -337,7 +337,12 @@ Prototypes:
   outside; standard/strict/off; allowlist), approval broker shared with subagents, modal UI prompt
   (y/a/n, 0.6 s typing-ahead guard, 5 min timeout = deny). Corpus: ~115 bash + 11 PowerShell cases,
   parsing only. Live: qwen4-max asked → denied → respected and offered alternatives; deepseek declined
-  on its own.
+  on its own. Compound statements (2026-12-07/08): bash `if/then/else` and loop bodies are checked as
+  commands (#33); in PowerShell, script-block braces always delimit commands (also unspaced:
+  `if($x){…}`, `&{…}`, `% {…}`, `try {…} catch {…}`, `trap {…}`), an assignment is checked as its
+  right-hand side (`$null = Remove-Item …`), and a `foreach (… in <command>)` header as that command.
+  Still out of reach: code built at run time (`[scriptblock]::Create(…)`, strings passed to `iex`
+  through variables).
 - Known gaps: emoji from the Windows emoji picker (Win+.) do not reach the editor (low priority,
   decided 2026-12-07; see §11). On Linux, Shift+Enter needs the kitty keyboard protocol (fallbacks:
   Alt+Enter, Ctrl+J, `\`+Enter); on Windows it works without it.

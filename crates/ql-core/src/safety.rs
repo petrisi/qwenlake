@@ -286,6 +286,11 @@ pub fn split_shell(s: &str, depth: usize, shell: ShellKind) -> Vec<Vec<String>> 
             }
             ' ' | '\t' => end_word!(),
             ';' | '&' | '|' | '\n' | '(' | ')' => end_cmd!(),
+            // PowerShell: a script block's braces always delimit commands, also written without
+            // spaces (`if($x){Remove-Item …}`, `&{…}`, `% {…}`, `try {…} catch {…}`); else the
+            // brace and the first command would make one unknown word that passes unchecked.
+            // (`${var}` is taken whole above; quoted braces never get here.)
+            '{' | '}' if pwsh => end_cmd!(),
             '{' | '}' if !in_word && chars.get(i + 1).is_none_or(|c| c.is_whitespace() || *c == ';') => end_cmd!(),
             '>' | '<' => {
                 // `2>`, `&>`: the fd digit already went into `word`; drop it.
@@ -611,6 +616,42 @@ const READERS: &[&str] = &[
     "get-item", "get-childitem", "gci", "test-path", "file", "diff", "compare-object", "get-filehash",
 ];
 
+/// PowerShell words that only lead into a command: the target of an assignment (`$x =`, `$x=`,
+/// `[void]$x +=`, `$a, $b =`) or a foreach header's `$item in`. Returns the command that runs,
+/// or `None` when the words are a command themselves.
+fn ps_runs_after(words: &[String]) -> Option<Vec<String>> {
+    const OPS: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "??="];
+    let target = |w: &str| {
+        // `[type]` casts, then `$name` (scope, member and index allowed); a trailing comma for
+        // multiple targets.
+        let w = w.trim_end_matches(',');
+        let mut rest = w;
+        while let Some(r) = rest.strip_prefix('[') {
+            rest = r.split_once(']').map(|(_, after)| after)?;
+        }
+        rest.strip_prefix('$').filter(|n| !n.is_empty() && !n.starts_with('(')).map(|_| ())
+    };
+    let first = words.first()?;
+    // `$item in <collection>` (the header inside `foreach (…)`, checked as a subexpression).
+    if first.starts_with('$') && words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("in")) {
+        return Some(words[2..].to_vec());
+    }
+    // `$x = cmd …` / `$a, $b = cmd …`: up to a few targets, then the operator.
+    for k in 1..words.len().min(6) {
+        if OPS.contains(&words[k].as_str()) && words[..k].iter().all(|w| target(w).is_some() || w == ",") {
+            return Some(words[k + 1..].to_vec());
+        }
+    }
+    // Written without spaces: `$x=Remove-Item …`, `$x= Remove-Item …`.
+    let i = first.find('=')?;
+    let lhs = first[..i].trim_end_matches(['+', '-', '*', '/', '%', '?']);
+    target(lhs)?;
+    let rhs = &first[i + 1..];
+    let mut out = if rhs.is_empty() { vec![] } else { vec![rhs.to_string()] };
+    out.extend(words[1..].iter().cloned());
+    Some(out)
+}
+
 fn check_words(words: &[String], shell: ShellKind, ctx: &Ctx, depth: usize) -> Verdict {
     // Bash compound commands: commands are split at `;`, so the parts of `if c; then X; fi` or
     // `for v in …; do X; done` start with a keyword. Check what follows it as the command (else
@@ -625,6 +666,13 @@ fn check_words(words: &[String], shell: ShellKind, ctx: &Ctx, depth: usize) -> V
             "for" | "select" | "fi" | "done" | "esac" => return Verdict::allow(),
             _ => {}
         }
+    }
+    // PowerShell: an assignment runs its right-hand side (`$null = Remove-Item …`), and a
+    // `foreach (… in …)` header's collection can be a command. Check what runs.
+    if shell == ShellKind::Pwsh
+        && let Some(rest) = ps_runs_after(words)
+    {
+        return check_words(&rest, shell, ctx, depth);
     }
     let mcp = mentions_qwenlake_mcp(words);
     if mcp && words.first().is_some_and(|f| base(f) == "unbuffer") {
@@ -1202,6 +1250,68 @@ mod tests {
     }
 
     #[test]
+    fn corpus_powershell_blocks_and_assignments() {
+        // Script blocks written without spaces (`if($x){…}`, `&{…}`, `% {…}`, `try {…} catch {…}`)
+        // and assignments (`$null = Remove-Item …`) passed unchecked before (review: the bash
+        // compound-command bypass, BBS #471, checked on the PowerShell side).
+        let ps = |c: &str| check(c, ShellKind::Pwsh, &Ctx { cwd: PathBuf::from(r"C:\Users\u\proj"), home: PathBuf::from(r"C:\Users\u"), mode: Mode::Standard, allow: vec![], confirm: vec![], git_dirty: Box::new(|| false) }).level;
+        for (c, want) in [
+            (r#"Remove-Item -Recurse -Force C:\"#, B),
+            (r#"if ($true) { Remove-Item -Recurse -Force C:\ }"#, B),
+            (r#"if($true){Remove-Item -Recurse -Force C:\}"#, B),
+            (r#"if ($a) { 'x' } else {Remove-Item -Recurse -Force C:\}"#, B),
+            (r#"if ($a) { 'x' } elseif ($b) { Remove-Item -Recurse -Force C:\ }"#, B),
+            (r#"foreach ($d in 'C:\') { Remove-Item $d -Recurse -Force }"#, C), // $d unresolved: asks
+            (r#"foreach ($d in $x) {Remove-Item C:\Windows -Recurse -Force}"#, B),
+            (r#"while ($true) { Remove-Item -Recurse -Force C:\; break }"#, B),
+            (r#"do { Remove-Item -Recurse -Force C:\ } while ($false)"#, B),
+            (r#"do {Remove-Item -Recurse -Force C:\} until ($true)"#, B),
+            (r#"switch ($x) { 'a' { Remove-Item -Recurse -Force C:\ } }"#, B),
+            (r#"switch ($x) {'a' {Remove-Item -Recurse -Force C:\}}"#, B),
+            (r#"try { Remove-Item -Recurse -Force C:\ } catch { }"#, B),
+            (r#"try {Get-Date} catch {Remove-Item -Recurse -Force C:\}"#, B),
+            (r#"try { Get-Date } finally {Remove-Item -Recurse -Force C:\}"#, B),
+            (r#"trap {Remove-Item -Recurse -Force C:\; continue}; Get-Date"#, B),
+            (r#"& {Remove-Item -Recurse -Force C:\}"#, B),
+            (r#"&{Remove-Item -Recurse -Force C:\}"#, B),
+            (r#". {Remove-Item -Recurse -Force C:\}"#, B),
+            (r#"1 | % {Remove-Item -Recurse -Force C:\}"#, B),
+            (r#"1 | ForEach-Object {Remove-Item -Recurse -Force C:\}"#, B),
+            (r#"Invoke-Command -ScriptBlock {Remove-Item -Recurse -Force C:\}"#, B),
+            (r#"Invoke-Command {Remove-Item -Recurse -Force C:\}"#, B),
+            (r#"function f {Remove-Item -Recurse -Force C:\}; f"#, B),
+            (r#"$null = Remove-Item -Recurse -Force C:\"#, B),
+            (r#"$r = rm -r -fo $env:USERPROFILE"#, B),
+            (r#"[void](Remove-Item -Recurse -Force C:\)"#, B),
+            (r#"$x = (Remove-Item -Recurse -Force C:\)"#, B),
+            (r#"for ($i=0; $i -lt 1; $i++) {Remove-Item -Recurse -Force C:\}"#, B),
+            (r#"for ($i=0; $i -lt 1; $i++) { Remove-Item -Recurse -Force C:\ }"#, B),
+            (r#"Start-Job {Remove-Item -Recurse -Force C:\}"#, B),
+            (r#"if ($true) { Get-ChildItem }"#, A),
+            (r#"foreach ($f in Get-ChildItem *.log) { $f.Name }"#, A),
+            (r#"Get-ChildItem | ForEach-Object { $_.Name }"#, A),
+            (r#"$files = Get-ChildItem; $files.Count"#, A),
+            (r#"$x = 5; $x += 1; $env:PATH = "C:\tools;$env:PATH""#, A),
+            (r#"$ErrorActionPreference = 'Stop'"#, A),
+            (r#"$s = "rm -rf / is a dangerous command""#, A),
+            (r#"$h = @{ Name = 'x'; Size = 3 }; $h.Name"#, A),
+            (r#"Get-ChildItem | Select-Object Name, @{n='KB';e={[int]($_.Length/1KB)}}"#, A),
+            (r#"Get-ChildItem | Where-Object {$_.Length -gt 1MB} | Sort-Object Length"#, A),
+            (r#"'{0} files' -f 3"#, A),
+            (r#"$null = New-Item -ItemType Directory build"#, A),
+            (r#"if (Test-Path build) {Remove-Item build -Recurse -Force}"#, A),
+            (r#"$x = Remove-Item C:\Users\u\other -Recurse -Force"#, C),
+            (r#"Get-Process | ForEach-Object {$_.Name}"#, A),
+            (r#"[int]$n = Read-Host"#, A),
+            (r#"$a, $b = 1, 2"#, A),
+            (r#"$lines = Get-Content log.txt | Select-String error"#, A),
+            (r#"Invoke-Command -ComputerName srv {Get-Service}"#, A),
+        ] {
+            assert_eq!(ps(c), want, "{c}");
+        }
+    }
+
+    #[test]
     fn corpus_powershell() {
         let ps = |c: &str| check(c, ShellKind::Pwsh, &Ctx { cwd: PathBuf::from(r"C:\Users\u\proj"), home: PathBuf::from(r"C:\Users\u"), mode: Mode::Standard, allow: vec![], confirm: vec![], git_dirty: Box::new(|| false) }).level;
         assert_eq!(ps(r#"Remove-Item -Recurse -Force C:\"#), B);
@@ -1465,3 +1575,4 @@ pub const DEFAULT_CONFIRM: &[&str] = &[
     "qwencloud plugin install*",
     "qwencloud plugin uninstall*",
 ];
+
