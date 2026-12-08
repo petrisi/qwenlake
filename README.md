@@ -278,6 +278,11 @@ server's tool list sits in the agent's context. Servers are configured in `mcp.j
 
 ## Media and vision
 
+![An image generated with qwen-image-3.0-pro, shown inline and in the side pane](docs/images/media.webp)
+
+*Shown as in a terminal with graphics support (kitty, WezTerm, foot, iTerm2); other terminals get a
+coloured half-block preview.*
+
 All media models run on the same Token Plan key: images (qwen-image-3.0-pro, wan2.7-image/-pro),
 video (wan3.0-video, happyhorse-1.1-t2v/i2v), text-to-speech (qwen-audio-3.0-tts-plus) and speech
 recognition (qwen-audio-3.0-asr-flash). Results are downloaded immediately into the session's
