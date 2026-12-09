@@ -261,20 +261,23 @@ pub(crate) async fn run_shell(
                 out.push(&l);
             }
             st = child.wait() => break Some(st),
-            _ = cancel.cancelled() => { kill_tree(pid); let _ = child.kill().await; break None; }
-            _ = &mut deadline => { kill_tree(pid); let _ = child.kill().await;
+            _ = cancel.cancelled() => { kill_tree(pid).await; let _ = child.kill().await; break None; }
+            _ = &mut deadline => { kill_tree(pid).await; let _ = child.kill().await;
                 notes.push_str(&format!("\n[timed out after {} s]\n", timeout.as_secs())); break None; }
         }
     };
     // The command has ended (or was stopped). Background processes it started (`server &`,
     // `Xvfb &`) inherit its stdout/stderr and keep the pipe open, so never wait for the end of
     // output: allow a short grace period, then return and tell the agent what is still running.
+    // A command that was stopped (cancel, timeout) had its process tree killed: collect what is
+    // left briefly and add no note (it would claim the command finished and left processes).
+    let stopped = status.is_none();
     let mut lingering = false;
-    let deadline = tokio::time::Instant::now() + LINGER_GRACE;
+    let deadline = tokio::time::Instant::now() + if stopped { STOPPED_GRACE } else { LINGER_GRACE };
     for r in readers {
         tokio::select! {
-            res = tokio::time::timeout_at(deadline, r) => if res.is_err() { lingering = true },
-            _ = cancel.cancelled() => lingering = true,
+            res = tokio::time::timeout_at(deadline, r) => if res.is_err() && !stopped { lingering = true },
+            _ = cancel.cancelled(), if !stopped => lingering = true,
         }
     }
     while let Ok(l) = lrx.try_recv() {
@@ -282,7 +285,7 @@ pub(crate) async fn run_shell(
         out.push(&l);
     }
     if lingering {
-        notes.push_str(&lingering_note(pid));
+        notes.push_str(&lingering_note(pid, shell));
     }
     let output = out.finish() + &notes;
     match status {
@@ -390,6 +393,8 @@ fn strip_ansi(s: &str) -> String {
 
 /// How long to wait for remaining output after the command's main process has ended.
 const LINGER_GRACE: Duration = Duration::from_secs(2);
+/// After a cancel or timeout killed the command's process tree: remaining output, briefly.
+const STOPPED_GRACE: Duration = Duration::from_millis(300);
 
 /// Processes of the command's process group that are still running (unix: /proc scan).
 #[cfg(target_os = "linux")]
@@ -410,7 +415,7 @@ pub fn group_members(pgid: u32) -> Vec<(u32, String)> {
     out
 }
 
-fn lingering_note(pid: Option<u32>) -> String {
+fn lingering_note(pid: Option<u32>, shell: ShellKind) -> String {
     #[cfg(target_os = "linux")]
     let procs: Vec<String> = pid.map(group_members).unwrap_or_default().into_iter().map(|(p, c)| format!("  {p} {}", c.chars().take(120).collect::<String>())).collect();
     #[cfg(not(target_os = "linux"))]
@@ -419,15 +424,20 @@ fn lingering_note(pid: Option<u32>) -> String {
         vec![]
     };
     let list = if procs.is_empty() { String::new() } else { format!(":\n{}", procs.join("\n")) };
+    let advice = match shell {
+        ShellKind::Bash => "Redirect the output of background processes (e.g. `cmd >/tmp/cmd.log 2>&1 &`) and stop them when \
+                            done (`kill <pid>`)",
+        _ => "Start background processes with their output in a file (`Start-Process … -RedirectStandardOutput <file>`, \
+              or `Start-Job`) and stop them when done (`Stop-Process -Id <pid>`)",
+    };
     format!(
         "\n[note: the command finished, but background process(es) it started are still running and keep its \
-         output open{list}\nTheir later output is not shown. Redirect the output of background processes \
-         (e.g. `cmd >/tmp/cmd.log 2>&1 &`) and stop them when done (`kill <pid>`), unless they should keep running.]"
+         output open{list}\nTheir later output is not shown. {advice}, unless they should keep running.]"
     )
 }
 
 #[cfg(unix)]
-fn kill_tree(pid: Option<u32>) {
+async fn kill_tree(pid: Option<u32>) {
     if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) {
         // Negative pid = the whole process group created with process_group(0). A direct system
         // call: `kill -KILL -<pid>` is parsed differently by procps versions and can miss the group.
@@ -436,10 +446,17 @@ fn kill_tree(pid: Option<u32>) {
         }
     }
 }
+/// Windows: `taskkill /T` stops the command with its child processes. Its report ("SUCCESS:
+/// The process with PID …") must not reach qwenlake's own terminal (it was printed over the
+/// TUI), and it gets no console window of its own.
 #[cfg(not(unix))]
-fn kill_tree(pid: Option<u32>) {
+async fn kill_tree(pid: Option<u32>) {
     if let Some(pid) = pid {
-        let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).status();
+        let mut c = tokio::process::Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        c.creation_flags(CREATE_NO_WINDOW);
+        let _ = c.status().await;
     }
 }
 
@@ -676,6 +693,72 @@ mod tests {
         let out = execute("shell", r#"{"command":"setsid sleep 8 & sleep 30 | cat"}"#, &ToolCtx::new(ShellKind::Bash), cancel, tx).await;
         assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
         assert!(out.output.contains("cancelled"));
+    }
+
+    /// A command stopped by cancel or timeout was killed with its children: the result must not
+    /// claim that it finished and left background processes running (#525).
+    #[tokio::test]
+    async fn stopped_commands_get_no_lingering_note() {
+        let ctx = ToolCtx::new(ShellKind::platform_default());
+        let long = if cfg!(windows) { "'started'; Start-Sleep 30" } else { "echo started; sleep 30" };
+        for _ in 0..5 {
+            // the false note came from a random choice between two ready branches: repeat
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+            let c2 = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                c2.cancel();
+            });
+            let out = run_shell(long, &ctx, Duration::from_secs(60), cancel, tx).await;
+            assert!(out.output.contains("[cancelled by user]"), "{}", out.output);
+            assert!(!out.output.contains("still running"), "{}", out.output);
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let out = run_shell(long, &ctx, Duration::from_secs(2), CancellationToken::new(), tx).await;
+        assert!(out.output.contains("[timed out after 2 s]") && !out.output.contains("still running"), "{}", out.output);
+    }
+
+    #[test]
+    fn lingering_advice_fits_the_shell() {
+        let bash = lingering_note(None, ShellKind::Bash);
+        assert!(bash.contains("kill <pid>") && !bash.contains("Stop-Process"), "{bash}");
+        for s in [ShellKind::Pwsh, ShellKind::platform_default()].into_iter().filter(|s| *s != ShellKind::Bash) {
+            let ps = lingering_note(None, s);
+            assert!(ps.contains("Stop-Process -Id <pid>") && !ps.contains("/tmp/"), "{ps}");
+        }
+        // no process list: no dangling colon
+        assert!(bash.contains("keep its output open\nTheir"), "{bash}");
+    }
+
+    /// Windows: cancelling must not print taskkill's "SUCCESS: The process with PID …" lines into
+    /// qwenlake's terminal (they appeared over the TUI). Runs the helper below in a child test
+    /// process and checks what reached that process's own stdout/stderr.
+    #[cfg(windows)]
+    #[test]
+    fn cancel_prints_nothing_to_the_terminal() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "tools::tests::cancel_helper_for_terminal_check", "--nocapture", "--test-threads=1"])
+            .output()
+            .unwrap();
+        let all = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert!(all.contains("1 passed"), "{all}");
+        assert!(!all.contains("SUCCESS") && !all.contains("has been terminated"), "{all}");
+    }
+
+    #[cfg(windows)]
+    #[ignore]
+    #[tokio::test]
+    async fn cancel_helper_for_terminal_check() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            c2.cancel();
+        });
+        let out = run_shell("cmd /c ping -n 30 127.0.0.1", &ToolCtx::new(ShellKind::platform_default()), Duration::from_secs(60), cancel, tx).await;
+        assert!(out.output.contains("[cancelled by user]"), "{}", out.output);
     }
 
     #[tokio::test]
