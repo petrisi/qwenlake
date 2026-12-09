@@ -93,6 +93,16 @@ impl Provider for MockProvider {
             } else {
                 None
             };
+            // Parallel-call tests: "gen-batch PROGRAM" sends four `PROGRAM gen image "pN"` calls.
+            if let (Some(prog), true) = (last_user.strip_prefix("gen-batch "), matches!(&last, Some(m) if m.role == Role::User)) {
+                for i in 0..4 {
+                    let args = serde_json::json!({ "command": format!("{} gen image \"p{}\"", prog.trim(), i + 1) }).to_string();
+                    let id = format!("gen_{i}_{}", req.messages.len());
+                    let _ = tx.send(Ok(StreamEvent::ToolCallDelta { index: i, id: Some(id), name: Some("shell".into()), arguments: args })).await;
+                }
+                let _ = tx.send(Ok(StreamEvent::Finish("tool_calls".into()))).await;
+                return;
+            }
             // Skill tests: "skill-load NAME" / "skill-unload NAME" call the skill tool.
             for action in ["load", "unload"] {
                 if let (Some(name), true) = (last_user.strip_prefix(&format!("skill-{action} ")), matches!(&last, Some(m) if m.role == Role::User)) {

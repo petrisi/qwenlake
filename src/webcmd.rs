@@ -217,10 +217,7 @@ async fn download(url: &str, dir: &std::path::Path, name: &str) -> anyhow::Resul
         Ok(image::ImageFormat::Bmp) => "bmp",
         _ => anyhow::bail!("not an image ({ctype})"),
     };
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join(format!("{name}.{ext}"));
-    std::fs::write(&path, &bytes)?;
-    Ok(path)
+    Ok(ql_media::write_new(dir, name, ext, &bytes)?)
 }
 
 pub async fn run(cmd: WebCmd) -> anyhow::Result<()> {
@@ -269,8 +266,12 @@ pub async fn run(cmd: WebCmd) -> anyhow::Result<()> {
                 println!("{header}\n{content}\n\n{}", credits(&v));
             } else {
                 let host = url.split('/').nth(2).unwrap_or("page");
-                let p = ql_media::artifacts_dir().join(format!("web-{}-{}.md", slug(host), chrono::Local::now().format("%H%M%S")));
-                save(&p)?;
+                let p = ql_media::write_new(
+                    &ql_media::artifacts_dir(),
+                    &format!("web-{}-{}", slug(host), chrono::Local::now().format("%H%M%S")),
+                    "md",
+                    format!("<!-- {url} -->\n{content}\n").as_bytes(),
+                )?;
                 let cut = content.char_indices().nth(PRINT_LIMIT).map(|(i, _)| i).unwrap_or(content.len());
                 println!(
                     "{header}\n{}\n\n[… page truncated: showing {} of {} chars. Full page saved: {} — use `read` with offset/limit or grep it.]\n{}",

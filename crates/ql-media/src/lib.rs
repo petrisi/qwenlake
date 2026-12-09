@@ -266,11 +266,8 @@ impl Client {
     /// Download a result URL into `dir` (file name from `stem` + the URL's extension).
     pub async fn download(&self, url: &str, dir: &Path, stem: &str) -> Result<PathBuf> {
         let ext = url.split('?').next().and_then(|u| u.rsplit('.').next()).filter(|e| e.len() <= 5 && !e.contains('/')).unwrap_or("bin");
-        tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
-        let path = dir.join(format!("{stem}.{ext}"));
         let bytes = self.http.get(url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
-        tokio::fs::write(&path, &bytes).await.map_err(|e| e.to_string())?;
-        Ok(path)
+        write_new(dir, stem, ext, &bytes).map_err(|e| e.to_string())
     }
 }
 
@@ -370,6 +367,26 @@ pub fn artifacts_dir() -> PathBuf {
         .join(format!("cli-{}", chrono::Local::now().format("%Y%m%d")))
 }
 
+/// Write `bytes` to a NEW file `dir/<stem>.<ext>`, or `<stem>-2.<ext>`, `-3`, … if that name is
+/// taken: never overwrites, so parallel runs with the same name each keep their file.
+pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    for n in 1..10_000 {
+        let name = if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                f.write_all(bytes)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(format!("no free file name for {stem}.{ext} in {}", dir.display())))
+}
+
 /// File stem from a prompt: `20261205-1432-lighthouse-at-dusk`.
 pub fn stem(prompt: &str) -> String {
     let mut slug = String::new();
@@ -389,6 +406,27 @@ pub fn stem(prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_files_never_overwrite() {
+        let d = std::env::temp_dir().join(format!("ql-media-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // two runs with the same prompt in the same second: two files
+        let ps: Vec<PathBuf> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..8).map(|i| { let d = &d; s.spawn(move || write_new(d, "20261209-120000-a-cat", "png", format!("img{i}").as_bytes()).unwrap()) }).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut names: Vec<String> = ps.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 8, "{names:?}");
+        assert!(names.contains(&"20261209-120000-a-cat.png".to_string()) && names.contains(&"20261209-120000-a-cat-2.png".to_string()));
+        let mut contents: Vec<String> = ps.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect();
+        contents.sort();
+        contents.dedup();
+        assert_eq!(contents.len(), 8);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn data_uris_and_names() {
