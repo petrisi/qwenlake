@@ -118,6 +118,8 @@ pub struct CoreConfig {
     pub keep_recent_tokens: u64,
     /// How long the provider's prompt cache is assumed to last after a request (seconds). A
     /// request after a longer pause is uncached anyway, so pending skill unloads are applied then.
+    /// Default 1200: measured on qwen4-max (2026-12-09), the implicit cache was fully kept after
+    /// gaps up to 20 min, partly after 30–45 min, and gone after 60 min.
     pub cache_ttl_secs: u64,
     /// Run independent calls of one reply at the same time (reads, `qwenlake gen` commands).
     pub parallel_tools: bool,

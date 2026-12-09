@@ -385,3 +385,11 @@ directly before a quote also makes a call run in order. Plain backslashes (Windo
 allowed. Cases: 41 plus background.
 
 The dry-run script from #506 is `tests/plan4-dryrun.py` (updated with the same rules).
+
+## Implementation notes
+
+- Plan 3, cache lifetime: QwenCloud documents 5 min only for the explicit cache. Measured on
+  qwen4-max (implicit cache, 8.6k-token prompt, same request again after the gap): cached
+  8,448 tokens after 1, 3, 5, 7, 10, 15 and 20 min; 4,608 after 30 and 45 min; 0 after 60 min.
+  Default `cache_ttl_secs` = 1200.
+- Plan 4: `agent` calls keep their own groups, as before, instead of sharing a group with gen calls.

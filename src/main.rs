@@ -393,7 +393,7 @@ async fn real_main() -> anyhow::Result<()> {
                 effort,
                 compact_at: s.cfg.compact_at.unwrap_or(160_000),
                 keep_recent_tokens: s.cfg.keep_recent_tokens.unwrap_or(20_000),
-                cache_ttl_secs: s.cfg.cache_ttl_secs.unwrap_or(300),
+                cache_ttl_secs: s.cfg.cache_ttl_secs.unwrap_or(1200),
                 parallel_tools: s.cfg.parallel_tools.unwrap_or(true),
                 tool_concurrency: s.cfg.tool_concurrency.unwrap_or(3),
                 skills: Some(Arc::new(library)),
