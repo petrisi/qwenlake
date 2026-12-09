@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -26,15 +26,15 @@ chrono = "0.4.45"
 clap = { version = "4.6.10", features = ["derive"] }
 dirs = "7.0.0"
 futures = "0.3.34"
-ql-core = { version = "0.1.4", path = "crates/ql-core" }
-ql-embed = { version = "0.1.4", path = "crates/ql-embed" }
-ql-mcp = { version = "0.1.4", path = "crates/ql-mcp" }
-ql-media = { version = "0.1.4", path = "crates/ql-media" }
-ql-memory = { version = "0.1.4", path = "crates/ql-memory" }
-ql-provider = { version = "0.1.4", path = "crates/ql-provider" }
-ql-search = { version = "0.1.4", path = "crates/ql-search" }
-ql-skills = { version = "0.1.4", path = "crates/ql-skills" }
-ql-tui = { version = "0.1.4", path = "crates/ql-tui", default-features = false }
+ql-core = { version = "0.1.5", path = "crates/ql-core" }
+ql-embed = { version = "0.1.5", path = "crates/ql-embed" }
+ql-mcp = { version = "0.1.5", path = "crates/ql-mcp" }
+ql-media = { version = "0.1.5", path = "crates/ql-media" }
+ql-memory = { version = "0.1.5", path = "crates/ql-memory" }
+ql-provider = { version = "0.1.5", path = "crates/ql-provider" }
+ql-search = { version = "0.1.5", path = "crates/ql-search" }
+ql-skills = { version = "0.1.5", path = "crates/ql-skills" }
+ql-tui = { version = "0.1.5", path = "crates/ql-tui", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["full"] }
