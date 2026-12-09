@@ -8,6 +8,8 @@ Future items noted during review, not part of this work:
 - `qwenlake sessions prune`: retention and cleanup for session logs and artifacts.
 - Support for the user's own models on QwenCloud, with detection of model capabilities (vision,
   tool_images, …) instead of guessing them.
+- `qwenlake gen --out <path>` (plan #540, cancelled 2026-12-09): revisit only if copying generated files
+  from the artifacts folder starts causing real failures (measured: 5 copies, 0 errors).
 
 ## Plan 1: image copies (approved: #500)
 
