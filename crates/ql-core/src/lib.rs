@@ -340,9 +340,30 @@ impl Agent {
     }
 
     /// Append to the session log, tracking context growth.
-    fn record(&mut self, e: Entry) {
+    fn record(&mut self, mut e: Entry) {
+        // Images enter the history as copies: what the model saw must not change when the file is
+        // overwritten or deleted later (and earlier requests stay byte-identical for the cache).
+        if let Entry::User { images, .. } | Entry::ToolResult { images, .. } = &mut e {
+            if !images.is_empty() {
+                let dir = self.artifacts_dir();
+                for p in images.iter_mut() {
+                    if let Some(c) = vision::keep_copy(p, &dir) {
+                        *p = c;
+                    }
+                }
+            }
+        }
         self.chars_since_usage += compact::entry_chars(&e);
         self.log.append(e);
+    }
+
+    /// This session's artifacts folder (`QWENLAKE_ARTIFACTS` of its commands).
+    fn artifacts_dir(&self) -> PathBuf {
+        self.child_env
+            .iter()
+            .find(|(k, _)| k == "QWENLAKE_ARTIFACTS")
+            .map(|(_, v)| PathBuf::from(v))
+            .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("qwenlake").join("artifacts").join(&self.log.id))
     }
 
     fn threshold(&self) -> u64 {
@@ -1810,6 +1831,49 @@ mod tests {
             let _ = h.task.await;
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[tokio::test]
+    async fn viewed_images_are_kept_as_they_were_seen() {
+        // Regression (session 20261209-083820): an image file overwritten after it was viewed
+        // changed every earlier view of it, because the history held only the path.
+        let d = std::env::temp_dir().join(format!("ql-view-{}", new_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let img = d.join("09-bars.png");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30])).save(&img).unwrap();
+        let mut c = cfg();
+        c.sessions_dir = Some(d.join("sessions"));
+        let mut h = spawn(Arc::new(MockProvider { delay: Duration::from_millis(1) }), c);
+        h.commands.send(Command::Submit(format!("view-image {}", img.display()))).unwrap();
+        collect_until_idle(&mut h, 0).await;
+        image::RgbImage::from_pixel(8, 8, image::Rgb([30, 200, 30])).save(&img).unwrap();
+        h.commands.send(Command::Submit(format!("view-image {}", img.display()))).unwrap();
+        collect_until_idle(&mut h, 0).await;
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+
+        let s = &sessions::list(&d.join("sessions"))[0];
+        let entries = sessions::load_entries(&s.path).unwrap();
+        let seen: Vec<String> = entries.iter().filter_map(|e| if let Entry::ToolResult { images, .. } = e { images.first().cloned() } else { None }).collect();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen.iter().all(|p| vision::is_copy(p)), "{seen:?}");
+        assert_ne!(seen[0], seen[1]);
+        // the file is gone: both views are still sent, and they differ
+        std::fs::remove_file(&img).unwrap();
+        let mut msgs = log::project(&entries, "sys");
+        vision::prepare(&mut msgs, true);
+        let uris: Vec<&String> = msgs.iter().flat_map(|m| m.images.iter()).collect();
+        assert_eq!(uris.len(), 2);
+        assert_ne!(uris[0], uris[1]);
+        assert!(msgs.iter().all(|m| !m.content.contains("image unavailable")));
+        // the same history gives byte-identical requests (prompt cache)
+        let mut again = log::project(&entries, "sys");
+        vision::prepare(&mut again, true);
+        assert_eq!(serde_json::to_string(&msgs.iter().map(|m| m.to_wire(true)).collect::<Vec<_>>()).unwrap(), serde_json::to_string(&again.iter().map(|m| m.to_wire(true)).collect::<Vec<_>>()).unwrap());
+        let copies = std::path::Path::new(&seen[0]).parent().unwrap().parent().unwrap().to_path_buf();
+        assert!(copies.ends_with(&s.id), "copies go to the session's artifacts folder: {}", copies.display());
+        let _ = std::fs::remove_dir_all(&copies);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[tokio::test]
