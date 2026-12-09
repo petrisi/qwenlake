@@ -174,6 +174,30 @@ pub const HISTORY_HINT_BM25: f32 = 25.0;
 
 /// One line about the machine for the system prompt: OS and version, architecture, and on Linux
 /// the desktop session (Wayland/X11, desktop) or "no graphical session".
+/// Calls of a parallel group that are running and waiting for a slot; every change updates the
+/// status line ("running 3 tools, 1 waiting").
+#[derive(Default)]
+struct GroupCounts {
+    running: std::sync::atomic::AtomicIsize,
+    waiting: std::sync::atomic::AtomicIsize,
+}
+
+impl GroupCounts {
+    fn change(&self, ev: &mpsc::UnboundedSender<Event>, running: isize, waiting: isize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let r = self.running.fetch_add(running, SeqCst) + running;
+        let w = self.waiting.fetch_add(waiting, SeqCst) + waiting;
+        if r > 0 || w > 0 {
+            let _ = ev.send(Event::State(AgentState::RunningTool(group_label(r.max(0) as usize, w.max(0) as usize))));
+        }
+    }
+}
+
+fn group_label(running: usize, waiting: usize) -> String {
+    let tools = if running == 1 { "1 tool".to_string() } else { format!("{running} tools") };
+    if waiting > 0 { format!("{tools}, {waiting} waiting") } else { tools }
+}
+
 /// Pending skill unloads are applied when the next request is uncached anyway, or when the
 /// context reaches 70% of the compaction threshold (headroom matters more than the cache then).
 fn unload_due(cold: bool, estimate: u64, threshold: u64) -> bool {
@@ -1522,18 +1546,32 @@ impl Agent {
                 }
             }
         }
-        self.emit(Event::State(AgentState::RunningTool(format!("{} tools", calls.len()))));
-        for c in &calls {
-            self.emit(Event::ToolStarted { call_id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() });
+        // Refused calls are shown as done at once; the others appear when they actually start
+        // (a call waiting for a slot is counted as "waiting" in the status line, not shown running).
+        for (i, c) in calls.iter().enumerate() {
+            if let Some(msg) = refused.get(&i) {
+                self.emit(Event::ToolStarted { call_id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() });
+                self.emit(Event::ToolFinished { call_id: c.id.clone(), is_error: true, output: msg.clone(), diff: None });
+            }
         }
         let cancel = CancellationToken::new();
         let limit = Arc::new(tokio::sync::Semaphore::new(self.cfg.tool_concurrency.max(1)));
+        let counts = Arc::new(GroupCounts::default());
         let mut work = futures::stream::FuturesUnordered::new();
         for (i, c) in calls.iter().enumerate().filter(|(i, _)| !refused.contains_key(i)) {
-            let (ctx, ev, cancel, limit) = (self.tool_ctx(), self.ev.clone(), cancel.clone(), limit.clone());
+            let (ctx, ev, cancel, limit, counts) = (self.tool_ctx(), self.ev.clone(), cancel.clone(), limit.clone(), counts.clone());
             let (id, name, args) = (c.id.clone(), c.name.clone(), c.arguments.clone());
             work.push(async move {
-                let _permit = if name == "shell" { limit.acquire_owned().await.ok() } else { None };
+                let _permit = if name == "shell" {
+                    counts.change(&ev, 0, 1);
+                    let p = limit.acquire_owned().await.ok();
+                    counts.change(&ev, 1, -1);
+                    p
+                } else {
+                    counts.change(&ev, 1, 0);
+                    None
+                };
+                let _ = ev.send(Event::ToolStarted { call_id: id.clone(), name: name.clone(), arguments: args.clone() });
                 let (ptx, mut prx) = mpsc::unbounded_channel::<String>();
                 let fwd = {
                     let (ev, id) = (ev.clone(), id.clone());
@@ -1546,6 +1584,7 @@ impl Agent {
                 let out = tools::execute(&name, &args, &ctx, cancel, ptx).await;
                 let _ = fwd.await;
                 let _ = ev.send(Event::ToolFinished { call_id: id, is_error: out.is_error, output: out.output.clone(), diff: out.diff.clone() });
+                counts.change(&ev, -1, 0);
                 (i, out)
             });
         }
@@ -1576,13 +1615,12 @@ impl Agent {
         drop(work);
         for (i, c) in calls.into_iter().enumerate() {
             let o = match (refused.remove(&i), results[i].take()) {
-                (Some(msg), _) => {
-                    self.emit(Event::ToolFinished { call_id: c.id.clone(), is_error: true, output: msg.clone(), diff: None });
-                    tools::ToolOutcome::error(msg)
-                }
+                (Some(msg), _) => tools::ToolOutcome::error(msg),
                 (None, Some(o)) => o,
                 (None, None) => {
+                    // never started (waiting for a slot) or abandoned: show it as cancelled
                     let msg = "[cancelled by user before completion]".to_string();
+                    self.emit(Event::ToolStarted { call_id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() });
                     self.emit(Event::ToolFinished { call_id: c.id.clone(), is_error: true, output: msg.clone(), diff: None });
                     tools::ToolOutcome::error(msg)
                 }
@@ -2028,6 +2066,41 @@ mod tests {
             let _ = h.task.await;
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn group_status_counts_waiting_calls() {
+        assert_eq!(group_label(3, 1), "3 tools, 1 waiting");
+        assert_eq!(group_label(1, 0), "1 tool");
+        assert_eq!(group_label(2, 0), "2 tools");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_call_waiting_for_a_slot_is_shown_as_waiting() {
+        let d = std::env::temp_dir().join(format!("ql-wait-{}", new_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let prog = fake_qwenlake(&d);
+        let mut c = cfg();
+        c.tool_concurrency = 3;
+        let mut h = spawn(Arc::new(MockProvider { delay: Duration::from_millis(1) }), c);
+        h.commands.send(Command::Submit(format!("gen-batch {}", prog.display()))).unwrap();
+        let (mut labels, mut started_at_once, mut finished, mut replied) = (vec![], 0, false, false);
+        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(20), h.events.recv()).await {
+            match e {
+                Event::State(AgentState::RunningTool(l)) => labels.push(l),
+                Event::ToolStarted { .. } if !finished => started_at_once += 1,
+                Event::ToolFinished { .. } => finished = true,
+                Event::AssistantDone { .. } => replied = true,
+                Event::State(AgentState::Idle) if replied => break,
+                _ => {}
+            }
+        }
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(labels.iter().any(|l| l == "3 tools, 1 waiting"), "{labels:?}");
+        assert_eq!(started_at_once, 3, "the 4th call is shown only when a slot frees");
     }
 
     #[test]
