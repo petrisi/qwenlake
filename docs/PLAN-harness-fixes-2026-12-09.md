@@ -10,6 +10,9 @@ Future items noted during review, not part of this work:
   tool_images, …) instead of guessing them.
 - `qwenlake gen --out <path>` (plan #540, cancelled 2026-12-09): revisit only if copying generated files
   from the artifacts folder starts causing real failures (measured: 5 copies, 0 errors).
+- Windows: the run_shell tests in the Unix-only `tests` module of tools.rs (cancel, timeout,
+  background_process_does_not_block_the_shell, …) have never run on Windows (found in the PR #42 review).
+- Windows: a `!cmd` shell command typed by the user can't be cancelled with Ctrl-C (it keeps running).
 
 ## Plan 1: image copies (approved: #500)
 
