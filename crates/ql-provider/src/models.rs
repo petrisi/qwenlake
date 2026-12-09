@@ -32,6 +32,10 @@ pub struct ModelInfo {
     pub efforts: Vec<String>,
     #[serde(default = "yes")]
     pub replay_reasoning: bool,
+    /// Accepts images inside tool results (role=tool content parts). When false, qwenlake sends
+    /// them in one labelled notice after the batch of results instead.
+    #[serde(default = "yes")]
+    pub tool_images: bool,
     #[serde(default)]
     pub night_discount: u8,
     #[serde(default)]

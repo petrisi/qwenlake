@@ -162,7 +162,7 @@ pub async fn execute(
             if crate::vision::is_image(&full) {
                 return match crate::vision::dimensions(&full) {
                     Some((w, h)) => ToolOutcome {
-                        output: format!("Image {path} ({w}×{h}). It is attached for you to view."),
+                        output: format!("Image {path} ({w}×{h}). It is attached for you to view, as it is now (later changes to the file do not change this view)."),
                         is_error: false,
                         diff: None,
                         images: vec![full],

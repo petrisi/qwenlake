@@ -31,7 +31,7 @@ impl Provider for MockProvider {
                 .messages
                 .iter()
                 .rev()
-                .find(|m| m.role == Role::User && !m.content.starts_with("[qwenlake hint"))
+                .find(|m| m.role == Role::User && !m.content.starts_with("[qwenlake notice"))
                 .map(|m| m.content.clone())
                 .unwrap_or_default();
             let users: Vec<String> = req
