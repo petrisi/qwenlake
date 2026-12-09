@@ -1,0 +1,218 @@
+{
+ "01": {
+  "title": "Chart 01: quarterly volume, region 1",
+  "values": [
+   56,
+   34,
+   65,
+   21,
+   24,
+   83
+  ],
+  "color": [
+   197,
+   90,
+   17
+  ],
+  "bars": "flat",
+  "background": "light"
+ },
+ "02": {
+  "title": "Chart 02: quarterly volume, region 2",
+  "values": [
+   27,
+   61,
+   89,
+   22,
+   79,
+   42
+  ],
+  "color": [
+   84,
+   130,
+   53
+  ],
+  "bars": "flat",
+  "background": "light"
+ },
+ "03": {
+  "title": "Chart 03: quarterly volume, region 3",
+  "values": [
+   19,
+   26,
+   70,
+   68,
+   23,
+   45
+  ],
+  "color": [
+   112,
+   48,
+   160
+  ],
+  "bars": "flat",
+  "background": "dark"
+ },
+ "04": {
+  "title": "Chart 04: quarterly volume, region 4",
+  "values": [
+   26,
+   85,
+   69,
+   22,
+   87,
+   30
+  ],
+  "color": [
+   46,
+   117,
+   182
+  ],
+  "bars": "flat",
+  "background": "light"
+ },
+ "05": {
+  "title": "Chart 05: quarterly volume, region 5",
+  "values": [
+   43,
+   95,
+   95,
+   89,
+   22,
+   88
+  ],
+  "color": [
+   197,
+   90,
+   17
+  ],
+  "bars": "drop",
+  "background": "light"
+ },
+ "06": {
+  "title": "Chart 06: quarterly volume, region 6",
+  "values": [
+   89,
+   65,
+   21,
+   43,
+   20,
+   86
+  ],
+  "color": [
+   84,
+   130,
+   53
+  ],
+  "bars": "flat",
+  "background": "light"
+ },
+ "07": {
+  "title": "Chart 07: quarterly volume, region 7",
+  "values": [
+   32,
+   52,
+   68,
+   33,
+   84,
+   30
+  ],
+  "color": [
+   112,
+   48,
+   160
+  ],
+  "bars": "flat",
+  "background": "dark"
+ },
+ "08": {
+  "title": "Chart 08: quarterly volume, region 8",
+  "values": [
+   88,
+   54,
+   86,
+   38,
+   28,
+   89
+  ],
+  "color": [
+   46,
+   117,
+   182
+  ],
+  "bars": "flat",
+  "background": "light"
+ },
+ "09": {
+  "title": "Chart 09: quarterly volume, region 9",
+  "values": [
+   88,
+   39,
+   62,
+   27,
+   85,
+   23
+  ],
+  "color": [
+   197,
+   90,
+   17
+  ],
+  "bars": "drop",
+  "background": "light"
+ },
+ "10": {
+  "title": "Chart 10: quarterly volume, region 10",
+  "values": [
+   87,
+   22,
+   94,
+   41,
+   78,
+   83
+  ],
+  "color": [
+   84,
+   130,
+   53
+  ],
+  "bars": "flat",
+  "background": "light"
+ },
+ "11": {
+  "title": "Chart 11: quarterly volume, region 11",
+  "values": [
+   69,
+   55,
+   74,
+   89,
+   73,
+   61
+  ],
+  "color": [
+   112,
+   48,
+   160
+  ],
+  "bars": "flat",
+  "background": "dark"
+ },
+ "12": {
+  "title": "Chart 12: quarterly volume, region 12",
+  "values": [
+   53,
+   46,
+   38,
+   46,
+   25,
+   88
+  ],
+  "color": [
+   46,
+   117,
+   182
+  ],
+  "bars": "flat",
+  "background": "light"
+ }
+}
