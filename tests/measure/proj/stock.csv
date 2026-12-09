@@ -1,0 +1,6 @@
+sku,name,qty,unit_price,tags
+A100,Bolt M6,120,0.12,hardware;metal
+A101,Nut M6,3,0.05,hardware;metal
+B200,Glue,4,6.5,chemical
+B201,Tape,12,2.25,office;adhesive
+C300,Drill bit 6mm,2,3.8,tools;metal
