@@ -63,6 +63,8 @@ const CURLY_SINGLE: [char; 4] = ['\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}']
 /// Words of a command line, or `None` when it could do more than run one program:
 /// - outside quotes: any of | & ; < > ` ( ) { } or a newline, `$(`, or a typographic quote
 ///   (PowerShell evaluates `(…)` and `@(…)` in arguments, and ends strings at curly quotes);
+///   a backslash or `$` right before a quote (bash reads `\'` as a literal quote and `$'…'` as
+///   an escape string, so the quoting would be read differently than here);
 /// - inside double quotes: `$` or a backtick (both shells expand them there), `\"` (bash
 ///   treats it as an escaped quote, PowerShell does not, so the two would split it differently),
 ///   or a curly double quote; inside single quotes: a curly single quote;
@@ -95,6 +97,7 @@ fn tokens(cmd: &str) -> Option<Vec<String>> {
                     || CURLY_DOUBLE.contains(&c)
                     || CURLY_SINGLE.contains(&c)
                     || (c == '$' && chars.get(i + 1) == Some(&'('))
+                    || ((c == '\\' || c == '$') && matches!(chars.get(i + 1), Some('\'' | '"')))
                 {
                     return None;
                 } else if c.is_whitespace() {
@@ -171,6 +174,12 @@ mod tests {
             "qwenlake gen image \"a \u{201d} ; rm x ; \u{201c}\"",
             "qwenlake gen image 'a \u{2019} ; rm x ; \u{2018}'",
             "qwenlake gen image \u{201c}x\u{201d}",
+            // review #515 (verified with bash 5): \' and \" outside quotes are literal in bash
+            r#"qwenlake gen image \' ; rm x ; \'"#,
+            r#"qwenlake gen image \'x ; rm x ; y\'"#,
+            r#"qwenlake gen image \" ; rm x ; \""#,
+            r#"qwenlake gen image $'a\' b' c"#,
+            r#"qwenlake gen image $"x""#,
         ];
         for c in parallel {
             assert!(is_parallel_gen(&shell(c)), "should run in parallel: {c}");
@@ -180,7 +189,7 @@ mod tests {
         }
         let bg = serde_json::json!({ "command": r#"qwenlake gen image "x""#, "background": true }).to_string();
         assert!(!is_parallel_gen(&bg), "background calls run in order");
-        assert_eq!(parallel.len() + in_order.len() + 1, 37);
+        assert_eq!(parallel.len() + in_order.len() + 1, 42);
     }
 
     #[test]
