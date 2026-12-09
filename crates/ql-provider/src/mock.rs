@@ -93,6 +93,13 @@ impl Provider for MockProvider {
             } else {
                 None
             };
+            // Image tests: view an image file with `read`.
+            if let (Some(path), true) = (last_user.strip_prefix("view-image "), matches!(&last, Some(m) if m.role == Role::User)) {
+                let args = serde_json::json!({ "path": path.trim() }).to_string();
+                let _ = tx.send(Ok(StreamEvent::ToolCallDelta { index: 0, id: Some(format!("view_{}", req.messages.len())), name: Some("read".into()), arguments: args })).await;
+                let _ = tx.send(Ok(StreamEvent::Finish("tool_calls".into()))).await;
+                return;
+            }
             // Cancel test: a read that never finishes (a FIFO with no writer).
             if let (Some(path), true) = (last_user.strip_prefix("hang-read "), matches!(&last, Some(m) if m.role == Role::User)) {
                 let args = serde_json::json!({ "path": path.trim() }).to_string();

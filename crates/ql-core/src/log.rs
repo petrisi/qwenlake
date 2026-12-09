@@ -207,8 +207,8 @@ pub fn project(entries: &[Entry], system_prompt: &str) -> Vec<Message> {
                         tool_images.extend(images.iter().cloned());
                     }
                     if pending.is_empty() && !tool_images.is_empty() {
-                        let names: Vec<String> = tool_images.iter().map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()).collect();
-                        let mut m = Message::user(format!("[images returned by the tools above: {}]", names.join(", ")));
+                        let names: Vec<String> = tool_images.iter().map(|p| crate::vision::display_name(p)).collect();
+                        let mut m = Message::user(format!("[images returned by the tools above, as they were when viewed: {}]", names.join(", ")));
                         m.images = std::mem::take(&mut tool_images);
                         out.push(m);
                     }
