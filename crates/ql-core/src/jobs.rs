@@ -144,7 +144,8 @@ impl Jobs {
                 JobStatus::Running => "is running".into(),
             };
             let text = format!(
-                "[background job #{id} {st} after {}] `{}`\nLast output:\n{}\nFull log: {}",
+                "{} Background job #{id} {st} after {}: `{}`\nLast output:\n{}\nFull log: {}",
+                crate::log::NOTICE,
                 fmt_dur(info.elapsed()),
                 info.command,
                 tools::truncate_middle(&tail.join("\n"), 4000),

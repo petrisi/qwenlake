@@ -143,6 +143,10 @@ impl SessionLog {
     }
 }
 
+/// Prefix of every user-role message qwenlake itself inserts (hints, job results, compaction
+/// summaries, notices): the model must never take them for the user speaking.
+pub const NOTICE: &str = "[qwenlake notice, not from the user]";
+
 /// Project log entries into the message list sent to the model.
 ///
 /// - `ContextEdit`s replace targeted entries: the first target gets the replacement text
@@ -154,7 +158,6 @@ pub fn project(entries: &[Entry], system_prompt: &str) -> Vec<Message> {
     let (replaced, dropped) = (&view.replaced, &view.dropped);
 
     let mut out = vec![Message::system(system_prompt)];
-    let mut tool_images: Vec<String> = vec![];
     let mut pending: Vec<String> = vec![]; // tool call ids awaiting results
 
     let flush_pending = |out: &mut Vec<Message>, pending: &mut Vec<String>| {
@@ -200,18 +203,14 @@ pub fn project(entries: &[Entry], system_prompt: &str) -> Vec<Message> {
             Entry::ToolResult { call_id, output, images, .. } => {
                 if let Some(pos) = pending.iter().position(|p| p == call_id) {
                     pending.remove(pos);
-                    out.push(Message::tool_result(call_id.clone(), repl.unwrap_or(output)));
-                    // Tool messages are text-only: images follow the whole batch of results
-                    // as one user message (paths; turned into image parts when requesting).
+                    // Images travel inside their tool result (paths; turned into image parts when
+                    // requesting). For models that reject images in tool messages, vision::prepare
+                    // moves them into one labelled notice after the batch.
+                    let mut m = Message::tool_result(call_id.clone(), repl.unwrap_or(output));
                     if repl.is_none() {
-                        tool_images.extend(images.iter().cloned());
+                        m.images = images.clone();
                     }
-                    if pending.is_empty() && !tool_images.is_empty() {
-                        let names: Vec<String> = tool_images.iter().map(|p| crate::vision::display_name(p)).collect();
-                        let mut m = Message::user(format!("[images returned by the tools above, as they were when viewed: {}]", names.join(", ")));
-                        m.images = std::mem::take(&mut tool_images);
-                        out.push(m);
-                    }
+                    out.push(m);
                 }
             }
             _ => {}
@@ -235,6 +234,39 @@ mod tests {
             finish_reason: None,
             interrupted: false,
         }
+    }
+
+    #[test]
+    fn images_travel_in_their_tool_result() {
+        // No user-role message after tool results: an unlabelled one there read as the user
+        // speaking ("the user resent the request", session 20261209-083820).
+        let img = |c: &str, id: &str, p: &str| Entry::ToolResult { id: id.into(), call_id: c.into(), name: "read".into(), output: format!("Image {p}"), is_error: false, diff: None, images: vec![p.into()] };
+        let entries = vec![
+            Entry::User { id: "u1".into(), text: "look".into(), source: UserSource::Typed, images: vec![] },
+            asst("a1", &["c1", "c2"]),
+            // an old log's live path and a copy: both project the same way
+            img("c1", "t1", "/home/u/09-bars.png"),
+            img("c2", "t2", "/s/images/0123456789abcdef-10-bars.png"),
+        ];
+        let m = project(&entries, "sys");
+        let roles: Vec<Role> = m.iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec![Role::System, Role::User, Role::Assistant, Role::Tool, Role::Tool]);
+        assert_eq!(m[3].images, vec!["/home/u/09-bars.png".to_string()]);
+        assert_eq!(m[4].images, vec!["/s/images/0123456789abcdef-10-bars.png".to_string()]);
+        let w = m[3].to_wire(true);
+        assert_eq!(w["role"], "tool");
+        assert_eq!(w["tool_call_id"], "c1");
+        assert_eq!(w["content"][0]["type"], "text");
+        assert_eq!(w["content"][1]["type"], "image_url");
+        // a model without images in tool results: one labelled notice after the batch
+        let mut f = m.clone();
+        crate::vision::move_tool_images(&mut f);
+        let roles: Vec<Role> = f.iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec![Role::System, Role::User, Role::Assistant, Role::Tool, Role::Tool, Role::User]);
+        assert!(f[3].images.is_empty() && f[4].images.is_empty());
+        assert_eq!(f[5].images.len(), 2);
+        assert!(f[5].content.starts_with(NOTICE), "{}", f[5].content);
+        assert!(f[5].content.ends_with("as they were when viewed: 09-bars.png, 10-bars.png"), "{}", f[5].content);
     }
 
     #[test]

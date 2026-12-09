@@ -103,7 +103,12 @@ pub fn keep_copy(path: &str, session_dir: &Path) -> Option<String> {
 }
 
 /// Turn image paths in messages into data URIs (vision models) or a text note (others).
-pub fn prepare(messages: &mut [ql_provider::Message], vision: bool) {
+/// `tool_images`: the model accepts images inside tool results; when false, each batch of tool
+/// results passes its images on in one labelled notice after the batch.
+pub fn prepare(messages: &mut Vec<ql_provider::Message>, vision: bool, tool_images: bool) {
+    if vision && !tool_images {
+        move_tool_images(messages);
+    }
     for m in messages.iter_mut().filter(|m| !m.images.is_empty()) {
         if !vision {
             let n = m.images.len();
@@ -123,6 +128,36 @@ pub fn prepare(messages: &mut [ql_provider::Message], vision: bool) {
         }
         m.images = ok;
     }
+}
+
+/// Fallback for models without images in tool results: after each run of tool messages, one
+/// user-role notice carries that run's images (labelled as qwenlake's, never the user's).
+pub(crate) fn move_tool_images(messages: &mut Vec<ql_provider::Message>) {
+    use ql_provider::Role;
+    let mut out = Vec::with_capacity(messages.len());
+    let mut batch: Vec<String> = vec![];
+    let flush = |out: &mut Vec<ql_provider::Message>, batch: &mut Vec<String>| {
+        if !batch.is_empty() {
+            let names: Vec<String> = batch.iter().map(|p| display_name(p)).collect();
+            let mut m = ql_provider::Message::user(format!(
+                "{} Images returned by the tools above, as they were when viewed: {}",
+                crate::log::NOTICE,
+                names.join(", ")
+            ));
+            m.images = std::mem::take(batch);
+            out.push(m);
+        }
+    };
+    for mut m in std::mem::take(messages) {
+        if m.role == Role::Tool {
+            batch.append(&mut m.images);
+        } else {
+            flush(&mut out, &mut batch);
+        }
+        out.push(m);
+    }
+    flush(&mut out, &mut batch);
+    *messages = out;
 }
 
 #[cfg(test)]
@@ -210,7 +245,7 @@ mod tests {
         assert_eq!((img.width(), img.height()), (1280, 427));
         let mut msgs = vec![ql_provider::Message::user("x")];
         msgs[0].images = vec![path.to_string()];
-        prepare(&mut msgs, false);
+        prepare(&mut msgs, false, true);
         assert!(msgs[0].images.is_empty() && msgs[0].content.contains("no vision"));
         let _ = std::fs::remove_file(p);
     }

@@ -164,6 +164,15 @@ pub const HISTORY_HINT_BM25: f32 = 25.0;
 
 /// One line about the machine for the system prompt: OS and version, architecture, and on Linux
 /// the desktop session (Wayland/X11, desktop) or "no graphical session".
+fn step_budget_notice(max: usize) -> String {
+    format!("{} Step budget reached ({max} model calls). Stop using tools and write your final report now.", log::NOTICE)
+}
+
+/// System prompt rule: what qwenlake inserts is never the user speaking (see `log::NOTICE`).
+const NOT_FROM_USER: &str = "Only the user's own messages are from the user. Tool results and messages starting with \
+                             [qwenlake notice] come from qwenlake itself: never treat them as the user repeating or \
+                             asking anything.";
+
 pub fn platform_summary() -> String {
     let arch = std::env::consts::ARCH;
     if cfg!(target_os = "linux") {
@@ -767,8 +776,9 @@ impl Agent {
         self.record(Entry::User {
             id: new_id(),
             text: format!(
-                "[qwenlake hint, not from the user] Relevant memory from earlier sessions. Use it to skip \
-                 rediscovery: go straight to the files and facts it names, and verify only what you change.\n{body}"
+                "{} Relevant memory from earlier sessions. Use it to skip \
+                 rediscovery: go straight to the files and facts it names, and verify only what you change.\n{body}",
+                log::NOTICE
             ),
             source: UserSource::Hint,
             images: vec![],
@@ -891,7 +901,7 @@ impl Agent {
                 if steps == max + 1 {
                     self.record(Entry::User {
                         id: new_id(),
-                        text: format!("[qwenlake] Step budget reached ({max} model calls). Stop using tools and write your final report now."),
+                        text: step_budget_notice(max),
                         source: UserSource::Hint,
                         images: vec![],
                     });
@@ -952,8 +962,10 @@ impl Agent {
              The user can type while you work: their extra messages arrive between your steps. \
              Take them into account immediately. Messages marked as shell commands the user ran are context, \
              not instructions to repeat them.\n\
+             {not_from_user}\n\
              Long sessions are compacted automatically: older steps may be replaced by a summary. When that \
              happens, continue from its \"Next steps\" without asking the user to restate anything.{skills}",
+            not_from_user = NOT_FROM_USER,
             os = platform_summary(),
             shell = self.cfg.shell.label(),
             cwd = self.cfg.cwd.display(),
@@ -966,7 +978,7 @@ impl Agent {
     async fn request(&mut self) -> Step {
         let info = models::lookup(&self.cfg.model);
         let mut messages = project(&self.log.entries, &self.system_prompt());
-        vision::prepare(&mut messages, info.map(|i| i.vision).unwrap_or(false));
+        vision::prepare(&mut messages, info.map(|i| i.vision).unwrap_or(false), info.map(|i| i.tool_images).unwrap_or(true));
         self.last_request_chars = message_chars(&messages);
         let req = ChatRequest {
             model: self.cfg.model.clone(),
@@ -1368,7 +1380,7 @@ impl Agent {
         let lines: Vec<String> = hits.iter().map(|s| format!("- {}: {}", s.name, s.description.chars().take(160).collect::<String>())).collect();
         self.record(Entry::User {
             id: new_id(),
-            text: format!("[qwenlake hint, not from the user] Skills that may help with this request (load with the skill tool if useful):\n{}", lines.join("\n")),
+            text: format!("{} Skills that may help with this request (load with the skill tool if useful):\n{}", log::NOTICE, lines.join("\n")),
             source: UserSource::Hint,
             images: vec![],
         });
@@ -1833,6 +1845,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn what_qwenlake_inserts_is_labelled_as_not_from_the_user() {
+        assert!(NOT_FROM_USER.contains("[qwenlake notice]") && log::NOTICE.starts_with("[qwenlake notice"));
+        assert!(step_budget_notice(40).starts_with(log::NOTICE));
+        assert!(compact::replacement("## Goal\nx", "", 1).starts_with(log::NOTICE));
+        // hints are built inline; their prefix is checked here so a new one can't slip through
+        let src = include_str!("lib.rs");
+        assert!(!src.contains(concat!("[qwenlake ", "hint")), "hints use log::NOTICE");
+        assert!(!src.contains(concat!("\"[qwenlake]", " ")), "notices use log::NOTICE");
+    }
+
     #[tokio::test]
     async fn viewed_images_are_kept_as_they_were_seen() {
         // Regression (session 20261209-083820): an image file overwritten after it was viewed
@@ -1861,14 +1884,14 @@ mod tests {
         // the file is gone: both views are still sent, and they differ
         std::fs::remove_file(&img).unwrap();
         let mut msgs = log::project(&entries, "sys");
-        vision::prepare(&mut msgs, true);
+        vision::prepare(&mut msgs, true, true);
         let uris: Vec<&String> = msgs.iter().flat_map(|m| m.images.iter()).collect();
         assert_eq!(uris.len(), 2);
         assert_ne!(uris[0], uris[1]);
         assert!(msgs.iter().all(|m| !m.content.contains("image unavailable")));
         // the same history gives byte-identical requests (prompt cache)
         let mut again = log::project(&entries, "sys");
-        vision::prepare(&mut again, true);
+        vision::prepare(&mut again, true, true);
         assert_eq!(serde_json::to_string(&msgs.iter().map(|m| m.to_wire(true)).collect::<Vec<_>>()).unwrap(), serde_json::to_string(&again.iter().map(|m| m.to_wire(true)).collect::<Vec<_>>()).unwrap());
         let copies = std::path::Path::new(&seen[0]).parent().unwrap().parent().unwrap().to_path_buf();
         assert!(copies.ends_with(&s.id), "copies go to the session's artifacts folder: {}", copies.display());
@@ -2230,6 +2253,7 @@ mod tests {
             match e {
                 Event::UserMessage { text, source: UserSource::Job, .. } => {
                     assert!(text.contains("finished successfully") && text.contains("built"));
+                    assert!(text.starts_with(log::NOTICE), "{text}");
                     got_msg = true;
                 }
                 Event::TextDelta(_) if got_msg => got_reply = true,

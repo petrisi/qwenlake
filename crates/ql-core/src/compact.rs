@@ -197,9 +197,10 @@ pub fn user_messages(entries: &[Entry], split: usize, budget: usize) -> String {
 pub fn replacement(summary: &str, users: &str, n: usize) -> String {
     let when = chrono::Local::now().format("%Y-%m-%d %H:%M");
     let mut s = format!(
-        "[Context compacted ({n}×, latest {when}). Earlier steps were replaced by the summary below. \
+        "{} Context compacted ({n}×, latest {when}). Earlier steps were replaced by the summary below. \
          Continue the work from \"Next steps\" on your own; do not ask the user to repeat anything. \
-         Re-read files if you need their exact current contents.]\n\n{}\n",
+         Re-read files if you need their exact current contents.\n\n{}\n",
+        crate::log::NOTICE,
         summary.trim()
     );
     if !users.is_empty() {
