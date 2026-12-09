@@ -56,10 +56,16 @@ pub fn is_parallel_gen(arguments: &str) -> bool {
     prog == "qwenlake" || prog == "qwenlake.exe"
 }
 
+/// PowerShell also takes typographic quotes as quotes: “ ” „ as double, ‘ ’ ‚ ‛ as single.
+const CURLY_DOUBLE: [char; 3] = ['\u{201c}', '\u{201d}', '\u{201e}'];
+const CURLY_SINGLE: [char; 4] = ['\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'];
+
 /// Words of a command line, or `None` when it could do more than run one program:
-/// - outside quotes: any of | & ; < > ` or a newline, or `$(`;
-/// - inside double quotes: `$` or a backtick (both shells expand them there), or `\"` (bash
-///   treats it as an escaped quote, PowerShell does not, so the two would split it differently);
+/// - outside quotes: any of | & ; < > ` ( ) { } or a newline, `$(`, or a typographic quote
+///   (PowerShell evaluates `(…)` and `@(…)` in arguments, and ends strings at curly quotes);
+/// - inside double quotes: `$` or a backtick (both shells expand them there), `\"` (bash
+///   treats it as an escaped quote, PowerShell does not, so the two would split it differently),
+///   or a curly double quote; inside single quotes: a curly single quote;
 /// - an unbalanced quote.
 ///
 /// Single quotes are literal in both shells. Doubled quotes ("" or '') are fine.
@@ -73,7 +79,9 @@ fn tokens(cmd: &str) -> Option<Vec<String>> {
             Some(q) => {
                 if c == q {
                     quote = None;
-                } else if q == '"' && (c == '$' || c == '`' || (c == '\\' && chars.get(i + 1) == Some(&'"'))) {
+                } else if q == '"' && (c == '$' || c == '`' || CURLY_DOUBLE.contains(&c) || (c == '\\' && chars.get(i + 1) == Some(&'"'))) {
+                    return None;
+                } else if q == '\'' && CURLY_SINGLE.contains(&c) {
                     return None;
                 } else {
                     cur.push(c);
@@ -83,7 +91,11 @@ fn tokens(cmd: &str) -> Option<Vec<String>> {
                 if c == '\'' || c == '"' {
                     quote = Some(c);
                     has_tok = true;
-                } else if "|&;<>`\n\r".contains(c) || (c == '$' && chars.get(i + 1) == Some(&'(')) {
+                } else if "|&;<>`(){}\n\r".contains(c)
+                    || CURLY_DOUBLE.contains(&c)
+                    || CURLY_SINGLE.contains(&c)
+                    || (c == '$' && chars.get(i + 1) == Some(&'('))
+                {
                     return None;
                 } else if c.is_whitespace() {
                     if !cur.is_empty() || has_tok {
@@ -128,6 +140,9 @@ mod tests {
             r#"qwenlake gen image 'price $5 and $(x) literal'"#,
             r#"qwenlake gen image "kid's bike, 50% off""#,
             r#"qwenlake gen image "a ""quoted"" word""#,
+            // review #513: a curly apostrophe inside double quotes is harmless; so are brackets there
+            "qwenlake gen image \"kid\u{2019}s bike\"",
+            r#"qwenlake gen image "a (round) wheel {x}""#,
         ];
         let in_order = [
             r#"qwenlake gen image "x" | Out-Null"#,
@@ -148,6 +163,14 @@ mod tests {
             r#"rm -rf build"#,
             r#"qwenlake gen image "a \" ; rm x ; \"""#,
             r#"qwenlake gen image "price $5 bike""#,
+            // review #513 (verified with pwsh 7): PowerShell runs (…) and @(…) in arguments, and
+            // ends strings at typographic quotes
+            "qwenlake gen image (Write-Output INJECTED)",
+            "qwenlake gen image @(Write-Output INJECTED)",
+            "qwenlake gen image {Write-Output x}",
+            "qwenlake gen image \"a \u{201d} ; rm x ; \u{201c}\"",
+            "qwenlake gen image 'a \u{2019} ; rm x ; \u{2018}'",
+            "qwenlake gen image \u{201c}x\u{201d}",
         ];
         for c in parallel {
             assert!(is_parallel_gen(&shell(c)), "should run in parallel: {c}");
@@ -157,7 +180,7 @@ mod tests {
         }
         let bg = serde_json::json!({ "command": r#"qwenlake gen image "x""#, "background": true }).to_string();
         assert!(!is_parallel_gen(&bg), "background calls run in order");
-        assert_eq!(parallel.len() + in_order.len() + 1, 29);
+        assert_eq!(parallel.len() + in_order.len() + 1, 37);
     }
 
     #[test]

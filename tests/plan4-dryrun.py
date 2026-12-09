@@ -4,13 +4,16 @@ Usage: python -I 2026-12-09-plan4-dryrun.py <sessions_dir>
 Rule: a shell call is parallel-safe iff
   - not background
   - the whole line is exactly one `qwenlake[.exe] gen image|video ...` command
-  - no |, &, ;, <, >, backtick, $( , or newline outside quotes
+  - no |, &, ;, <, >, backtick, ( ) { }, $( , newline or typographic quote outside quotes
+  - inside double quotes: no $, backtick, \" or curly double quote; inside single quotes: no curly single quote
 """
 import json, re, sys, collections
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
-OPS = set("|&;<>`\n\r")
+OPS = set("|&;<>`(){}\n\r")
+CURLY_DOUBLE = "\u201c\u201d\u201e"  # PowerShell takes these as double quotes
+CURLY_SINGLE = "\u2018\u2019\u201a\u201b"  # ... and these as single quotes (review #513)
 
 
 def tokenize(cmd):
@@ -26,6 +29,8 @@ def tokenize(cmd):
                 return None, f"{c!r} inside double quotes (shell expands it)"
             elif q == '"' and c == "\\" and i + 1 < len(cmd) and cmd[i + 1] == '"':
                 return None, "backslash-escaped quote (bash and PowerShell disagree)"
+            elif (q == '"' and c in CURLY_DOUBLE) or (q == "'" and c in CURLY_SINGLE):
+                return None, "typographic quote ends the string in PowerShell"
             else:
                 cur += c
         else:
@@ -33,6 +38,8 @@ def tokenize(cmd):
                 q = c; has_tok = True
             elif c in OPS:
                 return None, f"operator {c!r} outside quotes"
+            elif c in CURLY_DOUBLE or c in CURLY_SINGLE:
+                return None, "typographic quote outside quotes"
             elif c == "$" and i + 1 < len(cmd) and cmd[i + 1] == "(":
                 return None, "$( outside quotes"
             elif c.isspace():

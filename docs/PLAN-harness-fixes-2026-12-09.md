@@ -370,4 +370,13 @@ CLASSIFICATION CASES (command → expected; Python repr: a doubled backslash in 
   in order  (any gen with background=true)
 ```
 
-The dry-run script from #506 is `tests/plan4-dryrun.py`.
+Review change (#513, verified with pwsh 7): PowerShell evaluates `(…)` and `@(…)` in arguments
+and ends strings at typographic quotes. The rule is therefore stricter:
+- outside quotes, also no `( ) { }` and no typographic quote (U+2018–U+201B, U+201C–U+201E);
+- inside double quotes, also no U+201C, U+201D, U+201E;
+- inside single quotes, also no U+2018–U+201B.
+
+A curly apostrophe inside double quotes ("kid’s bike") stays parallel. The cases are in
+`crates/ql-core/src/parallel.rs` (36 plus background).
+
+The dry-run script from #506 is `tests/plan4-dryrun.py` (updated with the same rule).
