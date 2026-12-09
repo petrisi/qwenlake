@@ -695,6 +695,34 @@ mod tests {
         assert!(out.output.contains("cancelled"));
     }
 
+    #[tokio::test]
+    async fn background_process_does_not_block_the_shell() {
+        // `sleep 30 &` keeps stdout open after the shell exits; the tool must return anyway.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let t = std::time::Instant::now();
+        let out = execute("shell", r#"{"command":"echo started; sleep 30 & echo \"bg=$!\""}"#, &ToolCtx::new(ShellKind::Bash), CancellationToken::new(), tx).await;
+        assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
+        assert!(!out.is_error && out.output.contains("started") && out.output.contains("exit code: 0"), "{}", out.output);
+        assert!(out.output.contains("still running") && out.output.contains("sleep 30"), "{}", out.output);
+        if let Some(pid) = out.output.split("bg=").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|p| p.parse::<i32>().ok()) {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+
+    #[test]
+    fn truncation_is_utf8_safe() {
+        let s = "ä".repeat(100);
+        let t = truncate_middle(&s, 51);
+        assert!(t.contains("truncated"));
+    }
+}
+
+/// Cancel/timeout behaviour of the shell tool, on every platform (the `tests` module above is
+/// Unix-only).
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
     /// A command stopped by cancel or timeout was killed with its children: the result must not
     /// claim that it finished and left background processes running (#525).
     #[tokio::test]
@@ -738,7 +766,7 @@ mod tests {
     #[test]
     fn cancel_prints_nothing_to_the_terminal() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "tools::tests::cancel_helper_for_terminal_check", "--nocapture", "--test-threads=1"])
+            .args(["--ignored", "--exact", "tools::stop_tests::cancel_helper_for_terminal_check", "--nocapture", "--test-threads=1"])
             .output()
             .unwrap();
         let all = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
@@ -759,27 +787,6 @@ mod tests {
         });
         let out = run_shell("cmd /c ping -n 30 127.0.0.1", &ToolCtx::new(ShellKind::platform_default()), Duration::from_secs(60), cancel, tx).await;
         assert!(out.output.contains("[cancelled by user]"), "{}", out.output);
-    }
-
-    #[tokio::test]
-    async fn background_process_does_not_block_the_shell() {
-        // `sleep 30 &` keeps stdout open after the shell exits; the tool must return anyway.
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let t = std::time::Instant::now();
-        let out = execute("shell", r#"{"command":"echo started; sleep 30 & echo \"bg=$!\""}"#, &ToolCtx::new(ShellKind::Bash), CancellationToken::new(), tx).await;
-        assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
-        assert!(!out.is_error && out.output.contains("started") && out.output.contains("exit code: 0"), "{}", out.output);
-        assert!(out.output.contains("still running") && out.output.contains("sleep 30"), "{}", out.output);
-        if let Some(pid) = out.output.split("bg=").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|p| p.parse::<i32>().ok()) {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-    }
-
-    #[test]
-    fn truncation_is_utf8_safe() {
-        let s = "ä".repeat(100);
-        let t = truncate_middle(&s, 51);
-        assert!(t.contains("truncated"));
     }
 }
 
