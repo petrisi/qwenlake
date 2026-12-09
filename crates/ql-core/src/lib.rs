@@ -7,6 +7,7 @@ pub mod embeddings;
 pub mod fileops;
 pub mod jobs;
 pub mod log;
+pub mod parallel;
 pub mod sessions;
 pub mod safety;
 pub mod hints;
@@ -17,7 +18,7 @@ pub mod vision;
 
 use log::{Entry, SessionLog, UserSource, new_id, project};
 use ql_provider::{ChatRequest, Provider, StreamEvent, ToolCall, Usage, models};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -118,6 +119,10 @@ pub struct CoreConfig {
     /// How long the provider's prompt cache is assumed to last after a request (seconds). A
     /// request after a longer pause is uncached anyway, so pending skill unloads are applied then.
     pub cache_ttl_secs: u64,
+    /// Run independent calls of one reply at the same time (reads, `qwenlake gen` commands).
+    pub parallel_tools: bool,
+    /// Most `qwenlake gen` commands running at once within one reply.
+    pub tool_concurrency: usize,
     /// Skill library; `None` disables the `skill` tool.
     pub skills: Option<Arc<ql_skills::Library>>,
     /// Suggest matching skills when a turn starts (BM25 score threshold).
@@ -365,13 +370,13 @@ impl Agent {
     fn record(&mut self, mut e: Entry) {
         // Images enter the history as copies: what the model saw must not change when the file is
         // overwritten or deleted later (and earlier requests stay byte-identical for the cache).
-        if let Entry::User { images, .. } | Entry::ToolResult { images, .. } = &mut e {
-            if !images.is_empty() {
-                let dir = self.artifacts_dir();
-                for p in images.iter_mut() {
-                    if let Some(c) = vision::keep_copy(p, &dir) {
-                        *p = c;
-                    }
+        if let Entry::User { images, .. } | Entry::ToolResult { images, .. } = &mut e
+            && !images.is_empty()
+        {
+            let dir = self.artifacts_dir();
+            for p in images.iter_mut() {
+                if let Some(c) = vision::keep_copy(p, &dir) {
+                    *p = c;
                 }
             }
         }
@@ -1477,7 +1482,121 @@ impl Agent {
     }
 
     /// Run tool calls sequentially. Returns false if cancelled.
+    /// Run one reply's tool calls. Calls that cannot affect each other (reads, plain `qwenlake
+    /// gen` commands) run together; every other call keeps its place and runs alone
+    /// (`parallel`). Returns false if the user cancelled.
     async fn run_tools(&mut self, calls: Vec<ToolCall>) -> bool {
+        if !self.cfg.parallel_tools {
+            return self.run_in_order(calls).await;
+        }
+        for (kind, run) in parallel::segments(calls, self.cfg.subagent.is_some()) {
+            let ok = match kind {
+                parallel::Kind::Parallel if run.len() > 1 => self.run_group(run).await,
+                parallel::Kind::Agents => self.run_agents(run).await,
+                _ => self.run_in_order(run).await,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Calls that may run at the same time: safeguard checks first (prompts one at a time, in
+    /// order), then all run with at most `tool_concurrency` shell commands at once. Results are
+    /// recorded in call order; each call's output and end are shown as they happen.
+    async fn run_group(&mut self, calls: Vec<ToolCall>) -> bool {
+        use futures::StreamExt;
+        let mut refused: HashMap<usize, String> = HashMap::new();
+        for (i, c) in calls.iter().enumerate().filter(|(_, c)| c.name == "shell") {
+            match self.guard_shell(c).await {
+                Guard::Run => {}
+                Guard::Refused(msg) => {
+                    refused.insert(i, msg);
+                }
+                Guard::Cancelled => {
+                    self.pause_queue_after_cancel();
+                    return false;
+                }
+            }
+        }
+        self.emit(Event::State(AgentState::RunningTool(format!("{} tools", calls.len()))));
+        for c in &calls {
+            self.emit(Event::ToolStarted { call_id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() });
+        }
+        let cancel = CancellationToken::new();
+        let limit = Arc::new(tokio::sync::Semaphore::new(self.cfg.tool_concurrency.max(1)));
+        let mut work = futures::stream::FuturesUnordered::new();
+        for (i, c) in calls.iter().enumerate().filter(|(i, _)| !refused.contains_key(i)) {
+            let (ctx, ev, cancel, limit) = (self.tool_ctx(), self.ev.clone(), cancel.clone(), limit.clone());
+            let (id, name, args) = (c.id.clone(), c.name.clone(), c.arguments.clone());
+            work.push(async move {
+                let _permit = if name == "shell" { limit.acquire_owned().await.ok() } else { None };
+                let (ptx, mut prx) = mpsc::unbounded_channel::<String>();
+                let fwd = {
+                    let (ev, id) = (ev.clone(), id.clone());
+                    tokio::spawn(async move {
+                        while let Some(chunk) = prx.recv().await {
+                            let _ = ev.send(Event::ToolOutput { call_id: id.clone(), chunk });
+                        }
+                    })
+                };
+                let out = tools::execute(&name, &args, &ctx, cancel, ptx).await;
+                let _ = fwd.await;
+                let _ = ev.send(Event::ToolFinished { call_id: id, is_error: out.is_error, output: out.output.clone(), diff: out.diff.clone() });
+                (i, out)
+            });
+        }
+        let mut results: Vec<Option<tools::ToolOutcome>> = (0..calls.len()).map(|_| None).collect();
+        let mut cancelled = false;
+        // A cancelled group gets this long to stop; then unfinished calls are abandoned.
+        let mut give_up = tokio::time::Instant::now() + std::time::Duration::from_secs(365 * 24 * 3600);
+        loop {
+            tokio::select! {
+                r = work.next() => match r {
+                    Some((i, o)) => results[i] = Some(o),
+                    None => break,
+                },
+                cmd = self.cmd_rx.recv(), if !cancelled => {
+                    let stop = match cmd {
+                        None => { self.shutdown = true; true }
+                        Some(c) => matches!(self.handle(c), Busy::Cancel),
+                    };
+                    if stop {
+                        cancelled = true;
+                        cancel.cancel();
+                        give_up = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                    }
+                },
+                _ = tokio::time::sleep_until(give_up), if cancelled => break,
+            }
+        }
+        drop(work);
+        for (i, c) in calls.into_iter().enumerate() {
+            let o = match (refused.remove(&i), results[i].take()) {
+                (Some(msg), _) => {
+                    self.emit(Event::ToolFinished { call_id: c.id.clone(), is_error: true, output: msg.clone(), diff: None });
+                    tools::ToolOutcome::error(msg)
+                }
+                (None, Some(o)) => o,
+                (None, None) => {
+                    let msg = "[cancelled by user before completion]".to_string();
+                    self.emit(Event::ToolFinished { call_id: c.id.clone(), is_error: true, output: msg.clone(), diff: None });
+                    tools::ToolOutcome::error(msg)
+                }
+            };
+            self.record(Entry::ToolResult { id: new_id(), call_id: c.id, name: c.name, output: o.output, is_error: o.is_error, diff: o.diff, images: o.images });
+        }
+        if cancelled {
+            self.pause_queue_after_cancel();
+            return false;
+        }
+        true
+    }
+
+    /// Today's order: each call alone, after the one before (a reply of only reads, or only
+    /// agent calls, still runs together).
+    async fn run_in_order(&mut self, calls: Vec<ToolCall>) -> bool {
         if calls.len() > 1 && calls.iter().all(|c| c.name == "read") {
             self.run_reads_parallel(calls).await;
             return true;
@@ -1718,6 +1837,8 @@ impl Agent {
                 compact_at: self.cfg.compact_at,
                 keep_recent_tokens: self.cfg.keep_recent_tokens,
                 cache_ttl_secs: self.cfg.cache_ttl_secs,
+                parallel_tools: self.cfg.parallel_tools,
+                tool_concurrency: self.cfg.tool_concurrency,
                 skills: self.library.clone(),
                 skill_hint_min_score: None,
                 memory: None,
@@ -1833,6 +1954,8 @@ mod tests {
             compact_at: 160_000,
             keep_recent_tokens: 20_000,
             cache_ttl_secs: 300,
+            parallel_tools: true,
+            tool_concurrency: 3,
             skills: None,
             skill_hint_min_score: None,
             memory: None,
@@ -2037,6 +2160,86 @@ mod tests {
         for d in [d, d2, d3] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// A stand-in `qwenlake` that sleeps (p1 longest, p4 shortest) and prints its prompt.
+    #[cfg(unix)]
+    fn fake_qwenlake(dir: &std::path::Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("qwenlake");
+        std::fs::write(&p, "#!/bin/sh\ncase \"$3\" in p1) sleep 1.2;; p2) sleep 0.9;; p3) sleep 0.6;; *) sleep 0.3;; esac\necho \"done $3\"\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[cfg(unix)]
+    fn gen_results(dir: &std::path::Path) -> Vec<(String, bool)> {
+        let e = sessions::load_entries(&sessions::list(dir)[0].path).unwrap();
+        e.iter().filter_map(|e| if let Entry::ToolResult { name, output, is_error, .. } = e { (name == "shell").then(|| (output.clone(), *is_error)) } else { None }).collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gen_calls_in_one_reply_run_in_parallel_and_report_in_order() {
+        let d = std::env::temp_dir().join(format!("ql-par-{}", new_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let prog = fake_qwenlake(&d);
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+        let run = |parallel: bool, confirm: Vec<String>, sessions: PathBuf| {
+            let mut c = cfg();
+            c.sessions_dir = Some(sessions);
+            c.parallel_tools = parallel;
+            c.tool_concurrency = 4;
+            c.safety = Some(safety::SafetyConfig { mode: safety::Mode::Standard, allow: vec![], confirm });
+            c
+        };
+        // parallel: about as long as the slowest call (1.2 s), not the sum (3 s)
+        let mut h = spawn(p.clone(), run(true, vec![], d.join("a")));
+        let t = std::time::Instant::now();
+        turn(&mut h, &format!("gen-batch {}", prog.display())).await;
+        let took = t.elapsed();
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+        assert!(took < Duration::from_millis(2600), "parallel took {took:?}");
+        let r = gen_results(&d.join("a"));
+        let outs: Vec<&str> = r.iter().map(|(o, _)| o.lines().next().unwrap_or("")).collect();
+        assert_eq!(outs, vec!["done p1", "done p2", "done p3", "done p4"], "results in call order although p4 finished first");
+        // parallel_tools = false: one after another, as before
+        let mut h = spawn(p.clone(), run(false, vec![], d.join("b")));
+        let t = std::time::Instant::now();
+        turn(&mut h, &format!("gen-batch {}", prog.display())).await;
+        let took = t.elapsed();
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+        assert!(took >= Duration::from_millis(3000), "in order took {took:?}");
+        // a call the safeguard refuses (no user to confirm here): only that call is left out
+        let mut h = spawn(p.clone(), run(true, vec!["qwenlake gen image p2*".into()], d.join("c")));
+        turn(&mut h, &format!("gen-batch {}", prog.display())).await;
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+        let r = gen_results(&d.join("c"));
+        assert_eq!(r.len(), 4);
+        assert!(r[1].1 && r[1].0.contains("confirmation"), "{:?}", r[1]);
+        assert!(!r[0].1 && !r[2].1 && !r[3].1, "{r:?}");
+        // Ctrl-C during the group: no hang; unfinished calls are reported as cancelled
+        let mut h = spawn(p, run(true, vec![], d.join("e")));
+        h.commands.send(Command::Submit(format!("gen-batch {}", prog.display()))).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        h.commands.send(Command::Cancel).unwrap();
+        let t = std::time::Instant::now();
+        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(10), h.events.recv()).await {
+            if matches!(e, Event::State(AgentState::Idle)) {
+                break;
+            }
+        }
+        assert!(t.elapsed() < Duration::from_secs(5), "cancel did not hang");
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+        let r = gen_results(&d.join("e"));
+        assert_eq!(r.len(), 4, "{r:?}");
+        assert!(r[0].1, "p1 (1.2 s) was cancelled: {:?}", r[0]);
+        assert_eq!(r[3].0.lines().next(), Some("done p4"), "p4 (0.3 s) finished before the cancel");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

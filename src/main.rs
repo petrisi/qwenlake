@@ -394,6 +394,8 @@ async fn real_main() -> anyhow::Result<()> {
                 compact_at: s.cfg.compact_at.unwrap_or(160_000),
                 keep_recent_tokens: s.cfg.keep_recent_tokens.unwrap_or(20_000),
                 cache_ttl_secs: s.cfg.cache_ttl_secs.unwrap_or(300),
+                parallel_tools: s.cfg.parallel_tools.unwrap_or(true),
+                tool_concurrency: s.cfg.tool_concurrency.unwrap_or(3),
                 skills: Some(Arc::new(library)),
                 skill_hint_min_score: if s.cfg.skill_hints.unwrap_or(true) { Some(s.cfg.skill_hint_min_score.unwrap_or(skillcmd::DEFAULT_HINT_SCORE)) } else { None },
                 embeddings: embedcfg::config(&s.cfg),

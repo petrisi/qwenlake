@@ -14,6 +14,8 @@ pub const SAMPLE: &str = r#"# qwenlake configuration
 # compact_at = 160000            # auto-compact at this many context tokens (capped at 75% of the model window)
 # keep_recent_tokens = 20000     # recent context kept verbatim after compaction
 # cache_ttl_secs = 300           # assumed prompt-cache lifetime; pending skill unloads apply after longer pauses
+# parallel_tools = true          # several `qwenlake gen` calls in one reply run at the same time
+# tool_concurrency = 3           # at most this many of them at once (Token Plan media limit)
 # skill_dirs = ["~/src/my-skills"]         # user skill libraries (default: <config dir>/skills)
 # skill_packs = ["https://github.com/petrisi/qwenlake-skills"]   # git skill packs (`qwenlake skill sync`)
 # skill_hints = true             # suggest matching skills to the agent when a turn starts
@@ -55,6 +57,8 @@ pub struct Config {
     pub compact_at: Option<u64>,
     pub keep_recent_tokens: Option<u64>,
     pub cache_ttl_secs: Option<u64>,
+    pub parallel_tools: Option<bool>,
+    pub tool_concurrency: Option<usize>,
     pub skill_dirs: Option<Vec<String>>,
     /// Git URLs of skill packs (`qwenlake skill sync`); default: the qwenlake-skills repo.
     pub skill_packs: Option<Vec<String>>,
