@@ -379,4 +379,9 @@ and ends strings at typographic quotes. The rule is therefore stricter:
 A curly apostrophe inside double quotes ("kid’s bike") stays parallel. The cases are in
 `crates/ql-core/src/parallel.rs` (36 plus background).
 
-The dry-run script from #506 is `tests/plan4-dryrun.py` (updated with the same rule).
+Review change (#515, verified with bash 5): outside quotes, bash reads `\'` and `\"` as literal
+quote characters and `$'…'` / `$"…"` as special strings. So outside quotes, a backslash or `$`
+directly before a quote also makes a call run in order. Plain backslashes (Windows paths) stay
+allowed. Cases: 41 plus background.
+
+The dry-run script from #506 is `tests/plan4-dryrun.py` (updated with the same rules).

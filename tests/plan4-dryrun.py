@@ -42,6 +42,8 @@ def tokenize(cmd):
                 return None, "typographic quote outside quotes"
             elif c == "$" and i + 1 < len(cmd) and cmd[i + 1] == "(":
                 return None, "$( outside quotes"
+            elif c in "\\$" and i + 1 < len(cmd) and cmd[i + 1] in "'\"":
+                return None, f"{c}quote outside quotes (bash reads it differently)"
             elif c.isspace():
                 if cur or has_tok:
                     toks.append(cur); cur = ""; has_tok = False
