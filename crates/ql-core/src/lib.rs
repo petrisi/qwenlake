@@ -115,6 +115,9 @@ pub struct CoreConfig {
     pub compact_at: u64,
     /// Recent context kept verbatim after compaction (tokens, approximate).
     pub keep_recent_tokens: u64,
+    /// How long the provider's prompt cache is assumed to last after a request (seconds). A
+    /// request after a longer pause is uncached anyway, so pending skill unloads are applied then.
+    pub cache_ttl_secs: u64,
     /// Skill library; `None` disables the `skill` tool.
     pub skills: Option<Arc<ql_skills::Library>>,
     /// Suggest matching skills when a turn starts (BM25 score threshold).
@@ -164,6 +167,12 @@ pub const HISTORY_HINT_BM25: f32 = 25.0;
 
 /// One line about the machine for the system prompt: OS and version, architecture, and on Linux
 /// the desktop session (Wayland/X11, desktop) or "no graphical session".
+/// Pending skill unloads are applied when the next request is uncached anyway, or when the
+/// context reaches 70% of the compaction threshold (headroom matters more than the cache then).
+fn unload_due(cold: bool, estimate: u64, threshold: u64) -> bool {
+    cold || estimate >= threshold * 7 / 10
+}
+
 fn step_budget_notice(max: usize) -> String {
     format!("{} Step budget reached ({max} model calls). Stop using tools and write your final report now.", log::NOTICE)
 }
@@ -240,6 +249,9 @@ struct Agent {
     overhead_tokens: u64,
     /// Message chars of the last request, to measure `overhead_tokens`.
     last_request_chars: usize,
+    /// The last model request: when, which model, log length then, its prompt tokens (prompt
+    /// cache bookkeeping for deferred skill unloads).
+    last_request: Option<(std::time::Instant, String, usize, u64)>,
     pending_compact: Option<Option<String>>,
     /// Results of user `!` commands waiting for the next step boundary.
     pending_context: Vec<String>,
@@ -327,6 +339,7 @@ impl Agent {
             min_next_compact: 0,
             overhead_tokens: 1_000,
             last_request_chars: 0,
+            last_request: None,
             pending_compact: None,
             pending_context: vec![],
             user_shell_cancel: CancellationToken::new(),
@@ -977,6 +990,8 @@ impl Agent {
 
     async fn request(&mut self) -> Step {
         let info = models::lookup(&self.cfg.model);
+        let expected_cached = self.before_request();
+        let started = std::time::Instant::now();
         let mut messages = project(&self.log.entries, &self.system_prompt());
         vision::prepare(&mut messages, info.map(|i| i.vision).unwrap_or(false), info.map(|i| i.tool_images).unwrap_or(true));
         self.last_request_chars = message_chars(&messages);
@@ -1080,12 +1095,14 @@ impl Agent {
                 tool_calls: tool_calls.clone(),
                 finish_reason: finish,
                 interrupted: partial,
+                ts: Some(chrono::Utc::now()),
             });
         }
         self.emit(Event::AssistantDone { interrupted: partial });
         if let Some(u) = usage {
             self.total.add(&u);
-            self.record(Entry::Usage { model: self.cfg.model.clone(), usage: u.clone() });
+            self.record(Entry::Usage { model: self.cfg.model.clone(), usage: u.clone(), ts: Some(chrono::Utc::now()), expected_cached });
+            self.last_request = Some((started, self.cfg.model.clone(), self.log.entries.len(), u.prompt_tokens));
             self.last_ctx_tokens = u.prompt_tokens + u.completion_tokens;
             self.overhead_tokens = u.prompt_tokens.saturating_sub(self.last_request_chars as u64 / 3);
             self.chars_since_usage = 0;
@@ -1126,6 +1143,9 @@ impl Agent {
 
     /// Summarize older steps into a `ContextEdit::Compact`. Returns false if the user cancelled.
     async fn compact(&mut self, focus: Option<String>) -> bool {
+        // Compaction rewrites the context anyway: pending unloads cost nothing now, and the
+        // summary model reads less.
+        self.apply_pending_unloads();
         let before = self.context_estimate();
         let keep_chars = (self.cfg.keep_recent_tokens * 3) as usize;
         let Some(plan) = compact::plan(&self.log.entries, keep_chars) else {
@@ -1190,7 +1210,7 @@ impl Agent {
         }
         if let Some(u) = usage {
             self.total.add(&u);
-            self.record(Entry::Usage { model: model.clone(), usage: u.clone() });
+            self.record(Entry::Usage { model: model.clone(), usage: u.clone(), ts: Some(chrono::Utc::now()), expected_cached: None });
             self.emit(Event::Usage { last: u, total: self.total.clone() });
         }
         let missing_sections = ["## Goal", "## Next steps"].iter().any(|h| !summary.contains(h));
@@ -1245,7 +1265,7 @@ impl Agent {
     }
 
     fn emit_skills(&self) {
-        let l = skills::loaded_from_log(&self.log.entries).into_iter().map(|l| (l.name, l.tokens)).collect();
+        let l = skills::active_from_log(&self.log.entries).into_iter().map(|l| (l.name, l.tokens)).collect();
         self.emit(Event::SkillsChanged(l));
     }
 
@@ -1317,13 +1337,14 @@ impl Agent {
         self.refresh_library();
         let Some(lib) = self.library.clone() else { return };
         self.emit(Event::ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
-        let loaded = skills::loaded_from_log(&self.log.entries);
+        let loaded = skills::active_from_log(&self.log.entries);
+        let pending: Vec<String> = skills::pending_unloads(&self.log.entries).into_iter().map(|p| p.name).collect();
         let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
         let qvec = match (args["action"].as_str(), args["query"].as_str(), self.embedder()) {
             (Some("search"), Some(q), Some(emb)) if lib.has_vectors() => embeddings::query_vec(&emb, q),
             _ => None,
         };
-        let (out, effect) = skills::execute(&lib, &call.arguments, &loaded, qvec.as_deref());
+        let (out, effect) = skills::execute(&lib, &call.arguments, &loaded, &pending, qvec.as_deref());
         self.record(Entry::ToolResult {
             id: new_id(),
             call_id: call.id.clone(),
@@ -1333,23 +1354,60 @@ impl Agent {
             diff: None, images: vec![],
         });
         self.emit(Event::ToolFinished { call_id: call.id, is_error: out.is_error, output: out.output, diff: None });
-        if let Some(skills::Effect::Unload { name, note }) = &effect {
-            if let Some(l) = loaded.iter().find(|l| &l.name == name) {
-                let note = note.as_ref().map(|n| format!(" Note: {n}")).unwrap_or_default();
-                self.record(Entry::ContextEdit {
-                    id: new_id(),
-                    kind: log::EditKind::Unload,
-                    targets: vec![l.entry_id.clone()],
-                    replacement: format!("[skill \"{name}\" was loaded here and later unloaded to free context.{note} Load it again if needed.]"),
-                });
-                self.chars_since_usage = self.chars_since_usage.saturating_sub(l.tokens * 3);
-                self.last_ctx_tokens = self.last_ctx_tokens.saturating_sub(l.tokens as u64);
+        // An unload is applied later, when it is worth a prompt-cache break (`before_request`).
+        match &effect {
+            Some(skills::Effect::Unload { name, note }) => {
+                if let Some(l) = loaded.iter().find(|l| &l.name == name) {
+                    self.record(Entry::UnloadRequested { id: new_id(), name: name.clone(), target: l.entry_id.clone(), note: note.clone() });
+                }
             }
+            Some(skills::Effect::CancelUnload { name }) => self.record(Entry::UnloadCancelled { name: name.clone() }),
+            _ => {}
         }
         if effect.is_some() {
             self.emit_skills();
             self.emit_context();
         }
+    }
+
+    /// Before a model request: apply pending skill unloads when the request is uncached anyway
+    /// (first request of this core, e.g. after resume; another model; a pause longer than the
+    /// cache lifetime; earlier context already rewritten) or the context nears the compaction
+    /// threshold (70%). Returns the cached prompt tokens to expect, for the usage log: the previous
+    /// prompt while the cache is warm, 0 when it is cold, None when an unload breaks it now.
+    fn before_request(&mut self) -> Option<u64> {
+        let ttl = std::time::Duration::from_secs(self.cfg.cache_ttl_secs);
+        let warm = self.last_request.as_ref().filter(|(at, model, len, _)| {
+            model == &self.cfg.model
+                && at.elapsed() < ttl
+                && !self.log.entries.get(*len..).unwrap_or_default().iter().any(|e| matches!(e, Entry::ContextEdit { .. }))
+        });
+        let prev = warm.map(|(_, _, _, p)| *p);
+        if unload_due(prev.is_none(), self.context_estimate(), self.threshold()) && self.apply_pending_unloads() {
+            return if prev.is_none() { Some(0) } else { None };
+        }
+        Some(prev.unwrap_or(0))
+    }
+
+    /// Apply every pending unload now (one batch, so one cache break). Returns true if any was.
+    fn apply_pending_unloads(&mut self) -> bool {
+        let pending = skills::pending_unloads(&self.log.entries);
+        if pending.is_empty() {
+            return false;
+        }
+        for p in &pending {
+            let note = p.note.as_ref().map(|n| format!(" Note: {n}")).unwrap_or_default();
+            self.record(Entry::ContextEdit {
+                id: new_id(),
+                kind: log::EditKind::Unload,
+                targets: vec![p.target.clone()],
+                replacement: format!("[skill \"{}\" was loaded here and later unloaded to free context.{note} Load it again if needed.]", p.name),
+            });
+            self.chars_since_usage = self.chars_since_usage.saturating_sub(p.tokens * 3);
+            self.last_ctx_tokens = self.last_ctx_tokens.saturating_sub(p.tokens as u64);
+        }
+        self.emit_context();
+        true
     }
 
     /// Turn start: suggest skills matching the user's request (rules in `hints`).
@@ -1359,7 +1417,7 @@ impl Agent {
             return;
         }
         let q: String = text.chars().take(600).collect();
-        let loaded: Vec<String> = skills::loaded_from_log(&self.log.entries).into_iter().map(|l| l.name).collect();
+        let loaded: Vec<String> = skills::active_from_log(&self.log.entries).into_iter().map(|l| l.name).collect();
         let emb = self.embedder().filter(|_| lib.has_vectors());
         let qvec = emb.as_ref().and_then(|e| embeddings::query_vec(e, &q));
         if let (Some(e), None) = (&emb, &self.generic_task_vecs) {
@@ -1659,6 +1717,7 @@ impl Agent {
                 effort: None,
                 compact_at: self.cfg.compact_at,
                 keep_recent_tokens: self.cfg.keep_recent_tokens,
+                cache_ttl_secs: self.cfg.cache_ttl_secs,
                 skills: self.library.clone(),
                 skill_hint_min_score: None,
                 memory: None,
@@ -1773,6 +1832,7 @@ mod tests {
             effort: None,
             compact_at: 160_000,
             keep_recent_tokens: 20_000,
+            cache_ttl_secs: 300,
             skills: None,
             skill_hint_min_score: None,
             memory: None,
@@ -1841,6 +1901,140 @@ mod tests {
         for (h, d) in [(a, da), (b, db)] {
             h.commands.send(Command::Shutdown).unwrap();
             let _ = h.task.await;
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn unloads_wait_for_a_cold_cache_or_pressure() {
+        // qwen4-max: threshold 160k, pressure from 112k
+        assert!(!unload_due(false, 60_000, 160_000));
+        assert!(unload_due(false, 112_000, 160_000));
+        assert!(unload_due(true, 1_000, 160_000));
+        // a 32k-window model: threshold 24k, pressure from 16.8k
+        assert!(!unload_due(false, 16_000, 24_000));
+        assert!(unload_due(false, 16_800, 24_000));
+    }
+
+    /// Submit and wait until the reply is done (an assistant message, then idle).
+    async fn turn(h: &mut CoreHandle, text: &str) {
+        h.commands.send(Command::Submit(text.into())).unwrap();
+        let mut replied = false;
+        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(20), h.events.recv()).await {
+            match e {
+                Event::AssistantDone { .. } => replied = true,
+                Event::State(AgentState::Idle) if replied => return,
+                _ => {}
+            }
+        }
+        panic!("no reply to {text:?}");
+    }
+
+    fn unload_edits(path: &std::path::Path) -> (usize, usize) {
+        let e = sessions::load_entries(path).unwrap();
+        let req = e.iter().filter(|e| matches!(e, Entry::UnloadRequested { .. })).count();
+        let applied = e.iter().filter(|e| matches!(e, Entry::ContextEdit { kind: log::EditKind::Unload, .. })).count();
+        (req, applied)
+    }
+
+    #[tokio::test]
+    async fn skill_unload_waits_while_the_cache_is_warm() {
+        let d = std::env::temp_dir().join(format!("ql-unload-{}", new_id()));
+        let mut c = cfg();
+        c.sessions_dir = Some(d.clone());
+        c.skills = Some(Arc::new(ql_skills::Library::load(ql_skills::builtin::BUILTIN, &[])));
+        c.cache_ttl_secs = 3600;
+        let mut h = spawn(Arc::new(MockProvider { delay: Duration::from_millis(1) }), c.clone());
+        turn(&mut h, "skill-load skill-authoring").await;
+        turn(&mut h, "skill-unload skill-authoring").await;
+        turn(&mut h, "skill-unload skill-authoring").await; // repeated: no second request
+        turn(&mut h, "hello").await;
+        let path = sessions::list(&d)[0].path.clone();
+        assert_eq!(unload_edits(&path), (1, 0), "warm cache: the unload stays pending");
+        // a pending unload does not change what is sent (byte-identical requests)
+        let e = sessions::load_entries(&path).unwrap();
+        let without: Vec<Entry> = e.iter().filter(|e| !matches!(e, Entry::UnloadRequested { .. })).cloned().collect();
+        let wire = |es: &[Entry]| serde_json::to_string(&log::project(es, "sys").iter().map(|m| m.to_wire(true)).collect::<Vec<_>>()).unwrap();
+        assert_eq!(wire(&e), wire(&without));
+        // the requests before and after the unload share their prefix (nothing earlier changed)
+        let e = sessions::load_entries(&path).unwrap();
+        let usage: Vec<Option<u64>> = e.iter().filter_map(|e| if let Entry::Usage { expected_cached, .. } = e { Some(*expected_cached) } else { None }).collect();
+        assert_eq!(usage.first(), Some(&Some(0)), "first request: cold");
+        assert!(usage[1..].iter().all(|x| x.is_some_and(|n| n > 0)), "{usage:?}");
+        // loading it again while pending cancels the unload; no second copy
+        turn(&mut h, "skill-load skill-authoring").await;
+        let e = sessions::load_entries(&path).unwrap();
+        assert!(e.iter().any(|e| matches!(e, Entry::UnloadCancelled { .. })));
+        assert_eq!(skills::loaded_from_log(&e).len(), 1);
+        assert!(skills::pending_unloads(&e).is_empty());
+        // unload again, then switch model: that request is uncached anyway, so it applies
+        turn(&mut h, "skill-unload skill-authoring").await;
+        h.commands.send(Command::SetModel("mock-2".into())).unwrap();
+        turn(&mut h, "hello").await;
+        assert_eq!(unload_edits(&path), (2, 1), "model switch applies the pending unload");
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn skill_unload_applies_after_a_pause_resume_or_compaction() {
+        let lib = Arc::new(ql_skills::Library::load(ql_skills::builtin::BUILTIN, &[]));
+        let p = Arc::new(MockProvider { delay: Duration::from_millis(1) });
+        // a pause longer than the cache lifetime (0 s here)
+        let d = std::env::temp_dir().join(format!("ql-unload-ttl-{}", new_id()));
+        let mut c = cfg();
+        c.sessions_dir = Some(d.clone());
+        c.skills = Some(lib.clone());
+        c.cache_ttl_secs = 0;
+        let mut h = spawn(p.clone(), c.clone());
+        turn(&mut h, "skill-load skill-authoring").await;
+        turn(&mut h, "skill-unload skill-authoring").await;
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+        let path = sessions::list(&d)[0].path.clone();
+        assert_eq!(unload_edits(&path), (1, 1), "the request after the unload was cold");
+        // resume: pending at exit, applied at the first request of the resumed session
+        let mut c2 = c.clone();
+        c2.cache_ttl_secs = 3600;
+        let d2 = std::env::temp_dir().join(format!("ql-unload-resume-{}", new_id()));
+        c2.sessions_dir = Some(d2.clone());
+        let mut h = spawn(p.clone(), c2.clone());
+        turn(&mut h, "skill-load skill-authoring").await;
+        turn(&mut h, "skill-unload skill-authoring").await;
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+        let path2 = sessions::list(&d2)[0].path.clone();
+        assert_eq!(unload_edits(&path2), (1, 0));
+        let mut c3 = c2.clone();
+        c3.resume = Some(path2.clone());
+        let mut h = spawn(p.clone(), c3);
+        turn(&mut h, "hello").await;
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+        assert_eq!(unload_edits(&path2), (1, 1), "resume applies the pending unload");
+        // compaction: applied first, before the summary is written
+        let d3 = std::env::temp_dir().join(format!("ql-unload-compact-{}", new_id()));
+        let mut c4 = c2.clone();
+        c4.sessions_dir = Some(d3.clone());
+        c4.keep_recent_tokens = 10;
+        let mut h = spawn(p, c4);
+        turn(&mut h, "skill-load skill-authoring").await;
+        turn(&mut h, "skill-unload skill-authoring").await;
+        turn(&mut h, "hello").await;
+        let path3 = sessions::list(&d3)[0].path.clone();
+        assert_eq!(unload_edits(&path3), (1, 0));
+        h.commands.send(Command::Compact(None)).unwrap();
+        while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(20), h.events.recv()).await {
+            // (the mock's context is too small to shrink, so the summary itself is skipped)
+            if matches!(e, Event::Compacted { .. } | Event::Error(_) | Event::Notice(_)) {
+                break;
+            }
+        }
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+        assert_eq!(unload_edits(&path3), (1, 1), "compaction applies pending unloads first");
+        for d in [d, d2, d3] {
             let _ = std::fs::remove_dir_all(d);
         }
     }

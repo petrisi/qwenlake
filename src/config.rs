@@ -13,6 +13,7 @@ pub const SAMPLE: &str = r#"# qwenlake configuration
 # max_concurrency = 3            # in-flight model requests (Token Plan Standard: 3-4)
 # compact_at = 160000            # auto-compact at this many context tokens (capped at 75% of the model window)
 # keep_recent_tokens = 20000     # recent context kept verbatim after compaction
+# cache_ttl_secs = 300           # assumed prompt-cache lifetime; pending skill unloads apply after longer pauses
 # skill_dirs = ["~/src/my-skills"]         # user skill libraries (default: <config dir>/skills)
 # skill_packs = ["https://github.com/petrisi/qwenlake-skills"]   # git skill packs (`qwenlake skill sync`)
 # skill_hints = true             # suggest matching skills to the agent when a turn starts
@@ -53,6 +54,7 @@ pub struct Config {
     pub max_concurrency: Option<usize>,
     pub compact_at: Option<u64>,
     pub keep_recent_tokens: Option<u64>,
+    pub cache_ttl_secs: Option<u64>,
     pub skill_dirs: Option<Vec<String>>,
     /// Git URLs of skill packs (`qwenlake skill sync`); default: the qwenlake-skills repo.
     pub skill_packs: Option<Vec<String>>,

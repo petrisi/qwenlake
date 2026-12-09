@@ -52,6 +52,9 @@ pub enum Entry {
         finish_reason: Option<String>,
         #[serde(default)]
         interrupted: bool,
+        /// When the reply finished (absent in logs before 0.1.4).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts: Option<DateTime<Utc>>,
     },
     ToolResult {
         id: String,
@@ -66,7 +69,30 @@ pub enum Entry {
         images: Vec<String>,
     },
     ContextEdit { id: String, kind: EditKind, targets: Vec<String>, replacement: String },
-    Usage { model: String, usage: Usage },
+    /// The model unloaded a skill; its text stays in the context until an unload is worth a
+    /// cache break (then a `ContextEdit { kind: Unload }` follows). Older qwenlake versions skip
+    /// this line, which only loses the pending unload.
+    UnloadRequested {
+        id: String,
+        name: String,
+        /// The skill's load result (the entry the later edit replaces).
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// The skill was loaded again while its unload was pending: the unload is cancelled.
+    UnloadCancelled { name: String },
+    Usage {
+        model: String,
+        usage: Usage,
+        /// When the response arrived (absent in logs before 0.1.4).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts: Option<DateTime<Utc>>,
+        /// Cached prompt tokens qwenlake expected for this request (the previous request's prompt
+        /// while the cache should be warm, else 0): compare with `usage.cached_tokens`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_cached: Option<u64>,
+    },
     Note { text: String },
 }
 
@@ -85,7 +111,8 @@ impl Entry {
             | Entry::User { id, .. }
             | Entry::Assistant { id, .. }
             | Entry::ToolResult { id, .. }
-            | Entry::ContextEdit { id, .. } => Some(id),
+            | Entry::ContextEdit { id, .. }
+            | Entry::UnloadRequested { id, .. } => Some(id),
             _ => None,
         }
     }
@@ -233,7 +260,43 @@ mod tests {
             tool_calls: calls.iter().map(|c| ToolCall { id: c.to_string(), name: "shell".into(), arguments: "{}".into() }).collect(),
             finish_reason: None,
             interrupted: false,
+            ts: None,
         }
+    }
+
+    #[test]
+    fn logs_stay_compatible_in_both_directions() {
+        // An old log (0.1.3): no ts, no expected_cached; it loads unchanged.
+        let old = [
+            r#"{"type":"assistant","id":"a1","model":"m","text":"hi","finish_reason":"stop","interrupted":false}"#,
+            r#"{"type":"usage","model":"m","usage":{"prompt_tokens":10,"completion_tokens":2,"cached_tokens":0,"reasoning_tokens":0}}"#,
+        ];
+        for l in old {
+            let e: Entry = serde_json::from_str(l).unwrap();
+            assert!(matches!(e, Entry::Assistant { ts: None, .. } | Entry::Usage { ts: None, expected_cached: None, .. }));
+        }
+        // A new log read by 0.1.3: its Entry had none of the new fields or variants. serde ignores
+        // unknown fields, and the 0.1.3 reader skips lines it cannot parse (sessions::load_entries).
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum Entry013 {
+            Assistant { id: String, model: String, text: String, finish_reason: Option<String>, #[serde(default)] interrupted: bool },
+            Usage { model: String, usage: Usage },
+            ContextEdit { id: String, kind: EditKind, targets: Vec<String>, replacement: String },
+        }
+        let new = vec![
+            Entry::Assistant { id: "a1".into(), model: "m".into(), reasoning: None, text: "hi".into(), tool_calls: vec![], finish_reason: None, interrupted: false, ts: Some(Utc::now()) },
+            Entry::Usage { model: "m".into(), usage: Usage::default(), ts: Some(Utc::now()), expected_cached: Some(5) },
+            Entry::UnloadRequested { id: "r1".into(), name: "x".into(), target: "t1".into(), note: Some("n".into()) },
+            Entry::UnloadCancelled { name: "x".into() },
+        ];
+        let lines: Vec<String> = new.iter().map(|e| serde_json::to_string(e).unwrap()).collect();
+        let parsed: Vec<Entry013> = lines.iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        assert_eq!(parsed.len(), 2, "assistant and usage load in 0.1.3; the two unload lines are skipped");
+        // and the new reader round-trips its own lines
+        let back: Vec<Entry> = lines.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(back, new);
     }
 
     #[test]

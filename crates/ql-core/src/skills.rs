@@ -13,9 +13,9 @@ pub fn definition(lib: &Library) -> ToolDef {
         name: "skill".into(),
         description: format!(
             "Access the skill library ({} skills): reusable instructions for procedures, tools and domains. \
-             Before a specialized task, `search` with a short description of the need; `load` the best match and follow it; \
-             `unload` it when that part of the work is done to free context (pass a one-line `note` of anything worth \
-             remembering). `list` shows all skills. Paths inside a skill are relative to its dir; read bundled files with \
+             Before a specialized task, `search` with a short description of the need; `load` the best match and follow it. \
+             Unload a skill when done with it; this is free, and its text is removed when space is needed. Add a one-line \
+             `note` of anything worth keeping. `list` shows all skills. Paths inside a skill are relative to its dir; read bundled files with \
              `read` and run scripts with `shell`.",
             lib.skills.len()
         ),
@@ -35,6 +35,44 @@ pub fn definition(lib: &Library) -> ToolDef {
 pub enum Effect {
     Loaded,
     Unload { name: String, note: Option<String> },
+    /// Loaded again while its unload was pending: the text is still in context.
+    CancelUnload { name: String },
+}
+
+/// An unload the model asked for whose text is still in the context (see `Entry::UnloadRequested`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingUnload {
+    pub name: String,
+    pub target: String,
+    pub note: Option<String>,
+    pub tokens: usize,
+}
+
+/// Unloads requested but not applied yet, oldest first.
+pub fn pending_unloads(entries: &[Entry]) -> Vec<PendingUnload> {
+    let loaded = loaded_from_log(entries);
+    let mut pending: Vec<PendingUnload> = vec![];
+    for e in entries {
+        match e {
+            Entry::UnloadRequested { name, target, note, .. } => {
+                if let Some(l) = loaded.iter().find(|l| &l.entry_id == target) {
+                    pending.retain(|p| &p.name != name);
+                    pending.push(PendingUnload { name: name.clone(), target: target.clone(), note: note.clone(), tokens: l.tokens });
+                }
+            }
+            Entry::UnloadCancelled { name } => pending.retain(|p| &p.name != name),
+            _ => {}
+        }
+    }
+    // Applied (or compacted away) since: the text is no longer in the context.
+    pending.retain(|p| loaded.iter().any(|l| l.entry_id == p.target));
+    pending
+}
+
+/// Skills the model works with: loaded and not unloaded (pending unloads count as unloaded).
+pub fn active_from_log(entries: &[Entry]) -> Vec<Loaded> {
+    let pending = pending_unloads(entries);
+    loaded_from_log(entries).into_iter().filter(|l| !pending.iter().any(|p| p.target == l.entry_id)).collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,7 +83,7 @@ pub struct Loaded {
     pub tokens: usize,
 }
 
-/// Skills currently loaded in the context, oldest first.
+/// Skill texts currently in the context, oldest first (pending unloads included).
 pub fn loaded_from_log(entries: &[Entry]) -> Vec<Loaded> {
     let mut call_names: HashMap<&str, String> = HashMap::new();
     let mut loaded: Vec<Loaded> = vec![];
@@ -88,7 +126,8 @@ pub fn trim_tail<T>(hits: Vec<(ql_search::Hit, T)>) -> Vec<(ql_search::Hit, T)> 
     hits.into_iter().filter(|(h, _)| h.score >= top - SEARCH_TAIL_MARGIN).collect()
 }
 
-pub fn execute(lib: &Library, arguments: &str, loaded: &[Loaded], qvec: Option<&[f32]>) -> (ToolOutcome, Option<Effect>) {
+/// `loaded`: active skills (`active_from_log`); `pending`: names whose unload is pending.
+pub fn execute(lib: &Library, arguments: &str, loaded: &[Loaded], pending: &[String], qvec: Option<&[f32]>) -> (ToolOutcome, Option<Effect>) {
     let ok = |s: String| ToolOutcome { output: s, is_error: false, diff: None, images: vec![] };
     let v: Value = match serde_json::from_str(arguments) {
         Ok(v) => v,
@@ -140,19 +179,22 @@ pub fn execute(lib: &Library, arguments: &str, loaded: &[Loaded], qvec: Option<&
                     let near: Vec<String> = lib.search(name, 3).into_iter().map(|(_, s)| s.name.clone()).collect();
                     (ToolOutcome::error(format!("No skill named \"{name}\". Similar: {}", if near.is_empty() { "none".into() } else { near.join(", ") })), None)
                 }
+                Some(_) if pending.iter().any(|p| p == name) => (ok(format!("\"{name}\" is still in context.")), Some(Effect::CancelUnload { name: name.into() })),
                 Some(_) if is_loaded(name) => (ok(format!("Skill \"{name}\" is already loaded; its instructions are earlier in the context.")), None),
                 Some(s) => (ok(s.render_for_model()), Some(Effect::Loaded)),
             }
         }
         "unload" => {
             let name = v["name"].as_str().unwrap_or("");
+            if pending.iter().any(|p| p == name) {
+                return (ok(format!("\"{name}\" is already unloaded.")), None);
+            }
             if !is_loaded(name) {
                 let names: Vec<&str> = loaded.iter().map(|l| l.name.as_str()).collect();
                 return (ToolOutcome::error(format!("\"{name}\" is not loaded. Loaded: {}", if names.is_empty() { "none".into() } else { names.join(", ") })), None);
             }
             let note = v["note"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-            let tokens = loaded.iter().find(|l| l.name == name).map(|l| l.tokens).unwrap_or(0);
-            (ok(format!("Unloaded \"{name}\" (~{tokens} tokens freed).")), Some(Effect::Unload { name: name.into(), note }))
+            (ok(format!("Unloaded \"{name}\". Its text stays in context until space is needed.")), Some(Effect::Unload { name: name.into(), note }))
         }
         other => (ToolOutcome::error(format!("unknown action \"{other}\" (use search, load, unload or list)")), None),
     }
@@ -200,9 +242,9 @@ mod tests {
     #[test]
     fn search_load_unload_flow() {
         let l = lib();
-        let (o, _) = execute(&l, r#"{"action":"search","query":"write a new skill"}"#, &[], None);
+        let (o, _) = execute(&l, r#"{"action":"search","query":"write a new skill"}"#, &[], &[], None);
         assert!(o.output.contains("skill-authoring"), "{}", o.output);
-        let (o, e) = execute(&l, r#"{"action":"load","name":"skill-authoring"}"#, &[], None);
+        let (o, e) = execute(&l, r#"{"action":"load","name":"skill-authoring"}"#, &[], &[], None);
         assert!(o.output.starts_with("<skill name=\"skill-authoring\""));
         assert!(matches!(e, Some(Effect::Loaded)));
 
@@ -217,18 +259,39 @@ mod tests {
                 tool_calls: vec![ToolCall { id: cid.clone(), name: "skill".into(), arguments: r#"{"action":"load","name":"skill-authoring"}"#.into() }],
                 finish_reason: None,
                 interrupted: false,
+                ts: None,
             },
             Entry::ToolResult { id: "res1".into(), call_id: cid, name: "skill".into(), output: o.output, is_error: false, diff: None , images: vec![]},
         ];
         let loaded = loaded_from_log(&entries);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].entry_id, "res1");
-        let (o, e) = execute(&l, r#"{"action":"unload","name":"skill-authoring","note":"names must match folders"}"#, &loaded, None);
-        assert!(o.output.contains("tokens freed"));
+        let (o, e) = execute(&l, r#"{"action":"unload","name":"skill-authoring","note":"names must match folders"}"#, &loaded, &[], None);
+        assert_eq!(o.output, "Unloaded \"skill-authoring\". Its text stays in context until space is needed.");
         assert!(matches!(e, Some(Effect::Unload { .. })));
+        // pending: unloaded for the model, text still in context
+        entries.push(Entry::UnloadRequested { id: new_id(), name: "skill-authoring".into(), target: "res1".into(), note: Some("names must match folders".into()) });
+        let p = pending_unloads(&entries);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].target.as_str(), p[0].note.as_deref()), ("res1", Some("names must match folders")));
+        assert!(active_from_log(&entries).is_empty());
+        assert_eq!(loaded_from_log(&entries).len(), 1);
+        let names = vec!["skill-authoring".to_string()];
+        let (o, e) = execute(&l, r#"{"action":"unload","name":"skill-authoring"}"#, &[], &names, None);
+        assert_eq!(o.output, "\"skill-authoring\" is already unloaded.");
+        assert!(e.is_none(), "a repeated unload adds no second pending entry");
+        let (o, e) = execute(&l, r#"{"action":"load","name":"skill-authoring"}"#, &[], &names, None);
+        assert_eq!(o.output, "\"skill-authoring\" is still in context.");
+        assert!(matches!(e, Some(Effect::CancelUnload { .. })));
+        entries.push(Entry::UnloadCancelled { name: "skill-authoring".into() });
+        assert!(pending_unloads(&entries).is_empty());
+        assert_eq!(active_from_log(&entries).len(), 1);
+        // unloaded again, then applied: gone from both lists
+        entries.push(Entry::UnloadRequested { id: new_id(), name: "skill-authoring".into(), target: "res1".into(), note: None });
         entries.push(Entry::ContextEdit { id: new_id(), kind: EditKind::Unload, targets: vec!["res1".into()], replacement: "[unloaded]".into() });
         assert!(loaded_from_log(&entries).is_empty());
-        let (o, _) = execute(&l, r#"{"action":"load","name":"nope"}"#, &[], None);
+        assert!(pending_unloads(&entries).is_empty());
+        let (o, _) = execute(&l, r#"{"action":"load","name":"nope"}"#, &[], &[], None);
         assert!(o.is_error);
     }
 }

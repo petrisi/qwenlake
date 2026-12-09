@@ -231,6 +231,7 @@ mod tests {
                 tool_calls: vec![ToolCall { id: cid.clone(), name: "shell".into(), arguments: args.into() }],
                 finish_reason: None,
                 interrupted: false,
+                ts: None,
             },
             Entry::ToolResult { id: new_id(), call_id: cid, name: "shell".into(), output: "x".repeat(1000), is_error: false, diff: None , images: vec![]},
         )

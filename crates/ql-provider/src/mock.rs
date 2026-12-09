@@ -93,6 +93,16 @@ impl Provider for MockProvider {
             } else {
                 None
             };
+            // Skill tests: "skill-load NAME" / "skill-unload NAME" call the skill tool.
+            for action in ["load", "unload"] {
+                if let (Some(name), true) = (last_user.strip_prefix(&format!("skill-{action} ")), matches!(&last, Some(m) if m.role == Role::User)) {
+                    let args = serde_json::json!({ "action": action, "name": name.trim() }).to_string();
+                    let id = format!("skill_{action}_{}", req.messages.len());
+                    let _ = tx.send(Ok(StreamEvent::ToolCallDelta { index: 0, id: Some(id), name: Some("skill".into()), arguments: args })).await;
+                    let _ = tx.send(Ok(StreamEvent::Finish("tool_calls".into()))).await;
+                    return;
+                }
+            }
             // Image tests: view an image file with `read`.
             if let (Some(path), true) = (last_user.strip_prefix("view-image "), matches!(&last, Some(m) if m.role == Role::User)) {
                 let args = serde_json::json!({ "path": path.trim() }).to_string();
