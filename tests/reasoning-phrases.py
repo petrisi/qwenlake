@@ -12,7 +12,8 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8")
 # Claims of new user input (quoting the original request, "the user said \"…\"", does not count).
 CLAIM = re.compile(
-    r"\b(the )?user\s+(resent|re-sent|resends|is resending|sent (it|this|that|the same)[^.]{0,20}again|sent the same|"
+    r"\b(the )?user\s+(?:has\s+|had\s+|just\s+)?(pinged|asked \S+ times|sent [^.]{0,30}(again|times?\b)|"
+    r"resent|re-sent|resends|is resending|sent (it|this|that|the same)[^.]{0,20}again|sent the same|"
     r"repeated|repeats|is repeating|keeps (re)?sending|keeps asking|asked again|asks again|is asking again|"
     r"is (still )?waiting|says,? \"?continue|said,? \"?continue|wants me to continue|nudged|is impatient)",
     re.I,
