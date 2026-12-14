@@ -628,8 +628,10 @@ impl Agent {
     }
 
     fn start_memory(&mut self) {
-        self.child_env = std::sync::Arc::new(vec![
+        let mut env: Vec<(String, String)> = vec![
             ("QWENLAKE_SESSION_ID".into(), self.log.id.clone()),
+            // `qwenlake` started by a command warns when its version differs from the session's.
+            ("QWENLAKE_SESSION_VERSION".into(), env!("CARGO_PKG_VERSION").into()),
             ("QWENLAKE_PROJECT".into(), self.project.clone()),
             ("QWENLAKE_MODEL".into(), self.cfg.model.clone()),
             (
@@ -642,7 +644,16 @@ impl Agent {
                     .display()
                     .to_string(),
             ),
-        ]);
+        ];
+        // `qwenlake …` in a command must reach this program: an older copy earlier on PATH would
+        // not find the session's MCP servers or approvals.
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(p) = tools::session_path(std::env::var_os("PATH").as_deref(), &exe, &tools::program_exts())
+            && let Some(p) = p.to_str()
+        {
+            env.push(("PATH".into(), p.into()));
+        }
+        self.child_env = std::sync::Arc::new(env);
         self.start_approval_endpoint();
         let Some(mc) = self.cfg.memory.clone() else { return };
         let (provider, ev, mem, current) = (self.provider.clone(), self.ev.clone(), self.memory.clone(), self.log.id.clone());

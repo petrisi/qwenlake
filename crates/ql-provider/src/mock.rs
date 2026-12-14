@@ -88,6 +88,9 @@ impl Provider for MockProvider {
             } else if last_user.contains("show-approval") {
                 // MCP approval tests: print the approval channel the shell tool sees.
                 Some(if cfg!(windows) { "'APPROVAL=' + $env:QWENLAKE_APPROVAL + ' ' + $env:QWENLAKE_APPROVAL_TOKEN".to_string() } else { "echo \"APPROVAL=$QWENLAKE_APPROVAL $QWENLAKE_APPROVAL_TOKEN\"".to_string() })
+            } else if last_user.contains("show-qwenlake") {
+                // Session PATH tests: which qwenlake a command reaches, and its version.
+                Some(if cfg!(windows) { "'QL=' + (Get-Command qwenlake).Source; qwenlake --version".to_string() } else { "echo \"QL=$(command -v qwenlake)\"; qwenlake --version".to_string() })
             } else if last_user.contains("guard-block") {
                 Some("mkfs.qwenlake-test /nonexistent-qwenlake-device".to_string())
             } else {
