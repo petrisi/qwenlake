@@ -196,6 +196,22 @@ impl Settings {
     }
 }
 
+/// Run by a session's command (QWENLAKE_SESSION_VERSION set) but a different version: say so, since
+/// session-held MCP servers and approvals may not work (e.g. qwenlake updated while the session runs).
+fn session_version_warning() {
+    if let Some(msg) = version_mismatch(std::env::var("QWENLAKE_SESSION_VERSION").ok().as_deref(), env!("CARGO_PKG_VERSION")) {
+        eprintln!("{msg}");
+    }
+}
+
+fn version_mismatch(session: Option<&str>, own: &str) -> Option<String> {
+    let s = session.filter(|s| !s.is_empty() && *s != own)?;
+    Some(format!(
+        "qwenlake: warning: this is qwenlake {own}, but the session that runs this command is qwenlake {s}. \
+         Session-held MCP servers and approvals may not work: use the session's own qwenlake, or restart the session after an update."
+    ))
+}
+
 /// Session logs keep everything verbatim (commands, output, anything a command printed), so
 /// qwenlake's data and cache folders are kept private to the user on Unix: `0700` on the
 /// `qwenlake` folder itself makes everything below it (sessions, artifacts, knowledge, history
@@ -243,6 +259,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn real_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    session_version_warning();
     private_data_dirs();
     let (cfg, overrides) = config::load()?;
     let refs: Vec<&str> = overrides.iter().map(String::as_str).collect();
@@ -465,5 +482,19 @@ async fn real_main() -> anyhow::Result<()> {
                 approvals_rx = rx;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_mismatch;
+
+    #[test]
+    fn warns_only_on_a_different_session_version() {
+        assert_eq!(version_mismatch(None, "0.1.6"), None);
+        assert_eq!(version_mismatch(Some(""), "0.1.6"), None);
+        assert_eq!(version_mismatch(Some("0.1.6"), "0.1.6"), None);
+        let m = version_mismatch(Some("0.1.6"), "0.1.7").unwrap();
+        assert!(m.contains("qwenlake 0.1.7") && m.contains("qwenlake 0.1.6") && m.contains("MCP"), "{m}");
     }
 }

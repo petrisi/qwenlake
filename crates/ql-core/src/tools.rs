@@ -200,6 +200,49 @@ pub async fn execute(
     }
 }
 
+/// PATH for the commands a session runs, so that `qwenlake …` in them is the running program
+/// (`exe`) and not an older copy earlier on PATH. `None` when the first `qwenlake` on `path`
+/// already is `exe` (the usual case): PATH then stays as it is. `exts`: the name endings a shell
+/// tries, `[""]` on Unix, PATHEXT on Windows.
+pub fn session_path(path: Option<&std::ffi::OsStr>, exe: &std::path::Path, exts: &[String]) -> Option<std::ffi::OsString> {
+    let dirs: Vec<PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    let first = dirs.iter().filter(|d| !d.as_os_str().is_empty()).find_map(|d| {
+        exts.iter().map(|x| d.join(format!("qwenlake{x}"))).find(|p| is_program(p))
+    });
+    let same = |a: &std::path::Path| match (a.canonicalize(), exe.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == exe,
+    };
+    if first.as_deref().is_some_and(same) {
+        return None;
+    }
+    let own = exe.parent()?.to_path_buf();
+    std::env::join_paths(std::iter::once(own).chain(dirs)).ok()
+}
+
+/// The name endings `session_path` tries for this platform.
+pub fn program_exts() -> Vec<String> {
+    if cfg!(windows) {
+        let pe = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        pe.split(';').filter(|x| !x.is_empty()).map(|x| x.to_ascii_lowercase()).collect()
+    } else {
+        vec![String::new()]
+    }
+}
+
+fn is_program(p: &std::path::Path) -> bool {
+    let Ok(m) = std::fs::metadata(p) else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        m.is_file() && m.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        m.is_file()
+    }
+}
+
 fn err(msg: String) -> ToolOutcome {
     ToolOutcome { output: msg, is_error: true, diff: None, images: vec![] }
 }
@@ -938,5 +981,56 @@ mod output_decoding_tests {
             assert!(out.output.contains(&format!("[exit code: {code}]")), "{cmd}: {}", out.output);
             assert_eq!(out.is_error, code != "0", "{cmd}: {}", out.output);
         }
+    }
+}
+
+#[cfg(test)]
+mod session_path_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn program(dir: &Path, name: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+
+    /// The running qwenlake first on PATH: PATH stays. Another copy first, or none: the running
+    /// program's folder goes first (an old copy on PATH took session-held MCP calls, #782).
+    #[test]
+    fn session_path_puts_the_running_program_first() {
+        let root = std::env::temp_dir().join(format!("ql-session-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exts = program_exts();
+        let name = format!("qwenlake{}", if cfg!(windows) { ".exe" } else { "" });
+        let (own, old, other) = (root.join("own"), root.join("old"), root.join("other"));
+        let exe = program(&own, &name);
+        program(&old, &name);
+        std::fs::create_dir_all(&other).unwrap();
+        let join = |d: &[&PathBuf]| std::env::join_paths(d.iter().map(|p| p.as_path())).unwrap();
+
+        assert_eq!(session_path(Some(&join(&[&other, &own, &old])), &exe, &exts), None);
+        let got = session_path(Some(&join(&[&other, &old, &own])), &exe, &exts).unwrap();
+        assert_eq!(got, join(&[&own, &other, &old, &own]));
+        let got = session_path(Some(&join(&[&other])), &exe, &exts).unwrap();
+        assert_eq!(got, join(&[&own, &other]));
+        assert_eq!(session_path(None, &exe, &exts).unwrap(), join(&[&own]));
+        // not a program: a folder named qwenlake, or (Unix) a file without the execute bit
+        std::fs::create_dir_all(other.join(&name)).unwrap();
+        assert_eq!(session_path(Some(&join(&[&other, &own])), &exe, &exts), None);
+        #[cfg(unix)]
+        {
+            let plain = root.join("plain");
+            std::fs::create_dir_all(&plain).unwrap();
+            std::fs::write(plain.join("qwenlake"), b"x").unwrap();
+            assert_eq!(session_path(Some(&join(&[&plain, &own])), &exe, &exts), None);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
