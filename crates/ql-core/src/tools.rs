@@ -224,7 +224,12 @@ pub fn session_path(path: Option<&std::ffi::OsStr>, exe: &std::path::Path, exts:
 pub fn program_exts() -> Vec<String> {
     if cfg!(windows) {
         let pe = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-        pe.split(';').filter(|x| !x.is_empty()).map(|x| x.to_ascii_lowercase()).collect()
+        let mut v: Vec<String> = pe.split(';').filter(|x| !x.is_empty()).map(|x| x.to_ascii_lowercase()).collect();
+        // pwsh also runs a `qwenlake.ps1` on PATH, though .PS1 is not in PATHEXT.
+        if !v.iter().any(|x| x == ".ps1") {
+            v.push(".ps1".into());
+        }
+        v
     } else {
         vec![String::new()]
     }
@@ -1024,6 +1029,13 @@ mod session_path_tests {
         // not a program: a folder named qwenlake, or (Unix) a file without the execute bit
         std::fs::create_dir_all(other.join(&name)).unwrap();
         assert_eq!(session_path(Some(&join(&[&other, &own])), &exe, &exts), None);
+        #[cfg(windows)]
+        {
+            // pwsh runs a script copy too
+            let ps = root.join("ps");
+            program(&ps, "qwenlake.ps1");
+            assert_eq!(session_path(Some(&join(&[&ps, &own])), &exe, &exts).unwrap(), join(&[&own, &ps, &own]));
+        }
         #[cfg(unix)]
         {
             let plain = root.join("plain");
