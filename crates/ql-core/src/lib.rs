@@ -1447,6 +1447,18 @@ impl Agent {
             });
             self.chars_since_usage = self.chars_since_usage.saturating_sub(p.tokens * 3);
             self.last_ctx_tokens = self.last_ctx_tokens.saturating_sub(p.tokens as u64);
+            // The skill's own files the model read (references) go with it, in the same batch.
+            let dir = self.library.as_ref().and_then(|l| l.get(&p.name)).and_then(|s| s.dir.clone());
+            for r in dir.map(|d| skills::reference_reads(&self.log.entries, &d, &self.cfg.cwd)).unwrap_or_default() {
+                self.record(Entry::ContextEdit {
+                    id: new_id(),
+                    kind: log::EditKind::Unload,
+                    targets: vec![r.entry_id],
+                    replacement: format!("[{} (from skill \"{}\") was read here and later unloaded with the skill. Read it again if needed.]", r.path, p.name),
+                });
+                self.chars_since_usage = self.chars_since_usage.saturating_sub(r.tokens * 3);
+                self.last_ctx_tokens = self.last_ctx_tokens.saturating_sub(r.tokens as u64);
+            }
         }
         self.emit_context();
         true
@@ -2144,6 +2156,42 @@ mod tests {
         let req = e.iter().filter(|e| matches!(e, Entry::UnloadRequested { .. })).count();
         let applied = e.iter().filter(|e| matches!(e, Entry::ContextEdit { kind: log::EditKind::Unload, .. })).count();
         (req, applied)
+    }
+
+    /// Unloading a skill also drops the reads of its reference files, in the same batch.
+    #[tokio::test]
+    async fn skill_unload_drops_its_reference_reads() {
+        let d = std::env::temp_dir().join(format!("ql-unload-refs-{}", new_id()));
+        let root = d.join("skills");
+        let sk = root.join("demo-ref");
+        std::fs::create_dir_all(sk.join("references")).unwrap();
+        std::fs::write(sk.join("SKILL.md"), "---\nname: demo-ref\ndescription: A test skill with a reference file.\n---\n\n# Demo\n\nRead references/more.md.\n").unwrap();
+        let reference = sk.join("references").join("more.md");
+        std::fs::write(&reference, "REFERENCE TEXT").unwrap();
+        let other = d.join("other.md");
+        std::fs::write(&other, "OTHER TEXT").unwrap();
+        let mut c = cfg();
+        c.sessions_dir = Some(d.join("sessions"));
+        c.skills = Some(Arc::new(ql_skills::Library::load(&[], &[(ql_skills::Layer::Pack, root.clone())])));
+        c.cache_ttl_secs = 3600;
+        let mut h = spawn(Arc::new(MockProvider { delay: Duration::from_millis(1) }), c);
+        turn(&mut h, "skill-load demo-ref").await;
+        turn(&mut h, &format!("view-image {}", reference.display())).await;
+        turn(&mut h, &format!("view-image {}", other.display())).await;
+        turn(&mut h, "skill-unload demo-ref").await;
+        h.commands.send(Command::SetModel("mock-2".into())).unwrap();
+        turn(&mut h, "hello").await;
+        h.commands.send(Command::Shutdown).unwrap();
+        let _ = h.task.await;
+        let path = sessions::list(&d.join("sessions"))[0].path.clone();
+        assert_eq!(unload_edits(&path), (1, 2), "the skill text and its reference read");
+        let e = sessions::load_entries(&path).unwrap();
+        // tool results as sent (the mock's replies quote them, so look at the tool messages only)
+        let tools: Vec<String> = log::project(&e, "sys").iter().map(|m| m.to_wire(true)).filter(|w| w["role"] == "tool").map(|w| w["content"].to_string()).collect();
+        assert!(tools.iter().all(|t| !t.contains("REFERENCE TEXT")), "{tools:?}");
+        assert!(tools.iter().any(|t| t.contains("later unloaded with the skill")), "{tools:?}");
+        assert!(tools.iter().any(|t| t.contains("OTHER TEXT")), "a read outside the skill stays");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[tokio::test]

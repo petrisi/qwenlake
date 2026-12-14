@@ -162,13 +162,13 @@ pub async fn execute(
             let full = ctx.resolve(path);
             if crate::vision::is_image(&full) {
                 return match crate::vision::dimensions(&full) {
-                    Some((w, h)) => ToolOutcome {
+                    Ok((w, h)) => ToolOutcome {
                         output: format!("Image {path} ({w}×{h}). It is attached for you to view, as it is now (later changes to the file do not change this view)."),
                         is_error: false,
                         diff: None,
                         images: vec![full],
                     },
-                    None => err(format!("{path}: not a readable image")),
+                    Err(e) => err(format!("{path}: {e}")),
                 };
             }
             let offset = usize::try_from(args["offset"].as_u64().unwrap_or(1).max(1)).unwrap_or(usize::MAX);
