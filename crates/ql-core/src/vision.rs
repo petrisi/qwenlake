@@ -13,8 +13,13 @@ pub fn is_image(path: &str) -> bool {
 }
 
 /// Dimensions of an image file (for the text part of a `read` result).
-pub fn dimensions(path: &str) -> Option<(u32, u32)> {
-    image::image_dimensions(path).ok()
+/// Width and height, or why the file can't be read as an image (missing file, unknown format…).
+pub fn dimensions(path: &str) -> Result<(u32, u32), String> {
+    image::image_dimensions(path).map_err(|e| match e {
+        image::ImageError::IoError(io) if io.kind() == std::io::ErrorKind::NotFound => "file not found".to_string(),
+        image::ImageError::IoError(io) => io.to_string(),
+        other => format!("not a readable image ({other})"),
+    })
 }
 
 fn cache() -> &'static Mutex<HashMap<String, (std::time::SystemTime, String)>> {
@@ -163,6 +168,19 @@ pub(crate) fn move_tool_images(messages: &mut Vec<ql_provider::Message>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The read tool shows why an image can't be read: a missing file is not a format problem.
+    #[test]
+    fn dimensions_says_why() {
+        let d = std::env::temp_dir().join(format!("ql-dims-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(dimensions(&d.join("nope.png").display().to_string()), Err("file not found".to_string()));
+        let bad = d.join("bad.png");
+        std::fs::write(&bad, b"not a png").unwrap();
+        let e = dimensions(&bad.display().to_string()).unwrap_err();
+        assert!(e.starts_with("not a readable image ("), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn tmp(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("ql-copy-{tag}-{}-{}", std::process::id(), crate::log::new_id()));

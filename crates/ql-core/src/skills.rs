@@ -69,6 +69,49 @@ pub fn pending_unloads(entries: &[Entry]) -> Vec<PendingUnload> {
     pending
 }
 
+/// A `read` of one of a skill's own files (a reference), still in the context.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReferenceRead {
+    /// Id of the ToolResult entry.
+    pub entry_id: String,
+    /// The path as the model gave it.
+    pub path: String,
+    pub tokens: usize,
+}
+
+/// Successful `read`s of files inside `dir` (a skill's folder) whose results are still in the
+/// context: unloading the skill drops them too. Relative paths are resolved against `cwd`.
+pub fn reference_reads(entries: &[Entry], dir: &std::path::Path, cwd: &std::path::Path) -> Vec<ReferenceRead> {
+    let norm = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let dir = norm(dir);
+    let view = crate::compact::View::of(entries);
+    let mut paths: HashMap<&str, String> = HashMap::new();
+    let mut out = vec![];
+    for e in entries {
+        match e {
+            Entry::Assistant { tool_calls, .. } => {
+                for c in tool_calls.iter().filter(|c| c.name == "read") {
+                    let v: Value = serde_json::from_str(&c.arguments).unwrap_or(Value::Null);
+                    if let Some(p) = v["path"].as_str() {
+                        paths.insert(c.id.as_str(), p.to_string());
+                    }
+                }
+            }
+            Entry::ToolResult { id, call_id, output, is_error: false, .. } => {
+                let Some(p) = paths.get(call_id.as_str()) else { continue };
+                if view.replaced.contains_key(id.as_str()) || view.dropped.contains(id.as_str()) || view.anchors.contains_key(id.as_str()) {
+                    continue;
+                }
+                if norm(&cwd.join(p)).starts_with(&dir) {
+                    out.push(ReferenceRead { entry_id: id.clone(), path: p.clone(), tokens: (output.len() as f64 / 3.5) as usize });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Skills the model works with: loaded and not unloaded (pending unloads count as unloaded).
 pub fn active_from_log(entries: &[Entry]) -> Vec<Loaded> {
     let pending = pending_unloads(entries);
@@ -293,5 +336,45 @@ mod tests {
         assert!(pending_unloads(&entries).is_empty());
         let (o, _) = execute(&l, r#"{"action":"load","name":"nope"}"#, &[], &[], None);
         assert!(o.is_error);
+    }
+
+    /// Unloading a skill also drops the reads of its own files (references), by absolute or
+    /// relative path; reads elsewhere, failed reads and results already replaced stay.
+    #[test]
+    fn reference_reads_finds_reads_inside_the_skill_dir() {
+        let root = std::env::temp_dir().join(format!("ql-refreads-{}", std::process::id()));
+        let skill = root.join("skills").join("kicad");
+        std::fs::create_dir_all(skill.join("references")).unwrap();
+        std::fs::write(skill.join("references").join("install.md"), "x").unwrap();
+        std::fs::write(root.join("notes.md"), "x").unwrap();
+        let abs = skill.join("references").join("install.md").display().to_string();
+        let call = |id: &str, path: &str| Entry::Assistant {
+            id: new_id(),
+            model: "m".into(),
+            reasoning: None,
+            text: String::new(),
+            tool_calls: vec![ToolCall { id: id.into(), name: "read".into(), arguments: serde_json::json!({ "path": path }).to_string() }],
+            finish_reason: None,
+            interrupted: false,
+            ts: None,
+        };
+        let result = |id: &str, call: &str, err: bool| Entry::ToolResult { id: id.into(), call_id: call.into(), name: "read".into(), output: "text".into(), is_error: err, diff: None, images: vec![] };
+        let mut entries = vec![
+            call("c1", &abs),
+            result("r1", "c1", false),
+            call("c2", "skills/kicad/references/install.md"),
+            result("r2", "c2", false),
+            call("c3", "notes.md"),
+            result("r3", "c3", false),
+            call("c4", "skills/kicad/references/missing.md"),
+            result("r4", "c4", true),
+            call("c5", "skills/kicad/../kicad/references/install.md"),
+            result("r5", "c5", false),
+        ];
+        let ids = |e: &[Entry]| reference_reads(e, &skill, &root).into_iter().map(|r| r.entry_id).collect::<Vec<_>>();
+        assert_eq!(ids(&entries), vec!["r1", "r2", "r5"]);
+        entries.push(Entry::ContextEdit { id: new_id(), kind: EditKind::Unload, targets: vec!["r2".into()], replacement: "[gone]".into() });
+        assert_eq!(ids(&entries), vec!["r1", "r5"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
