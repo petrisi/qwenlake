@@ -36,9 +36,10 @@ vision = true
 context = 1000000
 thinking = "toggle"
 thinking_params = { enable_thinking = true }
+efforts = ["low", "medium", "high"]
 replay_reasoning = true
 night_discount = 60
-notes = "Cheapest capable model; digests, compaction, utility."
+notes = "Cheapest capable model; digests, compaction, utility. Default effort is high; xhigh and max behave as high, minimal as low (API probe 2026-12-19)."
 
 [[model]]
 id = "qwen3.7-plus"
@@ -54,10 +55,11 @@ notes = "Good at screens/GUIs; vision subagent."
 id = "qwen3.7-max"
 vision = false
 context = 262144
-thinking = "always"
+thinking = "toggle"
+thinking_params = { enable_thinking = true }
 replay_reasoning = false
 night_discount = 0
-notes = "Preview, thinking-only, text-only, no structured output."
+notes = "Preview, text-only, no structured output. Thinks by default; enable_thinking=false turns it off (API probe 2026-12-19)."
 
 [[model]]
 id = "qwen3.6-flash"
@@ -67,6 +69,16 @@ thinking = "toggle"
 thinking_params = { enable_thinking = true }
 replay_reasoning = false
 night_discount = 0
+
+[[model]]
+id = "deepseek-v4.1-flash-1214"
+vision = true
+context = 1000000
+thinking = "toggle"
+efforts = ["low", "high", "max"]
+replay_reasoning = true
+night_discount = 50
+notes = "Newest v4.1 flash snapshot (Token Plan, 2026-12). Thinking on by default; enable_thinking=false turns it off."
 
 [[model]]
 id = "deepseek-v4.1-flash-1017"
@@ -118,9 +130,10 @@ night_discount = 50
 id = "glm-5.4"
 vision = true
 context = 1000000
-thinking = "toggle"
+thinking = "always"
 replay_reasoning = true
 night_discount = 0
+notes = "Thinking cannot be disabled (enable_thinking=false: 400 'restricted to True'; API probe 2026-12-19)."
 
 [[model]]
 id = "glm-5.3"
