@@ -12,6 +12,59 @@ pub fn is_image(path: &str) -> bool {
     Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
+/// An SVG drawing: `read` shows it rendered, and its source as text.
+pub fn is_svg(path: &str) -> bool {
+    Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+/// Open an image file; an SVG is rendered (see `render_svg`).
+pub fn open(path: &str) -> Result<image::DynamicImage, String> {
+    if is_svg(path) {
+        return render_svg(&std::fs::read(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"));
+    }
+    image::open(path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Render an SVG on white, as large as models get images (1280 px; small labels stay readable),
+/// or at 512 px for icons. Only what the file itself
+/// contains is drawn: it may come from the web, so links to other files or URLs are ignored.
+pub fn render_svg(data: &[u8]) -> Result<image::DynamicImage, String> {
+    use resvg::{tiny_skia, usvg};
+    static FONTS: std::sync::OnceLock<usvg::FontdbResolver> = std::sync::OnceLock::new();
+    let font = FONTS.get_or_init(|| {
+        // Loaded at the first text in a drawing.
+        usvg::FontdbResolver::new(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            // usvg falls back to the serif family ("Times New Roman"); without it text would vanish.
+            let serif = usvg::fontdb::Query { families: &[usvg::fontdb::Family::Serif], ..Default::default() };
+            if db.query(&serif).is_none() {
+                let any = db.faces().find_map(|f| f.families.first().map(|(n, _)| n.clone()));
+                db.set_serif_family(any.unwrap_or_default());
+            }
+            db
+        })
+    });
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _, _| None),
+        },
+        font,
+    };
+    let tree = usvg::Tree::from_data(data, &usvg::Options::default(), &resolvers).map_err(|e| format!("not a readable SVG ({e})"))?;
+    let (w, h) = (tree.size().width(), tree.size().height());
+    let side = w.max(h);
+    let scale = if side <= 128.0 { 512.0 } else { MAX_SIDE as f32 } / side;
+    let px = |v: f32| ((v * scale).round() as u32).clamp(1, MAX_SIDE);
+    let mut map = tiny_skia::Pixmap::new(px(w), px(h)).ok_or("the drawing has no size")?;
+    map.fill(tiny_skia::Color::WHITE);
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut map.as_mut());
+    // Opaque background, so premultiplied and plain colours are the same.
+    let img = image::RgbaImage::from_raw(map.width(), map.height(), map.take()).ok_or("rendering failed")?;
+    Ok(image::DynamicImage::ImageRgba8(img))
+}
+
 /// Dimensions of an image file (for the text part of a `read` result).
 /// Width and height, or why the file can't be read as an image (missing file, unknown format…).
 pub fn dimensions(path: &str) -> Result<(u32, u32), String> {
@@ -38,7 +91,7 @@ pub fn data_uri(path: &str) -> Result<String, String> {
             return Ok(uri.clone());
         }
     }
-    let img = image::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let img = open(path)?;
     let img = if img.width().max(img.height()) > MAX_SIDE { img.resize(MAX_SIDE, MAX_SIDE, image::imageops::FilterType::Triangle) } else { img };
     let mut buf = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(img.to_rgb8()).write_to(&mut buf, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
@@ -266,5 +319,42 @@ mod tests {
         prepare(&mut msgs, false, true);
         assert!(msgs[0].images.is_empty() && msgs[0].content.contains("no vision"));
         let _ = std::fs::remove_file(p);
+    }
+
+    const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 50">BODY</svg>"##;
+
+    #[test]
+    fn svg_is_rendered_on_white_and_scaled() {
+        let img = render_svg(SVG.replace("BODY", r##"<rect width="50" height="50" fill="#ff0000"/>"##).as_bytes()).unwrap().to_rgb8();
+        assert_eq!(img.dimensions(), (512, 256));
+        assert_eq!((img.get_pixel(100, 100).0, img.get_pixel(400, 100).0), ([255, 0, 0], [255, 255, 255]));
+        let big = SVG.replace("0 0 100 50", "0 0 9000 100").replace("BODY", "");
+        assert_eq!(render_svg(big.as_bytes()).unwrap().to_rgb8().dimensions().0, 1280);
+        let medium = SVG.replace("0 0 100 50", "0 0 600 300").replace("BODY", "");
+        assert_eq!(render_svg(medium.as_bytes()).unwrap().to_rgb8().dimensions(), (1280, 640));
+        assert!(render_svg(b"<svg").unwrap_err().contains("not a readable SVG"));
+    }
+
+    #[test]
+    fn svg_text_is_drawn() {
+        let img = render_svg(SVG.replace("BODY", r#"<text x="5" y="40" font-size="40" font-family="No Such Font">HI</text>"#).as_bytes()).unwrap().to_rgb8();
+        assert!(img.pixels().any(|p| p.0[0] < 100), "no dark pixel: the text is missing");
+    }
+
+    #[test]
+    fn svg_does_not_load_other_files() {
+        let dir = std::env::temp_dir().join(format!("ql-svg-{}", crate::log::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("secret.png");
+        image::RgbImage::from_pixel(10, 10, image::Rgb([0, 0, 0])).save(&png).unwrap();
+        let abs = png.display().to_string().replace('\\', "/");
+        for href in [abs.clone(), format!("file:///{abs}"), "secret.png".into()] {
+            let body = format!(r#"<image width="100" height="50" xlink:href="{href}"/>"#);
+            let file = dir.join("a.svg");
+            std::fs::write(&file, SVG.replace("BODY", &body)).unwrap();
+            let img = open(&file.display().to_string()).unwrap().to_rgb8();
+            assert!(img.pixels().all(|p| p.0 == [255, 255, 255]), "{href} was loaded");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

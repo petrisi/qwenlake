@@ -1352,7 +1352,7 @@ impl App {
 
     fn draw_image(&mut self, f: &mut Frame, r: Rect, path: &str) {
         let Some(picker) = &self.picker else { return };
-        let entry = self.img_cache.entry(path.to_string()).or_insert_with(|| image::open(path).ok().map(|img| picker.new_resize_protocol(img)));
+        let entry = self.img_cache.entry(path.to_string()).or_insert_with(|| ql_core::vision::open(path).ok().map(|img| picker.new_resize_protocol(img)));
         match entry {
             Some(proto) => f.render_stateful_widget(ratatui_image::StatefulImage::default(), r, proto),
             None => f.render_widget(Paragraph::new(Span::styled("(cannot display image)", Style::default().fg(ERR))), r),
