@@ -244,7 +244,7 @@ Token Plan keys).
 |---|---|---|
 | Procedural: skills | `qwenlake-skills` (git) | user/agent deliberately |
 | Episodic: sessions | raw JSONL local (optionally synced folder) | automatic |
-| Episodic: digests | `qwenlake-knowledge/digests/` (git) | session's model (warm cache) or digest role, when a session ends |
+| Episodic: digests | `qwenlake-knowledge/digests/` (git) | session's own model when a session ends; digest role for stored sessions |
 | Semantic: learnings | `qwenlake-knowledge/learnings/` (git), one fact per file | agent + digest extraction |
 
 - Learnings have automatic provenance (`recorded_on`: host, os, project, session, time, model) and

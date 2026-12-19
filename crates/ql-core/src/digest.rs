@@ -79,8 +79,8 @@ pub fn prompt() -> String {
     )
 }
 
-/// Digest request for a session's log on the `digest` role model, without tools. Used when the
-/// session's prompt cache is cold, for a second try, and for stored sessions.
+/// Digest request for a stored session's log (`qwenlake history digest`) on the `digest` role
+/// model, without tools.
 pub fn log_request(entries: &[Entry], info: &SessionInfo) -> ChatRequest {
     let hour = chrono::Utc::now().format("%H").to_string().parse().unwrap_or(0);
     let reg = models::registry();
