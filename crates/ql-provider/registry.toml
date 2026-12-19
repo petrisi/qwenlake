@@ -3,7 +3,7 @@
 # Sources: docs.qwencloud.com (model pages, Token Plan overview, third-party model guides), 2026-12-05.
 
 [meta]
-verified_at = "2026-12-05"
+verified_at = "2026-12-19"
 # Night discount window in UTC hours [start, end): 22:00–08:00 UTC+8.
 night_window_utc = [14, 24]
 night_valid_until = ""   # docs call the discount "limited-time"; set when known
