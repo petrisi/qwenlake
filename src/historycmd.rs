@@ -175,10 +175,10 @@ pub async fn history(cmd: HistoryCmd, cfg: &Config, provider: impl FnOnce() -> a
             for info in targets {
                 match ql_core::digest::write(&*provider, &info, &p.knowledge).await {
                     Ok(r) => {
-                        println!("{} → {}", info.id, r.title);
+                        println!("{} → {}{}", info.id, r.title, ql_core::digest::tokens_label(r.usage.as_ref()));
                         written.push(r.path);
                     }
-                    Err(e) => println!("{}: failed: {e}", info.id),
+                    Err(e) => println!("{}: failed{}: {e}", info.id, ql_core::digest::tokens_label(e.usage.as_ref())),
                 }
             }
             if !written.is_empty() && sync_enabled(cfg, &p) {

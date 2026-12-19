@@ -244,7 +244,7 @@ Token Plan keys).
 |---|---|---|
 | Procedural: skills | `qwenlake-skills` (git) | user/agent deliberately |
 | Episodic: sessions | raw JSONL local (optionally synced folder) | automatic |
-| Episodic: digests | `qwenlake-knowledge/digests/` (git) | digest role at exit/idle/compaction/next start |
+| Episodic: digests | `qwenlake-knowledge/digests/` (git) | digest role when a session ends |
 | Semantic: learnings | `qwenlake-knowledge/learnings/` (git), one fact per file | agent + digest extraction |
 
 - Learnings have automatic provenance (`recorded_on`: host, os, project, session, time, model) and
@@ -313,8 +313,8 @@ Prototypes:
   skill; both Qwen models unload it with a note unprompted.
 - **History** (done): `ql-memory` (session log parsing, digest + learning files, secret redaction,
   project identity from normalised git remote, persistent incremental tantivy index shared between
-  processes, project/recency/digest ranking, git sync), digests by the `digest` role (idle, exit,
-  catch-up), session-start memory hint with digest Outcome/Learned inline, `qwenlake history` and
+  processes, project/recency/digest ranking, git sync), digests by the `digest` role (when a
+  session ends), session-start memory hint with digest Outcome/Learned inline, `qwenlake history` and
   `qwenlake learn` CLI, built-in `session-memory` skill, child processes get
   `QWENLAKE_SESSION_ID/PROJECT/MODEL`. Live cross-session eval 2026-12-05 (setting hidden under a
   non-obvious key, decoys match the obvious grep): with memory, session B's first action targets

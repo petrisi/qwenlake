@@ -230,7 +230,7 @@ report.
 | Kind | Where | Written |
 |---|---|---|
 | Session logs | `sessions_dir` (local JSONL) | always |
-| Digests | `knowledge_dir/digests/YYYY/MM/` (markdown) | idle 10 min, on exit, catch-up of earlier sessions at start |
+| Digests | `knowledge_dir/digests/YYYY/MM/` (markdown) | when a session ends |
 | Learnings | `knowledge_dir/learnings/` (one fact per file) | by the agent via `qwenlake learn add`, or proposed from digests and accepted by you |
 
 `knowledge_dir` defaults to `~/.local/share/qwenlake/knowledge`; point it at a git clone of a
@@ -241,7 +241,9 @@ digested, indexed or committed; the session logs themselves are kept verbatim.
 On the first message of a session, matching learnings and the Outcome/Learned sections of the best
 matching digests are put into the agent's context (`history_hints`). The built-in `session-memory`
 skill teaches the agent to search history and record learnings. Exiting writes the session digest
-(Ctrl+C skips it).
+(Ctrl+C skips it) and prints the tokens it used, which are also recorded in the session log. Sessions
+that crashed or skipped it are counted at the next start; `qwenlake history digest --missing` writes
+theirs. qwenlake makes no digest requests at start or while idle.
 
 **Proposed learnings**: each digest lists durable facts under "Learned". They are offered for review
 (`/learnings` in the TUI, or `qwenlake learn proposed | accept <key>… | reject <key>…`); nothing is

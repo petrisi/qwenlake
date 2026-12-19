@@ -22,9 +22,7 @@ pub const SAMPLE: &str = r#"# qwenlake configuration
 # skill_hint_min_score = 8.0    # search score needed for a hint
 # knowledge_dir = "~/src/qwenlake-knowledge"   # digests + learnings (git repo recommended)
 # knowledge_sync = true          # git pull at start, commit + push digests/learnings (default: on if it is a repo)
-# digests = true                 # write a digest of each session (idle, exit, catch-up)
-# digest_idle_minutes = 10
-# digest_catch_up = 3            # earlier sessions to digest at start
+# digests = true                 # write a digest of each session when it ends
 # history_hints = true           # suggest relevant past sessions/learnings on the first message
 # history_hint_min_score = 25.0
 # embeddings = true              # local semantic search (downloads ~160 MB model on first use)
@@ -67,7 +65,11 @@ pub struct Config {
     pub knowledge_dir: Option<String>,
     pub knowledge_sync: Option<bool>,
     pub digests: Option<bool>,
+    /// No effect any more (digests are written only when a session ends); still accepted so
+    /// that configs which set them load.
+    #[allow(dead_code)]
     pub digest_idle_minutes: Option<u64>,
+    #[allow(dead_code)]
     pub digest_catch_up: Option<usize>,
     pub history_hints: Option<bool>,
     pub history_hint_min_score: Option<f32>,

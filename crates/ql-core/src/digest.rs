@@ -34,7 +34,28 @@ omit pleasantries; write \"none\" for empty sections; under about 600 words. Nev
 pub struct DigestResult {
     pub path: PathBuf,
     pub title: String,
+    pub model: String,
     pub usage: Option<Usage>,
+}
+
+/// A failed digest. The request may still have used tokens.
+#[derive(Debug)]
+pub struct DigestError {
+    pub message: String,
+    pub model: String,
+    pub usage: Option<Usage>,
+}
+
+impl std::fmt::Display for DigestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// " (12.3k tokens in, 0.6k out)" for messages about a digest; empty if the usage is unknown.
+pub fn tokens_label(usage: Option<&Usage>) -> String {
+    let k = |n: u64| if n < 1000 { n.to_string() } else { format!("{:.1}k", n as f64 / 1000.0) };
+    usage.map(|u| format!(" ({} tokens in, {} out)", k(u.prompt_tokens), k(u.completion_tokens))).unwrap_or_default()
 }
 
 /// Parse model output into (title, tags, body). Body must contain the required sections.
@@ -59,7 +80,7 @@ pub fn parse(out: &str) -> Option<(String, Vec<String>, String)> {
 }
 
 /// Summarize a session with the `digest` role model and write `<knowledge>/digests/…`.
-pub async fn write(provider: &dyn Provider, info: &SessionInfo, knowledge: &Path) -> Result<DigestResult, String> {
+pub async fn write(provider: &dyn Provider, info: &SessionInfo, knowledge: &Path) -> Result<DigestResult, DigestError> {
     let hour = chrono::Utc::now().format("%H").to_string().parse().unwrap_or(0);
     let reg = models::registry();
     let model = reg.role("digest", hour).unwrap_or("qwen3.8-flash").to_string();
@@ -80,13 +101,17 @@ pub async fn write(provider: &dyn Provider, info: &SessionInfo, knowledge: &Path
     let mut rx = provider.stream_chat(req);
     let (mut text, mut usage) = (String::new(), None);
     while let Some(ev) = rx.recv().await {
-        match ev.map_err(|e| e.to_string())? {
-            StreamEvent::TextDelta(d) => text.push_str(&d),
-            StreamEvent::Usage(u) => usage = Some(u),
-            _ => {}
+        match ev {
+            Ok(StreamEvent::TextDelta(d)) => text.push_str(&d),
+            Ok(StreamEvent::Usage(u)) => usage = Some(u),
+            Ok(_) => {}
+            Err(e) => return Err(DigestError { message: e.to_string(), model, usage }),
         }
     }
-    let (title, tags, body) = parse(&text).ok_or_else(|| format!("digest output malformed: {:.120}", text.trim()))?;
+    // Never quote the output: in a notice it reads like a message to the user.
+    let Some((title, tags, body)) = parse(&text) else {
+        return Err(DigestError { message: format!("{model} did not answer in the digest format"), model, usage });
+    };
     let meta = files::DigestMeta {
         session: info.id.clone(),
         title: redact(&title),
@@ -96,12 +121,14 @@ pub async fn write(provider: &dyn Provider, info: &SessionInfo, knowledge: &Path
         host: info.host.clone(),
         started: info.started.clone(),
         written: chrono::Utc::now().to_rfc3339(),
-        model,
+        model: model.clone(),
         covered: info.turns,
         agent_name: info.agent_name.clone(),
     };
-    let path = files::write_digest(knowledge, &meta, &redact(&body)).map_err(|e| e.to_string())?;
-    Ok(DigestResult { path, title: meta.title, usage })
+    match files::write_digest(knowledge, &meta, &redact(&body)) {
+        Ok(path) => Ok(DigestResult { path, title: meta.title, model, usage }),
+        Err(e) => Err(DigestError { message: e.to_string(), model, usage }),
+    }
 }
 
 #[cfg(test)]

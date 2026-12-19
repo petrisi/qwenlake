@@ -122,6 +122,8 @@ pub struct App {
     /// Shutdown requested; waiting for the core (exit digest).
     pub exiting: bool,
     pub exited: bool,
+    /// Exit digest result, printed after the terminal is restored.
+    pub exit_message: Option<String>,
     /// Voice action requested by a key or command (handled by the UI loop).
     pub voice_action: Option<crate::voice::Action>,
     pub voice_status: String,
@@ -206,6 +208,7 @@ impl App {
             quit: false,
             exiting: false,
             exited: false,
+            exit_message: None,
             voice_action: None,
             voice_status: String::new(),
             quota: String::new(),
@@ -394,6 +397,7 @@ impl App {
                 }
                 self.items.push(Item::Error(e))
             }
+            Event::ExitDigest(m) => self.exit_message = Some(m),
             Event::Exited => self.exited = true,
             Event::JobUpdate(j) => {
                 if j.status == ql_core::jobs::JobStatus::Running && !self.jobs.contains_key(&j.id) {
