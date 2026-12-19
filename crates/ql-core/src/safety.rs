@@ -39,11 +39,14 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub fn parse(s: &str) -> Mode {
-        match s {
-            "off" => Mode::Off,
-            "strict" => Mode::Strict,
-            _ => Mode::Standard,
+    /// The `safety` setting. Upper/lower case doesn't matter; anything else is an error, never a
+    /// guess: a misspelled "strict" must not quietly give less protection.
+    pub fn parse(s: &str) -> Result<Mode, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Mode::Off),
+            "standard" => Ok(Mode::Standard),
+            "strict" => Ok(Mode::Strict),
+            _ => Err(format!("safety = \"{s}\" is not valid; use \"standard\", \"strict\" or \"off\"")),
         }
     }
 }

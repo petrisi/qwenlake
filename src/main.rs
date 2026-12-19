@@ -426,7 +426,7 @@ async fn real_main() -> anyhow::Result<()> {
                 shared_embedder: None,
                 mcp_pool: None,
                 safety: Some(ql_core::safety::SafetyConfig {
-                    mode: ql_core::safety::Mode::parse(s.cfg.safety.as_deref().unwrap_or("standard")),
+                    mode: ql_core::safety::Mode::parse(s.cfg.safety.as_deref().unwrap_or("standard")).map_err(anyhow::Error::msg)?,
                     allow: s.cfg.safety_allow.clone().unwrap_or_default(),
                     confirm: s.cfg.safety_confirm.clone().unwrap_or_default(),
                 }),
