@@ -728,10 +728,13 @@ impl Agent {
     async fn final_sync(&self) {
         let Some(mc) = self.cfg.memory.clone().filter(|m| m.sync) else { return };
         let (k, id) = (mc.paths.knowledge.clone(), self.log.id.clone());
-        let _ = tokio::task::spawn_blocking(move || {
+        let r = tokio::task::spawn_blocking(move || {
             ql_memory::sync::commit_push(&k, &[std::path::Path::new("digests"), std::path::Path::new("learnings")], &format!("Update knowledge ({id})"), true)
         })
         .await;
+        if let Ok(Err(e)) = r {
+            self.emit(Event::ExitDigest(format!("knowledge sync failed: {e}\nYour digests and learnings are saved on this computer; the next session tries again.")));
+        }
     }
 
     /// First message of a session: suggest relevant past sessions and learnings.

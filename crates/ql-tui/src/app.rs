@@ -397,7 +397,12 @@ impl App {
                 }
                 self.items.push(Item::Error(e))
             }
-            Event::ExitDigest(m) => self.exit_message = Some(m),
+            Event::ExitDigest(m) => {
+                self.exit_message = Some(match self.exit_message.take() {
+                    Some(before) => format!("{before}\n{m}"),
+                    None => m,
+                })
+            }
             Event::Exited => self.exited = true,
             Event::JobUpdate(j) => {
                 if j.status == ql_core::jobs::JobStatus::Running && !self.jobs.contains_key(&j.id) {

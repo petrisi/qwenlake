@@ -95,6 +95,14 @@ pub fn paths(cfg: &Config) -> Paths {
     Paths::new(cfg.knowledge_dir.as_deref().map(crate::config::expand_home), cfg.sessions_dir.clone().or_else(ql_core::default_sessions_dir))
 }
 
+/// Commit to the knowledge repository (pushed when a session ends). The change itself is saved
+/// already, so a failure is only a warning.
+fn commit(knowledge: &std::path::Path, paths: &[&std::path::Path], message: &str) {
+    if let Err(e) = sync::commit_push(knowledge, paths, message, false) {
+        eprintln!("warning: saved, but not committed in {}: {e}", knowledge.display());
+    }
+}
+
 pub fn sync_enabled(cfg: &Config, p: &Paths) -> bool {
     cfg.knowledge_sync.unwrap_or_else(|| sync::is_repo(&p.knowledge))
 }
@@ -185,7 +193,7 @@ pub async fn history(cmd: HistoryCmd, cfg: &Config, provider: impl FnOnce() -> a
             }
             if !written.is_empty() && sync_enabled(cfg, &p) {
                 let refs: Vec<&std::path::Path> = written.iter().map(|x| x.as_path()).collect();
-                let _ = sync::commit_push(&p.knowledge, &refs, &format!("Add {} session digest(s)", written.len()), false);
+                commit(&p.knowledge, &refs, &format!("Add {} session digest(s)", written.len()));
             }
             if let Ok(mut m) = open(&p) {
                 let _ = m.refresh();
@@ -276,7 +284,7 @@ pub fn learn(cmd: LearnCmd, cfg: &Config) -> anyhow::Result<()> {
             let path = files::write_learning(&p.knowledge, &meta, &fact)?;
             if sync_enabled(cfg, &p) {
                 let verb = if existing.is_some() { "Update" } else { "Add" };
-                let _ = sync::commit_push(&p.knowledge, &[path.as_path()], &format!("{verb} learning {}", meta.id), false);
+                commit(&p.knowledge, &[path.as_path()], &format!("{verb} learning {}", meta.id));
             }
             if let Ok(mut m) = open(&p) {
                 let _ = m.refresh();
@@ -319,7 +327,7 @@ pub fn learn(cmd: LearnCmd, cfg: &Config) -> anyhow::Result<()> {
             let written = ql_memory::proposals::apply(&p.knowledge, &props, &a, &d)?;
             if sync_enabled(cfg, &p) {
                 let refs: Vec<&std::path::Path> = written.iter().map(|p| p.as_path()).collect();
-                let _ = sync::commit_push(&p.knowledge, &refs, &format!("Review {} proposed learning(s)", chosen.len()), false);
+                commit(&p.knowledge, &refs, &format!("Review {} proposed learning(s)", chosen.len()));
             }
             if accepting {
                 if let Ok(mut m) = open(&p) {
@@ -354,7 +362,7 @@ pub fn learn(cmd: LearnCmd, cfg: &Config) -> anyhow::Result<()> {
             l.meta.verified_at = chrono::Local::now().format("%Y-%m-%d").to_string();
             let path = files::write_learning(&p.knowledge, &l.meta, &l.fact)?;
             if sync_enabled(cfg, &p) {
-                let _ = sync::commit_push(&p.knowledge, &[path.as_path()], &format!("Verify learning {}", l.meta.id), false);
+                commit(&p.knowledge, &[path.as_path()], &format!("Verify learning {}", l.meta.id));
             }
             println!("verified {}", l.meta.id);
         }
@@ -362,7 +370,7 @@ pub fn learn(cmd: LearnCmd, cfg: &Config) -> anyhow::Result<()> {
             let l = files::find_learning(&p.knowledge, &id).ok_or_else(|| anyhow::anyhow!("no learning {id}"))?;
             std::fs::remove_file(&l.path)?;
             if sync_enabled(cfg, &p) {
-                let _ = sync::commit_push(&p.knowledge, &[l.path.as_path()], &format!("Remove learning {}", l.meta.id), false);
+                commit(&p.knowledge, &[l.path.as_path()], &format!("Remove learning {}", l.meta.id));
             }
             if let Ok(mut m) = open(&p) {
                 let _ = m.refresh();

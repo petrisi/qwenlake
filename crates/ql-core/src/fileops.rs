@@ -154,7 +154,8 @@ pub async fn edit(path: &str, old_string: &str, new_string: &str, replace_all: b
     // Tolerate CRLF files when the model sends LF.
     let crlf = old.contains("\r\n") && !old_string.contains("\r\n");
     let (needle, repl) = if crlf {
-        (old_string.replace('\n', "\r\n"), new_string.replace('\n', "\r\n"))
+        // The new text may have CRLF already: don't turn that into CR CR LF.
+        (old_string.replace('\n', "\r\n"), new_string.replace("\r\n", "\n").replace('\n', "\r\n"))
     } else {
         (old_string.to_string(), new_string.to_string())
     };
@@ -184,12 +185,46 @@ const MAX_LINE_CHARS: usize = 2000;
 /// Beyond this size `read` stops counting lines after the requested range.
 const COUNT_ALL_LINES_UP_TO: u64 = 256 * 1024 * 1024;
 
+/// Bytes of a line kept in memory: enough for `MAX_LINE_CHARS` characters of any size.
+const MAX_LINE_BYTES: usize = MAX_LINE_CHARS * 4 + 4;
+
+/// Read one line into `buf` (with its line end), but only the first `MAX_LINE_BYTES` of it.
+/// Returns the line's length in bytes and in characters (line end not counted); None at the end.
+fn read_line_start(r: &mut impl std::io::BufRead, buf: &mut Vec<u8>) -> std::io::Result<Option<(u64, usize)>> {
+    buf.clear();
+    let (mut bytes, mut chars, mut last) = (0u64, 0usize, 0u8);
+    loop {
+        let chunk = match r.fill_buf() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            c => c?,
+        };
+        if chunk.is_empty() {
+            return Ok((bytes > 0).then_some((bytes, chars)));
+        }
+        let end = chunk.iter().position(|b| *b == b'\n');
+        let part = &chunk[..end.map_or(chunk.len(), |i| i + 1)];
+        buf.extend_from_slice(&part[..part.len().min(MAX_LINE_BYTES - buf.len())]);
+        bytes += part.len() as u64;
+        chars += part.iter().filter(|b| **b & 0xC0 != 0x80).count(); // not UTF-8 continuation bytes
+        if end.is_some() {
+            let before = if part.len() > 1 { part[part.len() - 2] } else { last };
+            chars -= 1 + usize::from(before == b'\r');
+        }
+        last = part[part.len() - 1];
+        let n = part.len();
+        r.consume(n);
+        if end.is_some() {
+            return Ok(Some((bytes, chars)));
+        }
+    }
+}
+
 /// The `read` tool's text part: numbered lines `offset..offset+limit` (1-based), read as a
-/// stream so a huge file is never loaded whole. Binary files are described, not dumped;
+/// stream so a huge file is never loaded whole, not even if it is one long line. Binary files are described, not dumped;
 /// UTF-16 files (with a BOM, common on Windows) are decoded. Err for problems the agent
 /// should notice (missing file, offset past the end).
 pub fn read_lines(path: &Path, shown: &str, offset: usize, limit: usize) -> Result<String, String> {
-    use std::io::{BufRead, Read};
+    use std::io::Read;
     let mut f = std::fs::File::open(path).map_err(|e| format!("{shown}: {e}"))?;
     let size = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut head = vec![0u8; 8192];
@@ -202,11 +237,12 @@ pub fn read_lines(path: &Path, shown: &str, offset: usize, limit: usize) -> Resu
              or a hex dump (Format-Hex / xxd) for raw bytes."
         ));
     }
+    let cut_line = |i: usize, cut: &str, chars: usize| format!("{:>6}\t{cut}… [line cut: {chars} characters]\n", i + 1);
     let numbered = |i: usize, l: &str| -> String {
         let chars = l.chars().count();
         if chars > MAX_LINE_CHARS {
             let cut: String = l.chars().take(MAX_LINE_CHARS).collect();
-            format!("{:>6}\t{cut}… [line cut: {chars} characters]\n", i + 1)
+            cut_line(i, &cut, chars)
         } else {
             format!("{:>6}\t{l}\n", i + 1)
         }
@@ -234,17 +270,21 @@ pub fn read_lines(path: &Path, shown: &str, offset: usize, limit: usize) -> Resu
         let mut r = std::io::BufReader::new(std::io::Cursor::new(head).chain(f));
         let mut buf = Vec::new();
         loop {
-            buf.clear();
-            match r.read_until(b'\n', &mut buf) {
-                Ok(0) => break,
-                Ok(_) => {}
+            let (bytes, chars) = match read_line_start(&mut r, &mut buf) {
+                Ok(Some(n)) => n,
+                Ok(None) => break,
                 Err(e) => return Err(format!("{shown}: {e}")),
-            }
+            };
             let i = total;
             total += 1;
             if i + 1 >= offset && i < end {
                 let l = String::from_utf8_lossy(&buf);
-                out.push_str(&numbered(i, l.trim_end_matches(['\n', '\r'])));
+                if bytes > buf.len() as u64 {
+                    let cut: String = l.chars().take(MAX_LINE_CHARS).collect();
+                    out.push_str(&cut_line(i, &cut, chars));
+                } else {
+                    out.push_str(&numbered(i, l.trim_end_matches(['\n', '\r'])));
+                }
             } else if i >= end && size > COUNT_ALL_LINES_UP_TO {
                 counted_all = false;
                 break;
@@ -273,6 +313,34 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ql-test-{}", crate::log::new_id()));
         std::fs::create_dir_all(&d).unwrap();
         d.join(name).display().to_string()
+    }
+
+    #[tokio::test]
+    async fn crlf_in_the_new_text_is_not_doubled() {
+        let p = tmp("crlf.txt");
+        for new in ["new\r\nline", "new\nline"] {
+            std::fs::write(&p, "old\r\nend\r\n").unwrap();
+            assert!(!edit(&p, "old", new, false).await.is_error);
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "new\r\nline\r\nend\r\n", "{new:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_start_of_a_long_line_is_kept() {
+        // 3-byte characters, so that buffer ends fall inside some of them; CRLF; then short lines.
+        let data = format!("{}\r\nshort\n\nlast", "€".repeat(100_000)).into_bytes();
+        let (mut r, mut buf) = (std::io::BufReader::with_capacity(1000, &data[..]), vec![]);
+        assert_eq!(read_line_start(&mut r, &mut buf).unwrap(), Some((300_002, 100_000)));
+        assert_eq!(buf.len(), MAX_LINE_BYTES);
+        for (line, n) in [("short\n", (6, 5)), ("\n", (1, 0)), ("last", (4, 4))] {
+            assert_eq!(read_line_start(&mut r, &mut buf).unwrap(), Some(n));
+            assert_eq!(buf, line.as_bytes());
+        }
+        assert_eq!(read_line_start(&mut r, &mut buf).unwrap(), None);
+        let p = tmp("long.txt");
+        std::fs::write(&p, &data).unwrap();
+        let out = read_lines(Path::new(&p), "long.txt", 1, 10).unwrap();
+        assert!(out.starts_with(&format!("     1\t{}… [line cut: 100000 characters]\n     2\tshort\n", "€".repeat(MAX_LINE_CHARS))), "{out}");
     }
 
     #[tokio::test]
