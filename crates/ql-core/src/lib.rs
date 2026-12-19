@@ -1043,6 +1043,10 @@ impl Agent {
             }
         }
         drop(rx); // aborts the HTTP request if still running
+        // No finish signal: the answer is cut off somewhere. Its tool calls must not run.
+        if finish.is_none() && !interrupted && failed.is_none() {
+            failed = Some(ql_provider::ProviderError::incomplete());
+        }
 
         let tool_calls: Vec<ToolCall> = if interrupted || failed.is_some() {
             vec![]
@@ -1149,6 +1153,7 @@ impl Agent {
         let mut rx = self.provider.stream_chat(req);
         let mut summary = String::new();
         let mut usage = None;
+        let mut finished = false;
         let mut error = None;
         enum Sel {
             Ev(Option<Result<StreamEvent, ql_provider::ProviderError>>),
@@ -1163,6 +1168,7 @@ impl Agent {
                 Sel::Ev(None) => break,
                 Sel::Ev(Some(Ok(StreamEvent::TextDelta(d)))) => summary.push_str(&d),
                 Sel::Ev(Some(Ok(StreamEvent::Usage(u)))) => usage = Some(u),
+                Sel::Ev(Some(Ok(StreamEvent::Finish(_)))) => finished = true,
                 Sel::Ev(Some(Ok(_))) => {}
                 Sel::Ev(Some(Err(e))) => {
                     error = Some(e.to_string());
@@ -1185,6 +1191,9 @@ impl Agent {
             self.total.add(&u);
             self.record(Entry::Usage { model: model.clone(), usage: u.clone(), ts: Some(chrono::Utc::now()), expected_cached: None });
             self.emit(Event::Usage { last: u, total: self.total.clone() });
+        }
+        if !finished && error.is_none() {
+            error = Some(ql_provider::ProviderError::incomplete().to_string());
         }
         let missing_sections = ["## Goal", "## Next steps"].iter().any(|h| !summary.contains(h));
         if error.is_some() || summary.trim().len() < 200 || missing_sections {
@@ -2663,6 +2672,37 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, Event::Notice(n) if n.contains("retrying (1/2)"))));
         assert!(evs.iter().any(|e| matches!(e, Event::TextDelta(t) if t == "complete answer")));
         assert!(!evs.iter().any(|e| matches!(e, Event::Error(_))));
+    }
+
+    /// The first response has a complete tool call but no finish signal; then it works.
+    struct CutOff(std::sync::atomic::AtomicUsize, String);
+    impl ql_provider::Provider for CutOff {
+        fn name(&self) -> &str {
+            "cut off"
+        }
+        fn stream_chat(&self, _r: ql_provider::ChatRequest) -> mpsc::Receiver<Result<StreamEvent, ql_provider::ProviderError>> {
+            let (tx, rx) = mpsc::channel(8);
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let arguments = serde_json::json!({"path": self.1, "content": "x"}).to_string();
+                tx.try_send(Ok(StreamEvent::ToolCallDelta { index: 0, id: Some("c".into()), name: Some("write".into()), arguments })).unwrap();
+            } else {
+                tx.try_send(Ok(StreamEvent::TextDelta("complete answer".into()))).unwrap();
+                tx.try_send(Ok(StreamEvent::Finish("stop".into()))).unwrap();
+            }
+            rx
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_of_an_incomplete_response_do_not_run() {
+        let f = std::env::temp_dir().join(format!("ql-cutoff-{}", new_id()));
+        let mut h = spawn(Arc::new(CutOff(Default::default(), f.display().to_string())), cfg());
+        h.commands.send(Command::Submit("hello".into())).unwrap();
+        let evs = collect_until_idle(&mut h, 1).await;
+        assert!(!f.exists());
+        assert!(!evs.iter().any(|e| matches!(e, Event::ToolStarted { .. })));
+        assert!(evs.iter().any(|e| matches!(e, Event::Notice(n) if n.contains("retrying (1/2)"))));
+        assert!(evs.iter().any(|e| matches!(e, Event::TextDelta(t) if t == "complete answer")));
     }
 
     /// Answers chats with "ok" and the nth digest request with `replies[n]` (the last one again
