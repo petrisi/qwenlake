@@ -50,6 +50,7 @@ impl Provider for MockProvider {
                         return;
                     }
                 }
+                let _ = tx.send(Ok(StreamEvent::Finish("stop".into()))).await;
                 let _ = tx.send(Ok(StreamEvent::Usage(Usage { prompt_tokens: 5000, completion_tokens: 300, cached_tokens: 0, reasoning_tokens: 0 }))).await;
                 return;
             }

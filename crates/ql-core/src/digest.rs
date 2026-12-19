@@ -140,17 +140,21 @@ pub async fn write_with(provider: &dyn Provider, requests: Vec<ChatRequest>, inf
             continue;
         }
         let mut rx = provider.stream_chat(req);
-        let (mut text, mut error) = (String::new(), None);
+        let (mut text, mut error, mut finished) = (String::new(), None, false);
         while let Some(ev) = rx.recv().await {
             match ev {
                 Ok(StreamEvent::TextDelta(d)) => text.push_str(&d),
                 Ok(StreamEvent::Usage(u)) => spent.push((model.clone(), u)),
+                Ok(StreamEvent::Finish(_)) => finished = true,
                 Ok(_) => {} // tool calls are ignored: the reply then has no digest
                 Err(e) => {
                     error = Some(e.to_string());
                     break;
                 }
             }
+        }
+        if !finished && error.is_none() {
+            error = Some(ql_provider::ProviderError::incomplete().to_string());
         }
         if let Some(e) = error {
             message = e;
