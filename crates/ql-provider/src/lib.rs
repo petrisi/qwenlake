@@ -13,6 +13,8 @@ use tokio::sync::mpsc;
 
 /// A chat provider. `stream_chat` spawns the request and returns a channel of events.
 /// Dropping the receiver aborts the request.
+/// A complete response has exactly one `Finish`. A channel that closes without one, and without an
+/// error, carried an incomplete response: don't use it, and don't run its tool calls.
 pub trait Provider: Send + Sync {
     fn stream_chat(&self, req: ChatRequest) -> mpsc::Receiver<Result<StreamEvent, ProviderError>>;
     fn name(&self) -> &str;
@@ -35,6 +37,11 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
+    /// The response ended without its finish signal. Worth a retry, like a dropped connection.
+    pub fn incomplete() -> Self {
+        ProviderError::Network("the response ended before it was complete".into())
+    }
+
     pub fn is_retryable(&self) -> bool {
         matches!(self, ProviderError::RateLimited(_) | ProviderError::Network(_))
             || matches!(self, ProviderError::Http { status, .. } if *status >= 500)
