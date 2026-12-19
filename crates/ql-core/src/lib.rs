@@ -679,17 +679,11 @@ impl Agent {
         self.emit(Event::State(AgentState::Digesting));
         let provider = self.provider.clone();
         let knowledge = mc.paths.knowledge.clone();
-        // Cache probably warm: the session's own model reads its context almost free. Otherwise,
-        // and for a second try, the cheap digest model reads it.
-        let cheap = digest::log_request(&self.log.entries, &info);
-        let first = if self.warm_prompt().is_some() {
-            let mut r = self.context_request();
-            r.messages.push(ql_provider::Message::user(digest::prompt()));
-            r
-        } else {
-            cheap.clone()
-        };
-        let work = digest::write_with(&*provider, vec![first, cheap], &info, &knowledge);
+        // Always the session's own model: it usually reads its context from the prompt cache, and
+        // the cheap digest model left out most of what a compaction summary covered.
+        let mut req = self.context_request();
+        req.messages.push(ql_provider::Message::user(digest::prompt()));
+        let work = digest::write_with(&*provider, vec![req.clone(), req], &info, &knowledge);
         tokio::pin!(work);
         let result = loop {
             tokio::select! {
@@ -1355,22 +1349,17 @@ impl Agent {
     /// threshold (70%). Returns the cached prompt tokens to expect, for the usage log: the previous
     /// prompt while the cache is warm, 0 when it is cold, None when an unload breaks it now.
     fn before_request(&mut self) -> Option<u64> {
-        let prev = self.warm_prompt();
-        if unload_due(prev.is_none(), self.context_estimate(), self.threshold()) && self.apply_pending_unloads() {
-            return if prev.is_none() { Some(0) } else { None };
-        }
-        Some(prev.unwrap_or(0))
-    }
-
-    /// Prompt tokens of the last request, if its context is unchanged and probably still cached.
-    fn warm_prompt(&self) -> Option<u64> {
         let ttl = std::time::Duration::from_secs(self.cfg.cache_ttl_secs);
         let warm = self.last_request.as_ref().filter(|(at, model, len, _)| {
             model == &self.cfg.model
                 && at.elapsed() < ttl
                 && !self.log.entries.get(*len..).unwrap_or_default().iter().any(|e| matches!(e, Entry::ContextEdit { .. }))
         });
-        warm.map(|(_, _, _, p)| *p)
+        let prev = warm.map(|(_, _, _, p)| *p);
+        if unload_due(prev.is_none(), self.context_estimate(), self.threshold()) && self.apply_pending_unloads() {
+            return if prev.is_none() { Some(0) } else { None };
+        }
+        Some(prev.unwrap_or(0))
     }
 
     /// Apply every pending unload now (one batch, so one cache break). Returns true if any was.
@@ -2725,7 +2714,7 @@ mod tests {
     }
 
     /// One session (one message, then exit) with an earlier undigested one in the folder.
-    async fn digest_session(replies: &[&'static str], cache_ttl_secs: u64) -> DigestRun {
+    async fn digest_session(replies: &[&'static str]) -> DigestRun {
         let dir = std::env::temp_dir().join(format!("ql-digest-{}", new_id()));
         let sessions = dir.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
@@ -2739,7 +2728,6 @@ mod tests {
         let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
         std::fs::File::options().write(true).open(&old).unwrap().set_modified(hour_ago).unwrap();
         let mut c = cfg();
-        c.cache_ttl_secs = cache_ttl_secs;
         c.sessions_dir = Some(sessions.clone());
         let paths = ql_memory::Paths { knowledge: dir.join("knowledge"), sessions, index: dir.join("index") };
         c.memory = Some(MemoryConfig { paths, sync: false, digests: true, hint_min_score: None });
@@ -2779,15 +2767,15 @@ mod tests {
 
     #[tokio::test]
     async fn digests_only_at_session_end_and_records_tokens() {
-        let r = digest_session(&[GOOD_DIGEST], 300).await;
+        let r = digest_session(&[GOOD_DIGEST]).await;
         assert!(r.notices[0].contains("1 earlier session(s)") && r.notices[0].contains("history digest --missing"), "{:?}", r.notices);
         assert_eq!((r.early, r.digests.len(), r.recorded), (0, 1, 1), "no request before the session ends");
         assert_eq!(r.message, "session digest saved (12.3k tokens in, 0% cached, 600 out): Say hello");
     }
 
     #[tokio::test]
-    async fn warm_digest_extends_the_last_request_so_it_is_cached() {
-        let r = digest_session(&[GOOD_DIGEST], 300).await;
+    async fn exit_digest_extends_the_last_request_so_it_can_be_cached() {
+        let r = digest_session(&[GOOD_DIGEST]).await;
         let (chat, d) = (r.chats.last().unwrap(), &r.digests[0]);
         assert_eq!(d.model, chat.model);
         assert_eq!(format!("{:?}", &d.messages[..chat.messages.len()]), format!("{:?}", chat.messages), "same prefix");
@@ -2796,24 +2784,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cold_digest_goes_to_the_digest_model_without_tools() {
-        let r = digest_session(&[GOOD_DIGEST], 0).await;
-        assert_eq!(r.digests.len(), 1);
-        assert_ne!(r.digests[0].model, r.chats[0].model);
-        assert!(r.digests[0].tools.is_empty());
-    }
-
-    #[tokio::test]
-    async fn digest_answered_with_a_tool_call_is_retried_once_on_the_digest_model() {
-        let r = digest_session(&["", GOOD_DIGEST], 300).await;
+    async fn digest_answered_with_a_tool_call_is_retried_once() {
+        let r = digest_session(&["", GOOD_DIGEST]).await;
         assert_eq!((r.digests.len(), r.recorded), (2, 2));
-        assert_ne!(r.digests[0].model, r.digests[1].model);
+        assert_eq!(r.digests[0].model, r.digests[1].model);
         assert!(r.message.starts_with("session digest saved (24.7k tokens in"), "both tries are counted: {}", r.message);
     }
 
     #[tokio::test]
     async fn failed_digest_records_tokens_and_does_not_quote_the_model() {
-        let r = digest_session(&["Should I delete the files now?"], 300).await;
+        let r = digest_session(&["Should I delete the files now?"]).await;
         assert_eq!((r.digests.len(), r.recorded), (2, 2));
         assert!(r.message.starts_with("session digest failed (24.7k tokens in"), "{}", r.message);
         assert!(!r.message.contains("delete"), "{}", r.message);

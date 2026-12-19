@@ -246,10 +246,10 @@ that crashed or skipped it are counted at the next start; `qwenlake history dige
 theirs. qwenlake makes no digest requests at start or while idle.
 
 The digest is asked for in the session's own context, with one final message, so nothing is cut
-whatever the session's length. While the prompt cache is probably warm (`cache_ttl_secs`) the
-session's model writes it, reading mostly cached tokens; otherwise the `digest` role model reads the
-same context. An unusable answer gets one more try on the `digest` model. Details that a compaction
-summary left out are not in the digest.
+whatever the session's length. The session's own model writes it, usually from mostly cached tokens
+(after a long pause the cache may have expired). `qwenlake history digest` rebuilds the context from
+the log and uses the `digest` role model. An unusable answer gets one more try. Details that a
+compaction summary left out are not in the digest.
 
 **Proposed learnings**: each digest lists durable facts under "Learned". They are offered for review
 (`/learnings` in the TUI, or `qwenlake learn proposed | accept <key>… | reject <key>…`); nothing is
