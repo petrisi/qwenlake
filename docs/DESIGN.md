@@ -63,7 +63,7 @@ Entries carry `verified_at`; limited-time offers carry `valid_until`. A built-in
 
 | Role | Primary | Fallback |
 |---|---|---|
-| main | qwen4-max (thinking, effort high) | deepseek-v4.1-flash-1017 |
+| main | qwen4-max (thinking, effort high) | deepseek-v4.1-flash-1214 |
 | subagent | deepseek-v4.1-flash-1214 | qwen3.8-flash |
 | digest / compaction | qwen3.8-flash (no thinking, JSON schema) | deepseek-v4.1-flash |
 | vision | qwen4-max inline; qwen3.7-plus for vision subagent | qwen3.8-flash |

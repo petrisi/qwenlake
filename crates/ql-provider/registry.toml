@@ -167,7 +167,7 @@ asr = "qwen-audio-3.0-asr-flash"
 realtime = "qwen-audio-3.0-realtime-plus"
 
 [roles.fallback]
-main = "deepseek-v4.1-flash-1017"
+main = "deepseek-v4.1-flash-1214"
 subagent = "qwen3.8-flash"
 digest = "deepseek-v4.1-flash"
 compact = "deepseek-v4.1-flash"
