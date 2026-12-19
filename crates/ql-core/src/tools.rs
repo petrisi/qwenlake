@@ -281,6 +281,12 @@ pub(crate) async fn run_shell(
     c.creation_flags(CREATE_NO_WINDOW);
     c.current_dir(&ctx.cwd);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    // Into a pipe, Python on Windows encodes its output as ANSI (cp1252) whatever the console code
+    // page is, and stops at the first character that has no code there. The user's setting wins.
+    #[cfg(windows)]
+    if ["PYTHONIOENCODING", "PYTHONUTF8"].iter().all(|k| std::env::var_os(k).is_none()) {
+        c.env("PYTHONIOENCODING", "utf-8");
+    }
     c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     #[cfg(unix)]
     c.process_group(0);
@@ -907,6 +913,22 @@ mod output_decoding_tests {
         let out = shell("'äöå 日本語 🐦'; cmd /c echo ä-native").await;
         assert!(!out.is_error, "{}", out.output);
         assert!(out.output.contains("äöå 日本語 🐦") && out.output.contains("ä-native"), "{:?}", out.output);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn python_output_is_utf8() {
+        if std::process::Command::new("python").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            let out = shell(r#"python -c "print('\u2084 \u65e5')""#).await;
+            assert!(!out.is_error && out.output.contains("\u{2084} \u{65e5}"), "{:?}", out.output);
+        }
+        let own = shell("$env:PYTHONIOENCODING").await;
+        let expect = match (std::env::var("PYTHONIOENCODING"), std::env::var_os("PYTHONUTF8")) {
+            (Ok(v), _) => v,
+            (_, Some(_)) => String::new(),
+            _ => "utf-8".into(),
+        };
+        assert!(own.output.starts_with(&expect), "{:?}", own.output);
     }
 
     #[cfg(windows)]

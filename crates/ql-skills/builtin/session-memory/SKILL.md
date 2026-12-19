@@ -32,8 +32,19 @@ Treat memory as a strong lead, not ground truth: verify facts that could have ch
 
 ## Record what future sessions should know
 
+Pass the fact on standard input (`-`), quoted so that the shell leaves it alone. Inside `"…"` a
+shell expands `$`: a price `$29.99` would be saved as `.99` or `9.99`.
+
 ```sh
-qwenlake learn add "<one fact, 1-3 sentences>" --subject <host-or-tool>,<topic> [--host <host>] [--scope project]
+qwenlake learn add - --subject <host-or-tool>,<topic> [--host <host>] [--scope project] <<'EOF'
+<one fact, 1-3 sentences>
+EOF
+```
+
+```powershell
+@'
+<one fact, 1-3 sentences>
+'@ | qwenlake learn add - --subject <host-or-tool>,<topic> [--host <host>] [--scope project]
 ```
 
 Record a learning when you discover something durable and non-obvious:
@@ -49,7 +60,7 @@ Rules:
 - `--host <name>` when the fact is about a specific machine (scope becomes `host`);
   `--scope project` when it only applies to the current project.
 - If `learn add` reports a similar learning, update it instead:
-  `qwenlake learn add "<corrected fact>" --subject ... --update <id>`.
+  the same command with `--update <id>`.
 - When you confirm an existing learning still holds: `qwenlake learn verify <id>`.
   Remove wrong ones: `qwenlake learn rm <id>`.
 - Never record secrets, passwords, tokens or private keys.
