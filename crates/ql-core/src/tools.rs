@@ -406,30 +406,72 @@ fn pwsh_script(cmd: &str) -> String {
 }
 
 /// Forwards output line by line. Reads bytes, so output that is not valid UTF-8 (another code
-/// page, binary data) is decoded lossily instead of ending the stream.
+/// page, binary data) is decoded lossily instead of ending the stream. A very long line goes on in
+/// pieces, so that it is never held in memory whole.
 async fn pump(r: impl AsyncRead + Unpin, tx: mpsc::UnboundedSender<String>) {
     let mut r = BufReader::new(r);
     let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        match r.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                if tx.send(decode_line(&buf)).is_err() {
-                    break;
-                }
-            }
+    while let Ok(chunk) = r.fill_buf().await {
+        if chunk.is_empty() {
+            break;
+        }
+        let end = chunk.iter().position(|b| *b == b'\n');
+        let n = end.map_or(chunk.len(), |i| i + 1);
+        buf.extend_from_slice(&chunk[..n]);
+        r.consume(n);
+        let text = if end.is_some() {
+            let t = decode_line(&buf);
+            buf.clear();
+            t
+        } else if buf.len() >= MAX_PIECE {
+            let rest = buf.split_off(piece_end(&buf));
+            let t = decode_text(&buf);
+            buf = rest;
+            t
+        } else {
+            continue;
+        };
+        if tx.send(text).is_err() {
+            return;
         }
     }
+    if !buf.is_empty() {
+        let _ = tx.send(decode_line(&buf));
+    }
+}
+
+/// A line longer than this is passed on in pieces.
+const MAX_PIECE: usize = 64 * 1024;
+
+/// Where to cut an unfinished line: not inside a character, an escape sequence or a CRLF.
+fn piece_end(b: &[u8]) -> usize {
+    let near = b.len().saturating_sub(256);
+    if let Some(i) = b[near..].iter().rposition(|c| *c == 0x1b) {
+        return near + i;
+    }
+    for back in 1..=3.min(b.len()) {
+        let c = b[b.len() - back];
+        let len = match c {
+            0xF0.. => 4,
+            0xE0.. => 3,
+            0xC0.. => 2,
+            0x80.. => continue,
+            _ => 1,
+        };
+        return if len > back || c == b'\r' { b.len() - back } else { b.len() };
+    }
+    b.len()
 }
 
 /// One output line (with or without its `\n`/`\r\n`) as text ending in `\n`.
 fn decode_line(raw: &[u8]) -> String {
     let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
     let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-    let mut s = strip_ansi(&String::from_utf8_lossy(raw));
-    s.push('\n');
-    s
+    decode_text(raw) + "\n"
+}
+
+fn decode_text(raw: &[u8]) -> String {
+    strip_ansi(&String::from_utf8_lossy(raw))
 }
 
 /// Removes ANSI escape sequences (colours, cursor moves, window titles): the agent never sees a
@@ -953,6 +995,23 @@ mod output_decoding_tests {
         assert_eq!(decode_line(b"abc"), "abc\n");
         assert_eq!(decode_line("äö\n".as_bytes()), "äö\n");
         assert_eq!(decode_line(b"x\x84y\n"), "x\u{FFFD}y\n");
+    }
+
+    #[tokio::test]
+    async fn a_very_long_line_comes_in_pieces_without_damage() {
+        // Shifted by 0..8 bytes, so that cuts fall at every place in the pattern.
+        for shift in 0..8 {
+            let unit = "a€\x1b[32mö\x1b[0m";
+            let raw = format!("{}{}\r\nnext\nend", "x".repeat(shift), unit.repeat(40_000));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            pump(raw.as_bytes(), tx).await;
+            let mut pieces = vec![];
+            while let Some(p) = rx.recv().await {
+                pieces.push(p);
+            }
+            assert!(pieces.len() > 5 && pieces.iter().all(|p| p.len() < 2 * MAX_PIECE), "{}", pieces.len());
+            assert!(pieces.concat() == format!("{}{}\nnext\nend\n", "x".repeat(shift), "a€ö".repeat(40_000)), "shift {shift}");
+        }
     }
 
     #[tokio::test]
