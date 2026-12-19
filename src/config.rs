@@ -141,18 +141,35 @@ pub fn config_dir() -> Option<PathBuf> {
 
 pub fn load() -> anyhow::Result<(Config, Vec<String>)> {
     let Some(dir) = config_dir() else { return Ok((Config::default(), vec![])) };
-    let cfg_path = dir.join("config.toml");
-    let cfg = match std::fs::read_to_string(&cfg_path) {
-        Ok(s) => toml::from_str(&s).map_err(|e| anyhow::anyhow!("{}: {e}", cfg_path.display()))?,
-        Err(_) => Config::default(),
-    };
+    let cfg = load_config(&dir.join("config.toml"))?;
     // Layers: built-in snapshot < downloaded snapshot (`models update`, if newer) < user models.toml.
     let builtin_date = toml::from_str::<toml::Table>(ql_provider::models::BUILTIN).ok().and_then(|t| t.get("meta")?.get("verified_at")?.as_str().map(String::from)).unwrap_or_default();
     let downloaded = std::fs::read_to_string(dir.join("registry.toml")).ok().filter(|s| {
         toml::from_str::<toml::Table>(s).ok().and_then(|t| t.get("meta")?.get("verified_at")?.as_str().map(|d| d > builtin_date.as_str())).unwrap_or(false)
     });
-    let overrides = downloaded.into_iter().chain(std::fs::read_to_string(dir.join("models.toml")).ok()).collect();
+    let overrides = downloaded.into_iter().chain(read_optional(&dir.join("models.toml"))?).collect();
     Ok((cfg, overrides))
+}
+
+/// The user's settings; the defaults only if there is no file. One that can't be read or has an
+/// invalid value is an error: going on without it would drop the user's safety rules.
+fn load_config(path: &std::path::Path) -> anyhow::Result<Config> {
+    let Some(text) = read_optional(path)? else { return Ok(Config::default()) };
+    let cfg: Config = toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    if let Some(s) = &cfg.safety {
+        ql_core::safety::Mode::parse(s).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    }
+    Ok(cfg)
+}
+
+/// A file's text, or None if it doesn't exist.
+fn read_optional(path: &std::path::Path) -> anyhow::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s.strip_prefix('\u{feff}').map(String::from).unwrap_or(s))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => anyhow::bail!("{}: not UTF-8 text; save it as UTF-8", path.display()),
+        Err(e) => Err(anyhow::anyhow!("{}: {e}", path.display())),
+    }
 }
 
 /// Write a commented sample config if none exists. Returns the path when created.
@@ -165,4 +182,30 @@ pub fn ensure_sample() -> Option<PathBuf> {
     std::fs::create_dir_all(&dir).ok()?;
     std::fs::write(&p, SAMPLE).ok()?;
     Some(p)
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[test]
+    fn a_config_that_cannot_be_used_is_an_error_not_the_defaults() {
+        let dir = std::env::temp_dir().join(format!("ql-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        assert!(load_config(&p).unwrap().safety.is_none(), "no file: defaults");
+        let load = |bytes: &[u8]| {
+            std::fs::write(&p, bytes).unwrap();
+            load_config(&p).map(|c| c.safety).map_err(|e| e.to_string())
+        };
+        assert_eq!(load(b"safety = \"Strict\"").unwrap().as_deref(), Some("Strict"));
+        assert_eq!(load(b"\xEF\xBB\xBFsafety = \"off\"").unwrap().as_deref(), Some("off"), "UTF-8 with BOM");
+        assert!(load(b"safety = \"strct\"").unwrap_err().contains("strct"));
+        let utf16: Vec<u8> = "\u{feff}safety = \"strict\"".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(load(&utf16).unwrap_err().contains("UTF-8"));
+        let _ = std::fs::remove_file(&p);
+        std::fs::create_dir(&p).unwrap();
+        assert!(load_config(&p).is_err(), "unreadable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

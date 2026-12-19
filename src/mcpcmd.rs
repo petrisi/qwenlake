@@ -159,16 +159,12 @@ async fn run_in(cmd: McpCmd, cfg_path: PathBuf, trust_path: PathBuf, session_ok:
                 eprintln!("{}", ops::denied(&summary));
                 return Ok(EXIT_DENIED);
             }
-            let mut t = trust::TrustFile::load(&trust_path)?;
-            t.trusted.insert(s.name.clone(), s.identity.clone());
-            t.save(&trust_path)?;
+            trust::TrustFile::update(&trust_path, |t| t.trusted.insert(s.name.clone(), s.identity.clone()))?;
             println!("trusted '{server}' ({}). A changed command or URL makes it untrusted again.", s.describe());
             Ok(0)
         }
         McpCmd::Untrust { server } => {
-            let mut t = trust::TrustFile::load(&trust_path)?;
-            let was = t.trusted.remove(&server).is_some();
-            t.save(&trust_path)?;
+            let was = trust::TrustFile::update(&trust_path, |t| t.trusted.remove(&server))?.is_some();
             println!("{}", if was { format!("'{server}' is no longer trusted") } else { format!("'{server}' was not trusted") });
             Ok(0)
         }
