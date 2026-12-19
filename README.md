@@ -92,7 +92,7 @@ qwenlake config                         # create a commented sample config.toml
 qwenlake models [install [--reranker] | status | update | refresh]
 qwenlake skill paths | list | search <q> | show <name> | validate [dir] | eject <name> | sync
 qwenlake history search <q> [--here] | show <id> [--full] | digest <id>|--missing | reindex | paths
-qwenlake learn add "<fact>" --subject a,b [--host h] [--scope project] | search | list | verify | rm
+qwenlake learn add "<fact>"|- --subject a,b [--host h] [--scope project] | search | list | verify | rm
 qwenlake mcp servers | tools <server> | schema <server> <tool> | call <server> <tool> '<json>'
 qwenlake gen image "<prompt>" [--size 1024*1024] [--image ref.png] [--model wan2.7-image]
 qwenlake gen video "<prompt>" [--resolution 720P] [--duration 5] [--image first.png] [--detach]
