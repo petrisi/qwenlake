@@ -135,41 +135,47 @@ pub async fn gate(ask: &Ask, s: &config::Server, trust_path: &Path, summary: &st
 /// Pin definitions on first approved use; a changed one needs approval (with a diff) even for a
 /// trusted server. `only` limits the check to one tool (call/schema). `Some(message)`: refused.
 pub async fn check_pins(ask: &Ask, s: &config::Server, trust_path: &Path, tools: &[Value], only: Option<&str>) -> Result<Option<String>> {
-    let mut t = trust::TrustFile::load(trust_path)?;
-    let mut changed = vec![];
-    let mut dirty = false;
-    for tool in tools.iter().filter(|x| only.is_none_or(|o| x["name"] == o)) {
-        let name = tool["name"].as_str().unwrap_or("?").to_string();
-        let now = trust::canonical(tool);
-        match t.pinned(&s.identity, &name) {
-            None => {
-                t.pin(&s.identity, &name, now);
-                dirty = true;
+    let now: Vec<(String, String)> = tools
+        .iter()
+        .filter(|x| only.is_none_or(|o| x["name"] == o))
+        .map(|t| (t["name"].as_str().unwrap_or("?").to_string(), trust::canonical(t)))
+        .collect();
+    loop {
+        let t = trust::TrustFile::load(trust_path)?;
+        // What the decision below is based on.
+        let seen: Vec<Option<String>> = now.iter().map(|(n, _)| t.pinned(&s.identity, n).cloned()).collect();
+        if now.iter().zip(&seen).all(|((_, def), old)| old.as_ref() == Some(def)) {
+            return Ok(None);
+        }
+        let changed: Vec<(&String, &String, &String)> =
+            now.iter().zip(&seen).filter_map(|((n, def), old)| old.as_ref().filter(|o| *o != def).map(|o| (n, o, def))).collect();
+        if !changed.is_empty() {
+            let names: Vec<&str> = changed.iter().map(|(n, _, _)| n.as_str()).collect();
+            let mut diff = String::new();
+            for (n, old, new) in &changed {
+                diff.push_str(&format!("{n}:\n{}", trust::diff(old, new)));
             }
-            Some(old) if *old != now => changed.push((name, old.clone(), now)),
-            Some(_) => {}
+            let summary = format!("qwenlake mcp: tool definition changed on '{}': {}  [server id {}]", s.name, names.join(", "), &s.identity[..8]);
+            let reason = format!("approve the changed definition{} (a changed description can carry instructions):\n{}", if names.len() > 1 { "s" } else { "" }, diff.trim_end());
+            if !approved(ask, &summary, &reason, "", false).await? {
+                return Ok(Some(format!("{}\nnot approved; the changed tool definitions:\n{diff}", denied(&summary))));
+            }
+        }
+        // The prompt can stay open for long: pin only if these tools' pins are still the ones the
+        // user was asked about. If not, start over with the new ones.
+        let saved = trust::TrustFile::update(trust_path, |t| {
+            let same = now.iter().zip(&seen).all(|((n, _), old)| t.pinned(&s.identity, n) == old.as_ref());
+            if same {
+                for (n, def) in &now {
+                    t.pin(&s.identity, n, def.clone());
+                }
+            }
+            same
+        })?;
+        if saved {
+            return Ok(None);
         }
     }
-    if !changed.is_empty() {
-        let names: Vec<&str> = changed.iter().map(|(n, _, _)| n.as_str()).collect();
-        let mut diff = String::new();
-        for (n, old, new) in &changed {
-            diff.push_str(&format!("{n}:\n{}", trust::diff(old, new)));
-        }
-        let summary = format!("qwenlake mcp: tool definition changed on '{}': {}  [server id {}]", s.name, names.join(", "), &s.identity[..8]);
-        let reason = format!("approve the changed definition{} (a changed description can carry instructions):\n{}", if names.len() > 1 { "s" } else { "" }, diff.trim_end());
-        if !approved(ask, &summary, &reason, "", false).await? {
-            return Ok(Some(format!("{}\nnot approved; the changed tool definitions:\n{diff}", denied(&summary))));
-        }
-        for (n, _, new) in changed {
-            t.pin(&s.identity, &n, new);
-        }
-        dirty = true;
-    }
-    if dirty {
-        t.save(trust_path)?;
-    }
-    Ok(None)
 }
 
 pub fn find_tool<'a>(tools: &'a [Value], server: &str, tool: &str) -> Result<&'a Value> {
@@ -229,5 +235,66 @@ mod tests {
         let stop: Op = serde_json::from_str(r#"{"server": "cad", "method": "stop"}"#).unwrap();
         assert_eq!(stop.method, Method::Stop);
         assert!(serde_json::from_str::<Op>(r#"{"server": "cad", "method": "rm"}"#).is_err());
+    }
+
+    fn server(name: &str, id: char) -> config::Server {
+        let transport = config::Transport::Http { url: "http://localhost".into(), headers: Default::default() };
+        config::Server { name: name.into(), transport, timeout: None, identity: id.to_string().repeat(64), session: false }
+    }
+
+    /// Approves every prompt, after running `meanwhile` with the number of the prompt.
+    fn approve_after(meanwhile: impl Fn(usize) + Send + Sync + 'static) -> (Ask, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = n.clone();
+        let ask: Ask = std::sync::Arc::new(move |_, _, _| {
+            meanwhile(count.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+            Box::pin(async { Some(Ok(Answer::Once)) })
+        });
+        (ask, n)
+    }
+
+    #[tokio::test]
+    async fn an_approval_keeps_what_others_changed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.json");
+        let (a, b) = (server("a", 'a'), server("b", 'b'));
+        let tool = |d: &str| serde_json::json!({"name": "t", "description": d});
+        trust::TrustFile::update(&path, |t| {
+            t.pin(&a.identity, "t", trust::canonical(&tool("old")));
+            t.trusted.insert("c".into(), "c".into());
+        })
+        .unwrap();
+        let (p, b_id) = (path.clone(), b.identity.clone());
+        // While the prompt is open: another server gets its pin, and the user takes back trust.
+        let (ask, prompts) = approve_after(move |_| {
+            trust::TrustFile::update(&p, |t| {
+                t.pin(&b_id, "t", "{}".into());
+                t.trusted.remove("c");
+            })
+            .unwrap();
+        });
+        assert_eq!(check_pins(&ask, &a, &path, &[tool("new")], None).await.unwrap(), None);
+        let t = trust::TrustFile::load(&path).unwrap();
+        assert_eq!(t.pinned(&a.identity, "t"), Some(&trust::canonical(&tool("new"))));
+        assert!(t.pinned(&b.identity, "t").is_some() && !t.is_trusted("c", "c"));
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_approval_counts_only_for_the_change_it_showed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.json");
+        let a = server("a", 'a');
+        trust::TrustFile::update(&path, |t| t.pin(&a.identity, "t", "first".into())).unwrap();
+        let (p, id) = (path.clone(), a.identity.clone());
+        let (ask, prompts) = approve_after(move |n| {
+            if n == 0 {
+                trust::TrustFile::update(&p, |t| t.pin(&id, "t", "second".into())).unwrap();
+            }
+        });
+        let new = serde_json::json!({"name": "t", "description": "new"});
+        assert_eq!(check_pins(&ask, &a, &path, std::slice::from_ref(&new), None).await.unwrap(), None);
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 2, "asked again, against the newer pin");
+        assert_eq!(trust::TrustFile::load(&path).unwrap().pinned(&a.identity, "t"), Some(&trust::canonical(&new)));
     }
 }

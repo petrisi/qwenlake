@@ -46,10 +46,24 @@ impl TrustFile {
         }
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// Change the file: read it, apply `change`, write it, all under a lock shared by every
+    /// qwenlake process. Never save a copy read earlier (say, before an approval prompt): that
+    /// would undo what others changed meanwhile, including trust the user took back.
+    pub fn update<T>(path: &Path, change: impl FnOnce(&mut Self) -> T) -> Result<T> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
+        let lock_path = path.with_extension("json.lock");
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path).with_context(|| format!("opening {}", lock_path.display()))?;
+        lock.lock().with_context(|| format!("locking {}", lock_path.display()))?; // released when dropped
+        let mut t = Self::load(path)?;
+        let r = change(&mut t);
+        t.save(path)?;
+        Ok(r)
+    }
+
+    /// Only under the lock: see `update`.
+    fn save(&self, path: &Path) -> Result<()> {
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
         std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
@@ -130,14 +144,28 @@ mod tests {
     fn trust_is_per_identity_and_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("t.json");
-        let mut t = TrustFile::load(&p).unwrap();
-        t.trusted.insert("blender".into(), "aaa".into());
-        t.pin("aaa", "get_scene", "{}".into());
-        t.save(&p).unwrap();
+        TrustFile::update(&p, |t| {
+            t.trusted.insert("blender".into(), "aaa".into());
+            t.pin("aaa", "get_scene", "{}".into());
+        })
+        .unwrap();
         let t = TrustFile::load(&p).unwrap();
         assert!(t.is_trusted("blender", "aaa"));
         assert!(!t.is_trusted("blender", "bbb"));
         assert_eq!(t.pinned("aaa", "get_scene").map(String::as_str), Some("{}"));
+    }
+
+    #[test]
+    fn concurrent_updates_all_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.json");
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let p = &p;
+                s.spawn(move || (0..10).for_each(|j| TrustFile::update(p, |t| t.pin(&format!("s{i}"), &format!("t{j}"), "{}".into())).unwrap()));
+            }
+        });
+        assert_eq!(TrustFile::load(&p).unwrap().pins.values().map(|m| m.len()).sum::<usize>(), 80);
     }
 
     #[test]
