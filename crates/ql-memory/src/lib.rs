@@ -59,8 +59,9 @@ pub struct SessionInfo {
 }
 
 pub fn read_session(path: &Path) -> Option<SessionInfo> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let entries: Vec<Value> = text.lines().filter(|l| !l.trim().is_empty()).filter_map(|l| serde_json::from_str(l).ok()).collect();
+    // Bytes, not a string: a log torn inside a character still has its other lines.
+    let log = std::fs::read(path).ok()?;
+    let entries: Vec<Value> = log.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect();
     let start = entries.first().filter(|e| e["type"] == "session_start")?;
     let md = &start["metadata"];
     let is_turn = |e: &&Value| (e["type"] == "user" && !matches!(e["source"].as_str(), Some("shell") | Some("hint"))) || e["type"] == "assistant";

@@ -401,7 +401,17 @@ impl Agent {
             }
         }
         self.chars_since_usage += compact::entry_chars(&e);
-        self.log.append(e);
+        let Some(change) = self.log.append(e) else { return };
+        let message = match change {
+            log::SaveChange::Recovered => return self.emit(Event::Notice("the session is being saved again; nothing is missing from its log".into())),
+            log::SaveChange::Failed(err) => format!(
+                "saving this session failed: {err}. You can go on, but what follows may be lost when qwenlake closes ({})",
+                self.log.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+            ),
+        };
+        // An error event would mark a subagent's whole run as failed.
+        let subagent = self.cfg.metadata.get("role").and_then(|r| r.as_str()) == Some("subagent");
+        self.emit(if subagent { Event::Notice(message) } else { Event::Error(message) });
     }
 
     /// This session's artifacts folder (`QWENLAKE_ARTIFACTS` of its commands).
