@@ -401,7 +401,7 @@ async fn live_cross_session_memory() {
 async fn live_subagents_parallel() {
     let key = std::env::var("QWENLAKE_API_KEY").expect("QWENLAKE_API_KEY");
     let model = std::env::var("QL_LIVE_MODEL").unwrap_or_else(|_| "qwen4-max".into());
-    let sub_model = std::env::var("QL_SUB_MODEL").unwrap_or_else(|_| "deepseek-v4.1-flash-1017".into());
+    let sub_model = std::env::var("QL_SUB_MODEL").unwrap_or_else(|_| "deepseek-v4.1-flash-1214".into());
     let dir = std::env::temp_dir().join(format!("ql-sub-{}", ql_core::log::new_id()));
     let services = [("orders", 8081, "orders_pg"), ("billing", 8442, "ledger_mysql"), ("search", 9200, "opensearch_cluster")];
     for (name, port, db) in services {

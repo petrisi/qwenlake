@@ -218,7 +218,7 @@ The `agent` tool delegates a self-contained task to a child agent with a fresh c
 tools (no nested subagents). The parent receives only the child's final report, so exploration,
 large logs and large skills (passed via `skills`) stay out of the parent's context. Several agent
 calls in one step run in parallel. Children use the registry role `subagent` (default
-deepseek-v4.1-flash-1017), have a step budget (`subagent_max_steps`, default 40), share the skill
+deepseek-v4.1-flash-1214), have a step budget (`subagent_max_steps`, default 40), share the skill
 library and embedder, are cancelled with Esc, and log to their own session (linked by
 `parent_session`, excluded from digests and from `-c`). All model requests, parent and children,
 share one in-flight cap (`max_concurrency`, default 3, matching the Token Plan Standard tier). In

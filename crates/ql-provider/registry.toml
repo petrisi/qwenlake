@@ -78,7 +78,7 @@ thinking = "toggle"
 efforts = ["low", "high", "max"]
 replay_reasoning = true
 night_discount = 50
-notes = "Newest v4.1 flash snapshot (Token Plan, 2026-12). Thinking on by default; enable_thinking=false turns it off."
+notes = "Subagent default. Newest v4.1 flash snapshot (Token Plan, 2026-12). Thinking on by default; enable_thinking=false turns it off."
 
 [[model]]
 id = "deepseek-v4.1-flash-1017"
@@ -88,7 +88,7 @@ thinking = "toggle"
 efforts = ["low", "high", "max"]
 replay_reasoning = true
 night_discount = 50
-notes = "Subagent default. Thinking on by default; ignores thinking_budget."
+notes = "Thinking on by default; ignores thinking_budget."
 
 [[model]]
 id = "deepseek-v4.1-flash"
@@ -154,7 +154,7 @@ night_discount = 0
 
 [roles]
 main = "qwen4-max"
-subagent = "deepseek-v4.1-flash-1017"
+subagent = "deepseek-v4.1-flash-1214"
 digest = "qwen3.8-flash"
 compact = "qwen3.8-flash"
 vision = "qwen3.7-plus"
