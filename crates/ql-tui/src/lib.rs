@@ -194,5 +194,8 @@ pub async fn run(
     }
     let _ = tokio::time::timeout(Duration::from_secs(3), &mut core.task).await;
     drop(guard);
+    if let Some(m) = app.exit_message.take() {
+        println!("{m}");
+    }
     Ok(app.resume_request.take())
 }

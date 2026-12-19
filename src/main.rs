@@ -439,8 +439,6 @@ async fn real_main() -> anyhow::Result<()> {
                         sync: historycmd::sync_enabled(&s.cfg, &paths),
                         paths,
                         digests: s.cfg.digests.unwrap_or(true) && !cli.mock,
-                        idle_minutes: s.cfg.digest_idle_minutes.unwrap_or(10),
-                        catch_up: s.cfg.digest_catch_up.unwrap_or(3),
                         hint_min_score: if s.cfg.history_hints.unwrap_or(true) { Some(s.cfg.history_hint_min_score.unwrap_or(ql_core::HISTORY_HINT_BM25)) } else { None },
                     })
                 },

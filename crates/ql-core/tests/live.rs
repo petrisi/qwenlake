@@ -308,7 +308,7 @@ async fn live_cross_session_memory() {
         tool_concurrency: 3,
         skills: Some(Arc::new(lib.reload())),
         skill_hint_min_score: None,
-        memory: Some(ql_core::MemoryConfig { paths: paths.clone(), sync: false, digests: true, idle_minutes: 60, catch_up: 0, hint_min_score: Some(5.0) }),
+        memory: Some(ql_core::MemoryConfig { paths: paths.clone(), sync: false, digests: true, hint_min_score: Some(5.0) }),
         embeddings: use_embeddings.then(|| ql_core::embeddings::EmbedConfig {
             model: "granite".into(),
             download: false,
