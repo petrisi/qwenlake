@@ -31,7 +31,8 @@ pub fn definition(cfg: &SubagentConfig) -> ToolDef {
              and returns only a final report. Use it for research or exploration that would flood your context (large \
              codebases, logs, documentation), for work needing large skills (pass them in `skills`), and for independent \
              subtasks: several agent calls in one step run in parallel (up to {}). The subagent cannot see this conversation: \
-             put every needed detail (paths, goals, constraints, expected output) in `task`.",
+             put every needed detail (paths, goals, constraints, expected output) in `task`. If you have asked the user something \
+             that could change the task, end your turn and wait for the answer before delegating it.",
             cfg.max_parallel
         ),
         parameters: json!({
