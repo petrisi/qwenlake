@@ -679,7 +679,17 @@ impl Agent {
         self.emit(Event::State(AgentState::Digesting));
         let provider = self.provider.clone();
         let knowledge = mc.paths.knowledge.clone();
-        let work = digest::write(&*provider, &info, &knowledge);
+        // Cache probably warm: the session's own model reads its context almost free. Otherwise,
+        // and for a second try, the cheap digest model reads it.
+        let cheap = digest::log_request(&self.log.entries, &info);
+        let first = if self.warm_prompt().is_some() {
+            let mut r = self.context_request();
+            r.messages.push(ql_provider::Message::user(digest::prompt()));
+            r
+        } else {
+            cheap.clone()
+        };
+        let work = digest::write_with(&*provider, vec![first, cheap], &info, &knowledge);
         tokio::pin!(work);
         let result = loop {
             tokio::select! {
@@ -692,17 +702,17 @@ impl Agent {
         };
         let (message, spent) = match result {
             Some(Ok(r)) => {
-                let mut m = format!("session digest saved{}: {}", digest::tokens_label(r.usage.as_ref()), r.title);
+                let mut m = format!("session digest saved{}: {}", digest::tokens_label(&r.spent), r.title);
                 let n = ql_memory::proposals::pending(&knowledge).iter().filter(|p| p.session == info.id).count();
                 if n > 0 {
                     m.push_str(&format!("\n{n} proposed learning(s) from this session; review with /learnings or: qwenlake learn proposed"));
                 }
-                (m, r.usage.map(|u| (r.model, u)))
+                (m, r.spent)
             }
-            Some(Err(e)) => (format!("session digest failed{}: {e}", digest::tokens_label(e.usage.as_ref())), e.usage.map(|u| (e.model, u))),
-            None => ("session digest skipped".into(), None),
+            Some(Err(e)) => (format!("session digest failed{}: {e}", digest::tokens_label(&e.spent)), e.spent),
+            None => ("session digest skipped".into(), vec![]),
         };
-        if let Some((model, usage)) = spent {
+        for (model, usage) in spent {
             self.total.add(&usage);
             self.record(Entry::Usage { model, usage: usage.clone(), ts: Some(chrono::Utc::now()), expected_cached: None });
             self.emit(Event::Usage { last: usage, total: self.total.clone() });
@@ -951,20 +961,26 @@ impl Agent {
         )
     }
 
-    async fn request(&mut self) -> Step {
+    /// The session's context as a request to its own model. The digest request extends the same
+    /// prefix, so it reads the prompt cache.
+    fn context_request(&self) -> ChatRequest {
         let info = models::lookup(&self.cfg.model);
-        let expected_cached = self.before_request();
-        let started = std::time::Instant::now();
         let mut messages = project(&self.log.entries, &self.system_prompt());
         vision::prepare(&mut messages, info.map(|i| i.vision).unwrap_or(false), info.map(|i| i.tool_images).unwrap_or(true));
-        self.last_request_chars = message_chars(&messages);
-        let req = ChatRequest {
+        ChatRequest {
             model: self.cfg.model.clone(),
             messages,
             tools: self.tool_definitions(),
             extra: models::registry().thinking_extra(&self.cfg.model, self.cfg.effort.as_deref()),
             replay_reasoning: info.map(|i| i.replay_reasoning).unwrap_or(true),
-        };
+        }
+    }
+
+    async fn request(&mut self) -> Step {
+        let expected_cached = self.before_request();
+        let started = std::time::Instant::now();
+        let req = self.context_request();
+        self.last_request_chars = message_chars(&req.messages);
         self.emit(Event::State(AgentState::Waiting));
         let mut rx = self.provider.stream_chat(req);
 
@@ -1339,17 +1355,22 @@ impl Agent {
     /// threshold (70%). Returns the cached prompt tokens to expect, for the usage log: the previous
     /// prompt while the cache is warm, 0 when it is cold, None when an unload breaks it now.
     fn before_request(&mut self) -> Option<u64> {
+        let prev = self.warm_prompt();
+        if unload_due(prev.is_none(), self.context_estimate(), self.threshold()) && self.apply_pending_unloads() {
+            return if prev.is_none() { Some(0) } else { None };
+        }
+        Some(prev.unwrap_or(0))
+    }
+
+    /// Prompt tokens of the last request, if its context is unchanged and probably still cached.
+    fn warm_prompt(&self) -> Option<u64> {
         let ttl = std::time::Duration::from_secs(self.cfg.cache_ttl_secs);
         let warm = self.last_request.as_ref().filter(|(at, model, len, _)| {
             model == &self.cfg.model
                 && at.elapsed() < ttl
                 && !self.log.entries.get(*len..).unwrap_or_default().iter().any(|e| matches!(e, Entry::ContextEdit { .. }))
         });
-        let prev = warm.map(|(_, _, _, p)| *p);
-        if unload_due(prev.is_none(), self.context_estimate(), self.threshold()) && self.apply_pending_unloads() {
-            return if prev.is_none() { Some(0) } else { None };
-        }
-        Some(prev.unwrap_or(0))
+        warm.map(|(_, _, _, p)| *p)
     }
 
     /// Apply every pending unload now (one batch, so one cache break). Returns true if any was.
@@ -2655,10 +2676,12 @@ mod tests {
         assert!(!evs.iter().any(|e| matches!(e, Event::Error(_))));
     }
 
-    /// Answers chats with "ok" and digest requests with `digest`; counts the digest requests.
+    /// Answers chats with "ok" and the nth digest request with `replies[n]` (the last one again
+    /// after that; "" = a tool call). Keeps all requests.
     struct Digester {
-        digest: &'static str,
-        requests: std::sync::atomic::AtomicUsize,
+        replies: Vec<&'static str>,
+        chats: std::sync::Mutex<Vec<ChatRequest>>,
+        digests: std::sync::Mutex<Vec<ChatRequest>>,
     }
     impl Provider for Digester {
         fn name(&self) -> &str {
@@ -2666,16 +2689,23 @@ mod tests {
         }
         fn stream_chat(&self, req: ChatRequest) -> tokio::sync::mpsc::Receiver<Result<StreamEvent, ql_provider::ProviderError>> {
             let (tx, rx) = tokio::sync::mpsc::channel(8);
-            let is_digest = req.messages[0].content == digest::SYSTEM;
+            let is_digest = req.messages.last().is_some_and(|m| m.content == digest::prompt());
             let text = if is_digest {
-                self.requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                self.digest
+                let mut d = self.digests.lock().unwrap();
+                d.push(req);
+                self.replies[(d.len() - 1).min(self.replies.len() - 1)]
             } else {
+                self.chats.lock().unwrap().push(req);
                 "ok"
             };
             let prompt_tokens = if is_digest { 12_345 } else { 100 };
             tokio::spawn(async move {
-                let _ = tx.send(Ok(StreamEvent::TextDelta(text.into()))).await;
+                if text.is_empty() {
+                    let call = StreamEvent::ToolCallDelta { index: 0, id: Some("c".into()), name: Some("shell".into()), arguments: "{}".into() };
+                    let _ = tx.send(Ok(call)).await;
+                } else {
+                    let _ = tx.send(Ok(StreamEvent::TextDelta(text.into()))).await;
+                }
                 let _ = tx.send(Ok(StreamEvent::Finish("stop".into()))).await;
                 let _ = tx.send(Ok(StreamEvent::Usage(Usage { prompt_tokens, completion_tokens: 600, cached_tokens: 0, reasoning_tokens: 0 }))).await;
             });
@@ -2683,9 +2713,19 @@ mod tests {
         }
     }
 
-    /// One session with an earlier undigested one in the folder: (startup notices, exit message,
-    /// digest requests before exit and in total, digest usage records in the log).
-    async fn digest_session(answer: &'static str) -> (Vec<String>, String, usize, usize, usize) {
+    struct DigestRun {
+        notices: Vec<String>,
+        message: String,
+        /// Digest requests made before the session ended.
+        early: usize,
+        chats: Vec<ChatRequest>,
+        digests: Vec<ChatRequest>,
+        /// Digest usage records in the session log.
+        recorded: usize,
+    }
+
+    /// One session (one message, then exit) with an earlier undigested one in the folder.
+    async fn digest_session(replies: &[&'static str], cache_ttl_secs: u64) -> DigestRun {
         let dir = std::env::temp_dir().join(format!("ql-digest-{}", new_id()));
         let sessions = dir.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
@@ -2699,10 +2739,11 @@ mod tests {
         let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
         std::fs::File::options().write(true).open(&old).unwrap().set_modified(hour_ago).unwrap();
         let mut c = cfg();
+        c.cache_ttl_secs = cache_ttl_secs;
         c.sessions_dir = Some(sessions.clone());
         let paths = ql_memory::Paths { knowledge: dir.join("knowledge"), sessions, index: dir.join("index") };
         c.memory = Some(MemoryConfig { paths, sync: false, digests: true, hint_min_score: None });
-        let p = Arc::new(Digester { digest: answer, requests: Default::default() });
+        let p = Arc::new(Digester { replies: replies.to_vec(), chats: Default::default(), digests: Default::default() });
         let mut h = spawn(p.clone(), c);
         let mut notices = vec![];
         while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(20), h.events.recv()).await {
@@ -2713,7 +2754,7 @@ mod tests {
         }
         h.commands.send(Command::Submit("hello".into())).unwrap();
         collect_until_idle(&mut h, 0).await;
-        let before = p.requests.load(std::sync::atomic::Ordering::SeqCst);
+        let early = p.digests.lock().unwrap().len();
         h.commands.send(Command::Shutdown).unwrap();
         let (mut message, mut log) = (String::new(), None);
         while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(20), h.events.recv()).await {
@@ -2729,25 +2770,68 @@ mod tests {
             }
         }
         let recorded = log.unwrap().lines().filter(|l| l.contains("\"type\":\"usage\"") && l.contains("12345")).count();
-        let total = p.requests.load(std::sync::atomic::Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(&dir);
-        (notices, message, before, total, recorded)
+        let (chats, digests) = (p.chats.lock().unwrap().clone(), p.digests.lock().unwrap().clone());
+        DigestRun { notices, message, early, chats, digests, recorded }
     }
+
+    const GOOD_DIGEST: &str = "TITLE: Say hello\nTAGS: a\n\n## Goal\nx\n## Outcome\ny\n## Learned\nnone";
 
     #[tokio::test]
     async fn digests_only_at_session_end_and_records_tokens() {
-        let (notices, msg, before, total, recorded) = digest_session("TITLE: Say hello\nTAGS: a\n\n## Goal\nx\n## Outcome\ny\n## Learned\nnone").await;
-        assert!(notices[0].contains("1 earlier session(s)") && notices[0].contains("history digest --missing"), "{notices:?}");
-        assert_eq!((before, total, recorded), (0, 1, 1), "no request before the session ends");
-        assert_eq!(msg, "session digest saved (12.3k tokens in, 600 out): Say hello");
+        let r = digest_session(&[GOOD_DIGEST], 300).await;
+        assert!(r.notices[0].contains("1 earlier session(s)") && r.notices[0].contains("history digest --missing"), "{:?}", r.notices);
+        assert_eq!((r.early, r.digests.len(), r.recorded), (0, 1, 1), "no request before the session ends");
+        assert_eq!(r.message, "session digest saved (12.3k tokens in, 0% cached, 600 out): Say hello");
+    }
+
+    #[tokio::test]
+    async fn warm_digest_extends_the_last_request_so_it_is_cached() {
+        let r = digest_session(&[GOOD_DIGEST], 300).await;
+        let (chat, d) = (r.chats.last().unwrap(), &r.digests[0]);
+        assert_eq!(d.model, chat.model);
+        assert_eq!(format!("{:?}", &d.messages[..chat.messages.len()]), format!("{:?}", chat.messages), "same prefix");
+        assert_eq!(d.messages.len(), chat.messages.len() + 2, "plus the last reply and the digest prompt");
+        assert_eq!((format!("{:?}", d.tools), &d.extra, d.replay_reasoning), (format!("{:?}", chat.tools), &chat.extra, chat.replay_reasoning));
+    }
+
+    #[tokio::test]
+    async fn cold_digest_goes_to_the_digest_model_without_tools() {
+        let r = digest_session(&[GOOD_DIGEST], 0).await;
+        assert_eq!(r.digests.len(), 1);
+        assert_ne!(r.digests[0].model, r.chats[0].model);
+        assert!(r.digests[0].tools.is_empty());
+    }
+
+    #[tokio::test]
+    async fn digest_answered_with_a_tool_call_is_retried_once_on_the_digest_model() {
+        let r = digest_session(&["", GOOD_DIGEST], 300).await;
+        assert_eq!((r.digests.len(), r.recorded), (2, 2));
+        assert_ne!(r.digests[0].model, r.digests[1].model);
+        assert!(r.message.starts_with("session digest saved (24.7k tokens in"), "both tries are counted: {}", r.message);
     }
 
     #[tokio::test]
     async fn failed_digest_records_tokens_and_does_not_quote_the_model() {
-        let (_, msg, _, total, recorded) = digest_session("Should I delete the files now?").await;
-        assert_eq!((total, recorded), (1, 1));
-        assert!(msg.starts_with("session digest failed (12.3k tokens in, 600 out)"), "{msg}");
-        assert!(!msg.contains("delete"), "{msg}");
+        let r = digest_session(&["Should I delete the files now?"], 300).await;
+        assert_eq!((r.digests.len(), r.recorded), (2, 2));
+        assert!(r.message.starts_with("session digest failed (24.7k tokens in"), "{}", r.message);
+        assert!(!r.message.contains("delete"), "{}", r.message);
+    }
+
+    #[test]
+    fn digest_of_a_compacted_log_has_the_whole_summary_and_not_the_old_steps() {
+        let user = |id: &str, text: String| Entry::User { id: id.into(), text, source: UserSource::Typed, images: vec![] };
+        let summary = format!("{} DEAD-ENDS-AT-THE-END", "s".repeat(30_000));
+        let log = vec![
+            user("1", "old step".into()),
+            user("2", "old step 2".into()),
+            Entry::ContextEdit { id: "e".into(), kind: log::EditKind::Compact, targets: vec!["1".into(), "2".into()], replacement: summary.clone() },
+            user("3", "n".repeat(400_000)),
+        ];
+        let r = digest::log_request(&log, &ql_memory::SessionInfo::default());
+        let texts: Vec<&str> = r.messages[1..].iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, [summary.as_str(), &"n".repeat(400_000), &digest::prompt()]);
     }
 
     #[tokio::test]

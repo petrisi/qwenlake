@@ -245,6 +245,12 @@ skill teaches the agent to search history and record learnings. Exiting writes t
 that crashed or skipped it are counted at the next start; `qwenlake history digest --missing` writes
 theirs. qwenlake makes no digest requests at start or while idle.
 
+The digest is asked for in the session's own context, with one final message, so nothing is cut
+whatever the session's length. While the prompt cache is probably warm (`cache_ttl_secs`) the
+session's model writes it, reading mostly cached tokens; otherwise the `digest` role model reads the
+same context. An unusable answer gets one more try on the `digest` model. Details that a compaction
+summary left out are not in the digest.
+
 **Proposed learnings**: each digest lists durable facts under "Learned". They are offered for review
 (`/learnings` in the TUI, or `qwenlake learn proposed | accept <key>… | reject <key>…`); nothing is
 recorded without your choice. Proposals similar to an existing learning are flagged and unchecked
