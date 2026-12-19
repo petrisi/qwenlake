@@ -21,9 +21,13 @@ pub struct SessionSummary {
 }
 
 pub fn load_entries(path: &Path) -> std::io::Result<Vec<Entry>> {
-    let text = std::fs::read_to_string(path)?;
-    // Skip unparseable lines (e.g. a torn final write) instead of failing the whole session.
-    Ok(text.lines().filter(|l| !l.trim().is_empty()).filter_map(|l| serde_json::from_str(l).ok()).collect())
+    Ok(parse_entries(&std::fs::read(path)?))
+}
+
+/// Skips unparseable lines (e.g. a torn write, possibly cut inside a character) instead of
+/// failing the whole session.
+pub fn parse_entries(log: &[u8]) -> Vec<Entry> {
+    log.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect()
 }
 
 pub fn summarize(path: &Path) -> Option<SessionSummary> {

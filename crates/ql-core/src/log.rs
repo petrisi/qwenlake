@@ -3,8 +3,8 @@
 use chrono::{DateTime, Utc};
 use ql_provider::{Message, Role, ToolCall, Usage};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::io::Write;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -126,13 +126,26 @@ pub fn new_id() -> String {
 pub struct SessionLog {
     pub id: String,
     pub entries: Vec<Entry>,
-    file: Option<std::fs::File>,
+    file: Option<Box<dyn Write + Send + Sync>>,
     pub path: Option<PathBuf>,
+    /// Lines not written yet because saving failed; tried again with the next entry.
+    unsaved: VecDeque<String>,
+    /// A failed write may have left part of a line: start the next one on a new line.
+    torn: bool,
+}
+
+/// What changed about saving the session with an `append` (nothing, normally).
+#[derive(Debug)]
+pub enum SaveChange {
+    /// Saving started to fail. Reported once, not for every entry.
+    Failed(std::io::Error),
+    /// Saving works again, and everything held back was written.
+    Recovered,
 }
 
 impl SessionLog {
     pub fn in_memory(id: String) -> Self {
-        Self { id, entries: vec![], file: None, path: None }
+        Self { id, entries: vec![], file: None, path: None, unsaved: VecDeque::new(), torn: false }
     }
 
     pub fn create(dir: &std::path::Path, id: String) -> std::io::Result<Self> {
@@ -146,7 +159,7 @@ impl SessionLog {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let file = opts.open(&path)?;
-        Ok(Self { id, entries: vec![], file: Some(file), path: Some(path) })
+        Ok(Self { id, entries: vec![], file: Some(Box::new(file)), path: Some(path), unsaved: VecDeque::new(), torn: false })
     }
 
     /// Re-open an existing session file for appending, with its entries loaded.
@@ -156,17 +169,50 @@ impl SessionLog {
             Some(Entry::SessionStart { id, .. }) => id.clone(),
             _ => return Err(std::io::Error::other("not a qwenlake session (missing session_start)")),
         };
-        let file = std::fs::OpenOptions::new().append(true).open(path)?;
-        Ok(Self { id, entries, file: Some(file), path: Some(path.to_path_buf()) })
+        let mut file = std::fs::OpenOptions::new().read(true).append(true).open(path)?;
+        // A crash can leave the last line without its end. Finish it, or the next entry would be
+        // glued to it and both lost. A complete entry is kept; a torn one is skipped by readers.
+        let mut last = [0u8; 1];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            file.write_all(b"\n")?;
+        }
+        Ok(Self { id, entries, file: Some(Box::new(file)), path: Some(path.to_path_buf()), unsaved: VecDeque::new(), torn: false })
     }
 
-    pub fn append(&mut self, e: Entry) {
-        if let Some(f) = &mut self.file {
-            if let Ok(line) = serde_json::to_string(&e) {
-                let _ = writeln!(f, "{line}");
-            }
+    /// Add an entry and save it. The entry is always kept in memory; if it can't be saved, it is
+    /// held back and tried again with the next one.
+    pub fn append(&mut self, e: Entry) -> Option<SaveChange> {
+        let mut change = None;
+        if self.file.is_some()
+            && let Ok(line) = serde_json::to_string(&e)
+        {
+            let failing = !self.unsaved.is_empty();
+            self.unsaved.push_back(line);
+            change = match self.write_unsaved() {
+                Err(e) if !failing => Some(SaveChange::Failed(e)),
+                Ok(()) if failing => Some(SaveChange::Recovered),
+                _ => None,
+            };
         }
         self.entries.push(e);
+        change
+    }
+
+    fn write_unsaved(&mut self) -> std::io::Result<()> {
+        let Some(f) = &mut self.file else { return Ok(()) };
+        while let Some(line) = self.unsaved.front() {
+            let text = format!("{}{line}\n", if self.torn { "\n" } else { "" });
+            // One write per line, so that a crash rarely tears it.
+            if let Err(e) = f.write_all(text.as_bytes()) {
+                self.torn = true;
+                return Err(e);
+            }
+            self.torn = false;
+            self.unsaved.pop_front();
+        }
+        Ok(())
     }
 }
 
@@ -365,6 +411,73 @@ mod tests {
         let s = serde_json::to_string(&e).unwrap();
         assert!(s.contains("\"type\":\"user\""));
         assert_eq!(serde_json::from_str::<Entry>(&s).unwrap(), e);
+    }
+
+    fn user(id: &str) -> Entry {
+        Entry::User { id: id.into(), text: "päivää".into(), source: UserSource::Typed, images: vec![] }
+    }
+
+    /// Ids of the entries after a log with `tail` at its end was resumed and got one more entry.
+    fn resumed_with_tail(tail: &[u8]) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("ql-torn-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("s.jsonl");
+        let start = r#"{"type":"session_start","id":"s","created_at":"2026-12-19T00:00:00Z","cwd":"x","host":"h","os":"o","model":"m"}"#;
+        std::fs::write(&p, [start.as_bytes(), b"\n", tail].concat()).unwrap();
+        let mut log = SessionLog::open(&p).unwrap();
+        assert!(log.append(user("next")).is_none());
+        let saved = crate::sessions::load_entries(&p).unwrap();
+        assert_eq!(saved, log.entries, "memory and file differ");
+        let _ = std::fs::remove_dir_all(&dir);
+        saved.iter().filter_map(|e| e.id().map(String::from)).collect()
+    }
+
+    #[test]
+    fn resuming_a_torn_log_keeps_what_follows() {
+        let whole = serde_json::to_string(&user("last")).unwrap();
+        // Complete log; complete entry without its line end; cut inside the JSON.
+        assert_eq!(resumed_with_tail(format!("{whole}\n").as_bytes()), ["s", "last", "next"]);
+        assert_eq!(resumed_with_tail(whole.as_bytes()), ["s", "last", "next"]);
+        assert_eq!(resumed_with_tail(br#"{"type":"user","text":"#), ["s", "next"]);
+        // Cut inside a character: used to make the whole session unreadable.
+        let cut = whole.find('ä').unwrap() + 1;
+        assert_eq!(resumed_with_tail(&whole.as_bytes()[..cut]), ["s", "next"]);
+    }
+
+    /// Accepts `room` bytes, then fails like a full disk.
+    struct Disk(std::sync::Arc<std::sync::Mutex<(Vec<u8>, usize)>>);
+    impl Write for Disk {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let mut d = self.0.lock().unwrap();
+            let n = b.len().min(d.1);
+            if n == 0 {
+                return Err(std::io::Error::other("disk full"));
+            }
+            d.0.extend_from_slice(&b[..n]);
+            d.1 -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_once_and_made_up_for() {
+        let line = serde_json::to_string(&user("a")).unwrap().len() + 1;
+        // Room for one and a half entries: the second is cut in the middle.
+        let disk = std::sync::Arc::new(std::sync::Mutex::new((vec![], line + line / 2)));
+        let mut log = SessionLog::in_memory("s".into());
+        log.file = Some(Box::new(Disk(disk.clone())));
+        assert!(log.append(user("a")).is_none());
+        assert!(matches!(log.append(user("b")), Some(SaveChange::Failed(_))));
+        assert!(log.append(user("c")).is_none(), "reported again");
+        disk.lock().unwrap().1 = 10_000;
+        assert!(matches!(log.append(user("d")), Some(SaveChange::Recovered)));
+        assert!(log.append(user("e")).is_none());
+        let saved = crate::sessions::parse_entries(&disk.lock().unwrap().0);
+        assert_eq!(saved, log.entries);
+        assert_eq!(saved.len(), 5);
     }
 
     #[cfg(unix)]
