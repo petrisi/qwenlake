@@ -1,3 +1,8 @@
 target/
 dist/
 target-*/
+
+# Internal planning docs, kept locally only
+docs/DESIGN.md
+docs/PLAN-*.md
+docs/SKILLS-PLAN.md

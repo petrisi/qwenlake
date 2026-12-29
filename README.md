@@ -393,8 +393,7 @@ QL_LIVE_MODEL=qwen3.8-flash cargo test -p ql-core --test live live_compaction --
 
 CI (`ci.yml`) runs on pull requests and by hand, on Linux and Windows. Releases: pushing a tag
 `vX.Y.Z` makes `.github/workflows/release.yml` build, test and publish both Linux tarballs and the
-Windows zip (`.github/scripts/package-windows.ps1`, also runnable locally). The design and its
-decisions are in [docs/DESIGN.md](docs/DESIGN.md).
+Windows zip (`.github/scripts/package-windows.ps1`, also runnable locally).
 
 ### Evaluations
 
