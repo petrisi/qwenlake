@@ -1,4 +1,4 @@
-# qwenlake
+# [qwenlake](https://www.simol.in/qwenlake)
 
 A terminal agent for coding and system maintenance, built for QwenCloud models and its Token
 Plan. One binary for Linux and Windows: it reads and edits your files, runs
