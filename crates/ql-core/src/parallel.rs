@@ -1,4 +1,4 @@
-//! Which tool calls of one reply may run at the same time (plan 4, docs/PLAN-harness-fixes-2026-12-09.md).
+//! Which tool calls of one reply may run at the same time.
 //!
 //! Only calls that cannot affect each other: `read`, and a shell call that is exactly one
 //! `qwenlake gen image|video` command (each run writes new files). Every other call keeps its
